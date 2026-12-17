@@ -272,6 +272,12 @@ fn reference_metrics(wav: impl Read) -> anyhow::Result<SpeechMetrics> {
         }
         samples.truncate(duration as usize);
     }
+    // Remove DC before zero-padding the FFT input. Otherwise a constant
+    // level can hide pauses and cause ringing at the recording boundaries.
+    let mean = samples.iter().map(|&x| f64::from(x)).sum::<f64>() / samples.len() as f64;
+    for sample in &mut samples {
+        *sample -= mean as f32;
+    }
     if spec.sample_rate != 24000 {
         samples = resample_reference(&samples, spec.sample_rate)?;
     }
@@ -290,13 +296,12 @@ fn reference_prompt(metrics: &SpeechMetrics, zh: bool) -> anyhow::Result<String>
         (s, false) if s < 4. => " Keep pitch changes subtle.",
         (_, false) => " Vary pitch naturally.",
     };
-    let gaps = metrics.pause_ms as f64 / (1000. * metrics.seconds);
     let rhythm = match (metrics.longest_pause_ms, zh) {
         (500.., true) => " 在語意轉折處留出明顯停頓。",
-        (ms, true) if ms >= 200 || gaps >= 0.1 => " 分句間稍作停頓。",
+        (ms, true) if ms >= 200 || metrics.pause_ratio >= 0.1 => " 分句間稍作停頓。",
         (_, true) => " 語句連貫，停頓短促。",
         (500.., false) => " Leave a distinct pause at a change of thought.",
-        (ms, false) if ms >= 200 || gaps >= 0.1 => " Pause briefly between phrases.",
+        (ms, false) if ms >= 200 || metrics.pause_ratio >= 0.1 => " Pause briefly between phrases.",
         (_, false) => " Keep phrases connected with short pauses.",
     };
     Ok(format!("{pitch}{rhythm}"))
@@ -432,33 +437,63 @@ mod tests {
         assert!(n.plan(p, "Two.", "english", "", false, None).is_err());
     }
 
+    fn tone(hz: f32) -> Vec<f32> {
+        (0..8000)
+            .map(|i| (std::f32::consts::TAU * hz * i as f32 / 16000.).sin() * 0.5)
+            .collect()
+    }
+
+    fn delivery(samples: &[f32]) -> anyhow::Result<String> {
+        let wav = write_wav_bytes(samples, 16000)?;
+        let plan = Narration::default().plan(
+            Prosody::default(),
+            "What happened?",
+            "english",
+            "",
+            false,
+            Some(&wav),
+        )?;
+        let chunk = plan.into_iter().next().unwrap();
+        assert_eq!(chunk.text, "What happened?");
+        Ok(chunk.instruction)
+    }
+
     #[test]
     fn reference_pitch_and_internal_silence_guide_delivery() {
-        let tone = |hz: f32| {
-            (0..8000)
-                .map(|i| (std::f32::consts::TAU * hz * i as f32 / 16000.).sin() * 0.5)
-                .collect::<Vec<_>>()
-        };
         let broad = [tone(100.), vec![0.; 9600], tone(200.)].concat();
         for (samples, pitch, gap) in [
             (tone(200.), "subtle", "connected"),
             (broad, "pronounced", "distinct"),
         ] {
-            let wav = write_wav_bytes(&samples, 16000).unwrap();
-            let plan = Narration::default()
-                .plan(
-                    Prosody::default(),
-                    "What happened?",
-                    "english",
-                    "",
-                    false,
-                    Some(&wav),
-                )
-                .unwrap();
-            assert_eq!(plan[0].text, "What happened?");
-            let style = &plan[0].instruction;
+            let style = delivery(&samples).unwrap();
             assert!(style.contains(pitch) && style.contains(gap), "{style}");
         }
+    }
+
+    #[test]
+    fn dc_offset_does_not_hide_an_internal_pause() {
+        let audio = [tone(100.), vec![0.; 9600], tone(200.)].concat();
+        let expected = delivery(&audio).unwrap();
+        assert!(expected.contains("distinct"));
+        for offset in [0.01, -0.01] {
+            let shifted: Vec<_> = audio.iter().map(|x| x + offset).collect();
+            assert_eq!(delivery(&shifted).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn rejects_dc_only_recordings() {
+        let err = delivery(&[0.75; 16000]).unwrap_err();
+        assert!(err.to_string().contains("silent"));
+    }
+
+    #[test]
+    fn pause_ratio_ignores_recording_padding() {
+        let audio = [tone(200.), vec![0.; 2400], tone(200.)].concat();
+        let expected = delivery(&audio).unwrap();
+        assert!(expected.contains("Pause briefly"));
+        let padded = [vec![0.; 8000], audio, vec![0.; 8000]].concat();
+        assert_eq!(delivery(&padded).unwrap(), expected);
     }
 
     #[test]

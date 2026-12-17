@@ -17,6 +17,9 @@ pub struct SpeechMetrics {
     pub longest_pause_ms: usize,
     /// Total internal silence in gaps at least 100 ms long.
     pub pause_ms: usize,
+    /// Fraction of the interval from first to last active frame spent in those gaps.
+    #[serde(skip)]
+    pub pause_ratio: f64,
     /// Median estimated fundamental frequency of periodic windows.
     pub pitch_hz: Option<f32>,
     /// 10th to 90th percentile pitch span in semitones.
@@ -33,6 +36,7 @@ impl SpeechMetrics {
         if samples.is_empty() || samples.iter().any(|v| !v.is_finite()) {
             return None;
         }
+        let mut first = None;
         let mut last = None;
         let mut longest = 0;
         let mut pauses = 0;
@@ -40,6 +44,7 @@ impl SpeechMetrics {
             if power(frame) < 10f64.powf(-4.5) {
                 continue;
             }
+            first.get_or_insert(i);
             if let Some(prev) = last {
                 let ms = (i - prev - 1) * 10;
                 if ms >= 100 {
@@ -49,7 +54,7 @@ impl SpeechMetrics {
             }
             last = Some(i);
         }
-        last?;
+        let span_ms = (last? - first? + 1) * 10;
         let mut pitches: Vec<_> = samples
             .windows(960)
             .step_by(480)
@@ -68,6 +73,7 @@ impl SpeechMetrics {
             clipped: samples.iter().filter(|v| v.abs() >= 1.).count(),
             longest_pause_ms: longest,
             pause_ms: pauses,
+            pause_ratio: pauses as f64 / span_ms as f64,
             pitch_hz,
             pitch_span,
         })
@@ -130,6 +136,7 @@ mod tests {
         .concat();
         let stats = SpeechMetrics::measure(&audio).unwrap();
         assert_eq!(stats.seconds, 2.);
+        assert_eq!(stats.pause_ratio, 200. / 1200.);
         assert_eq!(stats.longest_pause_ms, 200);
         assert_eq!(stats.pause_ms, 200);
         assert_eq!(stats.pitch_span, Some(12.));

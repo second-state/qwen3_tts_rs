@@ -223,8 +223,9 @@ Use a clear mono or stereo speech WAV lasting 0.5–30 seconds at 8–96 kHz.
 The CLI checks the duration in the header before loading samples. Incomplete
 recordings and non-finite samples are rejected. Float recordings with peaks
 above full scale are scaled down for analysis.
-The analyzer converts estimated pitch variation, the longest internal
-pause and the proportion of silence into broad style instructions.
+The analyzer removes DC offset before resampling. It uses pitch variation,
+the longest internal pause and the proportion of time spent in pauses to
+guide delivery. The pause ratio excludes silence before and after speech.
 The selected voice stays in use. Exact pitch contours, timing and word
 stress are approximate and the model may ignore cues. Music, background
 noise and very quiet speech can distort the estimates. To copy a speaker's
