@@ -236,8 +236,8 @@ Within each channel, the analyzer treats at least 10 ms of consecutive
 zero samples as a gap between recordings and preserves the gap during DC
 correction. It uses pitch variation, the longest internal pause and the
 proportion of time spent in pauses to guide delivery. Digital silence at
-the edges stays out of resampling and pause analysis, even when shorter
-than a 10 ms analysis frame. The reported duration includes that silence.
+the edges stays out of resampling, pitch and pause analysis. Duration
+and RMS measurements include that silence.
 The selected voice stays in use. Exact pitch contours, timing and word
 stress are approximate and the model may ignore cues. Music, background
 noise and very quiet speech can distort the estimates. To copy a speaker's

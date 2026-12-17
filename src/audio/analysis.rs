@@ -47,8 +47,8 @@ impl SpeechMetrics {
         let mut last = None;
         let mut longest = 0;
         let mut pauses = 0;
-        // Anchor the 10 ms grid to the recording, even when the file starts
-        // with a fraction of a frame of zeros. Keep full-file level and duration.
+        // Anchor both pause and pitch windows to the unpadded recording.
+        // Keep the full signal for duration, RMS and clipping.
         let recording = &samples[unpadded_range(samples)?];
         for (i, frame) in recording.chunks(240).enumerate() {
             if power(frame) < 10f64.powf(-4.5) {
@@ -65,7 +65,7 @@ impl SpeechMetrics {
             last = Some(i);
         }
         let span_ms = (last? - first? + 1) * 10;
-        let mut pitches: Vec<_> = samples
+        let mut pitches: Vec<_> = recording
             .windows(960)
             .step_by(480)
             .filter_map(pitch)
@@ -151,6 +151,33 @@ mod tests {
         assert_eq!(stats.pause_ms, 200);
         assert_eq!(stats.pitch_span, Some(12.));
         assert_eq!(stats.clipped, 0);
+    }
+
+    #[test]
+    fn pitch_windows_ignore_digital_padding_but_duration_and_rms_include_it() {
+        // A brief drop from 200 to 100 Hz near the end makes the pitch
+        // percentiles sensitive to shifting or adding a single window.
+        for low_ms in [50, 40] {
+            let audio: Vec<_> = (0..12000)
+                .map(|i| {
+                    let hz = if i < (500 - low_ms) * 24 { 200. } else { 100. };
+                    (std::f32::consts::TAU * hz * i as f32 / 24000.).cos() * 0.5
+                })
+                .collect();
+            let expected = SpeechMetrics::measure(&audio).unwrap();
+            assert!(expected.pitch_span.is_some());
+            for (lead, tail) in [(240, 0), (0, 480), (127, 299)] {
+                let padded = [vec![0.; lead], audio.clone(), vec![0.; tail]].concat();
+                let actual = SpeechMetrics::measure(&padded).unwrap();
+                assert_eq!(actual.pitch_hz, expected.pitch_hz);
+                assert_eq!(
+                    actual.pitch_span, expected.pitch_span,
+                    "{lead} leading, {tail} trailing"
+                );
+                assert_eq!(actual.seconds, padded.len() as f64 / 24000.);
+                assert!(actual.rms_dbfs < expected.rms_dbfs);
+            }
+        }
     }
 
     #[test]
