@@ -11,7 +11,10 @@ use qwen3_tts_rs::{
     tensor::{Device, Precision},
 };
 use serde::Serialize;
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 #[derive(Parser)]
 struct Args {
@@ -21,7 +24,7 @@ struct Args {
     output_dir: PathBuf,
     #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(i32).range(1..))]
     threads: i32,
-    /// Also fail on large changes in timing, loudness or pause length.
+    /// Also fail on possible clipping or large timing, level or pause changes.
     #[arg(long)]
     strict: bool,
 }
@@ -57,7 +60,8 @@ struct Pair {
 
 fn review(a: &SpeechMetrics, b: &SpeechMetrics) -> Vec<&'static str> {
     let mut flags = vec![];
-    if (b.seconds / a.seconds - 1.).abs() > 0.25 {
+    // Both recordings are 24 kHz. Exactly 25% in either direction is allowed.
+    if b.sample_count.abs_diff(a.sample_count) > a.sample_count / 4 {
         flags.push("duration");
     }
     if (b.rms_dbfs - a.rms_dbfs).abs() > 6. {
@@ -72,8 +76,12 @@ fn review(a: &SpeechMetrics, b: &SpeechMetrics) -> Vec<&'static str> {
     flags
 }
 
-fn render(args: &Args, precision: Precision) -> anyhow::Result<Vec<SpeechMetrics>> {
-    let model = TTSInference::new_with_precision(&args.model_path, Device::Cpu, precision)?;
+fn render(
+    model_path: &Path,
+    dir: &Path,
+    precision: Precision,
+) -> anyhow::Result<Vec<SpeechMetrics>> {
+    let model = TTSInference::new_with_precision(model_path, Device::Cpu, precision)?;
     ensure!(model.has_vocoder(), "missing speech tokenizer");
     Prosody::default()
         .validate(model.config(), CASES[0].instruction, false)
@@ -106,7 +114,7 @@ fn render(args: &Args, precision: Precision) -> anyhow::Result<Vec<SpeechMetrics
         );
         let stats = SpeechMetrics::measure(&samples)
             .with_context(|| format!("{label}: empty, silent or invalid audio"))?;
-        let path = args.output_dir.join(format!("{label}.wav"));
+        let path = dir.join(format!("{label}.wav"));
         write_wav_file(
             path.to_str().context("output path is not UTF-8")?,
             &samples,
@@ -124,7 +132,8 @@ fn listening_page(pairs: &[Pair]) -> String {
 <title>FP32 and INT8 listening checks</title>
 <style>body{font:18px/1.6 system-ui;max-width:48rem;margin:2rem auto;padding:1rem}label{display:inline-grid;margin-right:1rem}</style>
 <h1>FP32 and INT8 listening checks</h1>
-<p>Check for missing or repeated words, number pronunciation, changes of emotion, pauses and distortion. Use the same playback volume for both clips.</p>"#,
+<p>Check for missing or repeated words, number pronunciation, changes of emotion, pauses and distortion. Use the same playback volume for both clips.</p>
+<p>Listen for 櫃檯 (guì tái) in the story. Acoustic checks can miss pronunciation errors.</p>"#,
     );
     for pair in pairs {
         let c = pair.case;
@@ -150,9 +159,22 @@ fn main() -> anyhow::Result<()> {
     );
     #[cfg(feature = "tch-backend")]
     tch::set_num_threads(args.threads);
-    fs::create_dir_all(&args.output_dir)?;
-    let fp32 = render(&args, Precision::Fp32)?;
-    let int8 = render(&args, Precision::Int8)?;
+    write_report(&args.output_dir, args.strict, |dir, precision| {
+        render(&args.model_path, dir, precision)
+    })
+}
+
+fn write_report(
+    output: &Path,
+    strict: bool,
+    render_pass: impl Fn(&Path, Precision) -> anyhow::Result<Vec<SpeechMetrics>>,
+) -> anyhow::Result<()> {
+    fs::create_dir_all(output)?;
+    // Stage on the same filesystem. A failed synthesis leaves the last run intact.
+    let staging = tempfile::tempdir_in(output)?;
+    let dir = staging.path();
+    let fp32 = render_pass(dir, Precision::Fp32)?;
+    let int8 = render_pass(dir, Precision::Int8)?;
     let mut pairs = vec![];
     for ((case, fp32), int8) in CASES.iter().zip(fp32).zip(int8) {
         let review = review(&fp32, &int8);
@@ -174,27 +196,124 @@ fn main() -> anyhow::Result<()> {
             review,
         });
     }
-    fs::write(
-        args.output_dir.join("metrics.json"),
-        serde_json::to_vec_pretty(&pairs)?,
-    )?;
-    fs::write(args.output_dir.join("index.html"), listening_page(&pairs))?;
+    fs::write(dir.join("metrics.json"), serde_json::to_vec_pretty(&pairs)?)?;
+    fs::write(dir.join("index.html"), listening_page(&pairs))?;
+    publish(dir, output)?;
     ensure!(
-        !args.strict || pairs.iter().all(|p| p.review.is_empty()),
+        !strict || pairs.iter().all(|p| p.review.is_empty()),
         "review flagged audio in {}",
-        args.output_dir.display()
+        output.display()
     );
+    Ok(())
+}
+
+fn publish(dir: &Path, output: &Path) -> anyhow::Result<()> {
+    // Hide the previous reports before changing any clips, so even an I/O
+    // error during publication cannot leave stale metrics beside new WAVs.
+    let reports = ["metrics.json", "index.html"];
+    for name in reports {
+        match fs::remove_file(output.join(name)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    for case in CASES {
+        for precision in [Precision::Fp32, Precision::Int8] {
+            let name = format!("{}-{precision}.wav", case.name);
+            fs::rename(dir.join(&name), output.join(&name))?;
+        }
+    }
+    for name in reports {
+        fs::rename(dir.join(name), output.join(name))?;
+    }
     Ok(())
 }
 
 #[test]
 fn review_distinguishes_large_changes_from_normal_variation() {
     let a = SpeechMetrics::measure(&[0.2; 2400]).unwrap();
-    let mut b = SpeechMetrics::measure(&[0.21; 2640]).unwrap();
+    let b = SpeechMetrics::measure(&[0.21; 2640]).unwrap();
     assert!(review(&a, &b).is_empty());
-    b.seconds *= 2.;
+    let mut b = SpeechMetrics::measure(&[0.21; 5280]).unwrap();
     b.rms_dbfs -= 9.;
     b.longest_pause_ms = 410;
     b.clipped = 1;
     assert_eq!(review(&a, &b), ["duration", "level", "pause", "clipping"]);
+}
+
+#[test]
+fn duration_allows_exactly_a_quarter_in_either_direction() {
+    let measure = |n| SpeechMetrics::measure(&vec![0.2; n]).unwrap();
+    let baseline = measure(40 * 1920);
+    for samples in [30 * 1920, 50 * 1920] {
+        assert!(review(&baseline, &measure(samples)).is_empty());
+    }
+    for samples in [30 * 1920 - 1, 50 * 1920 + 1] {
+        assert_eq!(review(&baseline, &measure(samples)), ["duration"]);
+    }
+}
+
+#[test]
+fn failed_int8_rerun_preserves_the_previous_report() -> anyhow::Result<()> {
+    let out = tempfile::tempdir()?;
+    for name in [
+        "index.html",
+        "metrics.json",
+        "question-fp32.wav",
+        "english-int8.wav",
+    ] {
+        fs::write(out.path().join(name), b"previous")?;
+    }
+    let result = write_report(out.path(), false, |dir, precision| {
+        let mut metrics = Vec::new();
+        for case in CASES {
+            ensure!(
+                precision != Precision::Int8 || case.name != "narration",
+                "frame limit reached"
+            );
+            fs::write(dir.join(format!("{}-{precision}.wav", case.name)), b"new")?;
+            metrics.push(SpeechMetrics::measure(&[0.5]).unwrap());
+        }
+        Ok(metrics)
+    });
+    assert_eq!(result.unwrap_err().to_string(), "frame limit reached");
+    assert_eq!(fs::read_dir(out.path())?.count(), 4);
+    for entry in fs::read_dir(out.path())? {
+        assert_eq!(fs::read(entry?.path())?, b"previous");
+    }
+    Ok(())
+}
+
+#[test]
+fn strict_saturation_failure_publishes_the_complete_new_report() -> anyhow::Result<()> {
+    let out = tempfile::tempdir()?;
+    fs::write(out.path().join("index.html"), b"previous")?;
+    fs::write(out.path().join("metrics.json"), b"previous")?;
+    fs::write(out.path().join("notes.txt"), b"keep")?;
+    let result = write_report(out.path(), true, |dir, precision| {
+        let samples = if precision == Precision::Int8 {
+            [-1., 1.]
+        } else {
+            [-0.9, 0.9]
+        };
+        let mut metrics = Vec::new();
+        for case in CASES {
+            let path = dir.join(format!("{}-{precision}.wav", case.name));
+            write_wav_file(path.to_str().unwrap(), &samples, 24000)?;
+            metrics.push(SpeechMetrics::measure(&samples).unwrap());
+        }
+        Ok(metrics)
+    });
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("review flagged audio"));
+    let json: serde_json::Value =
+        serde_json::from_slice(&fs::read(out.path().join("metrics.json"))?)?;
+    assert_eq!(json[0]["int8"]["clipped"], 2);
+    assert_eq!(json[0]["review"], serde_json::json!(["clipping"]));
+    assert!(fs::read_to_string(out.path().join("index.html"))?.contains("Check clipping"));
+    assert_eq!(fs::read(out.path().join("notes.txt"))?, b"keep");
+    assert_eq!(fs::read_dir(out.path())?.count(), CASES.len() * 2 + 3);
+    Ok(())
 }

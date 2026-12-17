@@ -5,11 +5,13 @@
 /// Timing, level and approximate pitch. Listen to the recording to check words and delivery.
 #[derive(Debug, serde::Serialize)]
 pub struct SpeechMetrics {
+    /// Exact number of mono samples including silence.
+    pub sample_count: usize,
     /// Duration including silence.
     pub seconds: f64,
     /// RMS level relative to full scale.
     pub rms_dbfs: f64,
-    /// Samples outside the WAV range before encoding.
+    /// Samples at or beyond full scale. Vocoder clamping hides any overshoot.
     pub clipped: usize,
     /// Longest internal gap below -45 dBFS, in 10 ms steps.
     pub longest_pause_ms: usize,
@@ -60,9 +62,10 @@ impl SpeechMetrics {
             12. * ratio.log2()
         });
         Some(Self {
+            sample_count: samples.len(),
             seconds: samples.len() as f64 / 24000.,
             rms_dbfs: 10. * power(samples).log10(),
-            clipped: samples.iter().filter(|v| v.abs() > 1.).count(),
+            clipped: samples.iter().filter(|v| v.abs() >= 1.).count(),
             longest_pause_ms: longest,
             pause_ms: pauses,
             pitch_hz,
@@ -138,8 +141,15 @@ mod tests {
         for x in [&[][..], &[0.; 2400], &[1., f32::NAN], &[f32::INFINITY]] {
             assert!(SpeechMetrics::measure(x).is_none());
         }
-        let stats = SpeechMetrics::measure(&[-1.1, 1.1, 0., 1.]).unwrap();
+        let stats = SpeechMetrics::measure(&[-1.1, 1.1, 0., 0.99]).unwrap();
         assert_eq!(stats.clipped, 2);
         assert!(stats.pitch_hz.is_none() && stats.pitch_span.is_none());
+    }
+
+    #[test]
+    fn detects_saturation_after_vocoder_clamping() {
+        let samples = [-1.2_f32, -0.999, 0., 0.999, 1.2].map(|s| s.clamp(-1., 1.));
+        let stats = SpeechMetrics::measure(&samples).unwrap();
+        assert_eq!(stats.clipped, 2);
     }
 }

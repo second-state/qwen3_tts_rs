@@ -628,12 +628,16 @@ and the final question. Check Serena's time
 and floor numbers and Ryan's shift from quiet to excited speech.
 Use `--output-dir` to retain separate runs.
 
-`metrics.json` includes the prompts, duration, RMS, clipping, internal silence
-and approximate pitch statistics. Pitch estimates can miss unvoiced speech
-or jump an octave. Listen to both clips to assess pronunciation and delivery.
-Silent, invalid or frame-limited synthesis fails the run. With `--strict`,
-clipping or changes over 25% in duration, 6 dB in level or 400 ms in longest
-pause also fail the run after the report is written.
+`metrics.json` includes the prompts, sample count, duration, RMS, internal
+silence and approximate pitch statistics. The vocoder clamps audio to
+[-1, 1], so `clipped` counts samples at either endpoint as possible clipping.
+Pitch estimates can miss unvoiced speech or jump an octave. Listen to both
+clips to assess pronunciation and delivery.
+
+The previous report and its WAVs stay intact if synthesis fails, including
+silent, invalid or frame-limited output. With `--strict`, possible clipping
+or changes over 25% in sample count, 6 dB in level or 400 ms in longest
+pause fail the run after the complete new report is written.
 
 ### CPU precision measurements
 
