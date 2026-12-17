@@ -30,6 +30,13 @@ fn power(x: &[f32]) -> f64 {
     x.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / x.len() as f64
 }
 
+/// Exclude only exact digital padding. Internal pauses stay in the signal.
+pub(crate) fn unpadded_range(samples: &[f32]) -> Option<std::ops::Range<usize>> {
+    let first = samples.iter().position(|&x| x != 0.)?;
+    let last = samples.iter().rposition(|&x| x != 0.)?;
+    Some(first..last + 1)
+}
+
 impl SpeechMetrics {
     /// Returns None for empty, silent or non-finite recordings.
     pub fn measure(samples: &[f32]) -> Option<Self> {
@@ -40,7 +47,10 @@ impl SpeechMetrics {
         let mut last = None;
         let mut longest = 0;
         let mut pauses = 0;
-        for (i, frame) in samples.chunks(240).enumerate() {
+        // Anchor the 10 ms grid to the recording, even when the file starts
+        // with a fraction of a frame of zeros. Keep full-file level and duration.
+        let recording = &samples[unpadded_range(samples)?];
+        for (i, frame) in recording.chunks(240).enumerate() {
             if power(frame) < 10f64.powf(-4.5) {
                 continue;
             }

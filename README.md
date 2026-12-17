@@ -223,8 +223,8 @@ Omit it or use `--max-pause-ms 0` to preserve long pauses.
 Use a clear mono or stereo speech WAV lasting 0.5–30 seconds at 8–96 kHz.
 The analyzer skips RIFF metadata and its padding. It supports both packed
 24-bit PCM and 24 valid bits left-aligned in a 32-bit container.
-It normally averages stereo channels. When comparing channel power, it
-excludes digital silence at the edges and removes each channel's DC offset.
+It removes DC offset from each channel independently before comparing
+channel power and mixing stereo audio. It normally averages the channels.
 If opposite polarity causes the mix to lose more than 10 dB relative to
 the average channel power, it uses the stronger channel for the entire
 recording.
@@ -232,12 +232,12 @@ recording.
 The CLI checks the duration in the header before loading samples. Incomplete
 recordings and non-finite samples are rejected. Float recordings with peaks
 above full scale are scaled down for analysis.
-The analyzer treats at least 10 ms of consecutive zero samples as a gap
-between recordings. Before resampling, it removes DC offset from each
-recording independently, preserving these gaps and any digital silence
-at the edges. It uses pitch variation, the longest internal pause and
-the proportion of time spent in pauses to guide delivery. The pause
-ratio excludes silence before and after speech.
+Within each channel, the analyzer treats at least 10 ms of consecutive
+zero samples as a gap between recordings and preserves the gap during DC
+correction. It uses pitch variation, the longest internal pause and the
+proportion of time spent in pauses to guide delivery. Digital silence at
+the edges stays out of resampling and pause analysis, even when shorter
+than a 10 ms analysis frame. The reported duration includes that silence.
 The selected voice stays in use. Exact pitch contours, timing and word
 stress are approximate and the model may ignore cues. Music, background
 noise and very quiet speech can distort the estimates. To copy a speaker's

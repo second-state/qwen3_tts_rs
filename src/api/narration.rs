@@ -4,7 +4,10 @@
 //! CustomVoice style instructions. Speaker conditioning stays unchanged.
 
 use super::prosody::{Prosody, Utterance};
-use crate::audio::{analysis::SpeechMetrics, normalize_audio};
+use crate::audio::{
+    analysis::{unpadded_range, SpeechMetrics},
+    normalize_audio,
+};
 use anyhow::{ensure, Context};
 use rubato::{FftFixedInOut, Resampler};
 use std::io::{self, Read};
@@ -205,59 +208,58 @@ impl<'a> Emphasis<'a> {
 // Use complete FFT blocks so even a short recording at an unusual sample
 // rate produces output. The overlap adds a half-block delay at the start.
 fn resample_reference(samples: &[f32], sr: u32) -> anyhow::Result<Vec<f32>> {
+    // Keep digital padding out of the FFT so its boundary cannot shift the
+    // resampling phase or spread low-level energy into the padding.
+    let range = unpadded_range(samples).context("Reference speech is silent or invalid")?;
+    let output_len = |n: usize| (n as f64 * 24000. / f64::from(sr)).round() as usize;
+    let mut output = vec![0.; output_len(samples.len())];
+    let len = output_len(range.len());
+    let start = output_len(range.start).min(output.len() - len);
+    let mut remaining = &mut output[start..start + len];
     let mut resampler = FftFixedInOut::<f32>::new(sr as usize, 24000, 1024, 1)?;
     let mut delay = resampler.output_delay();
-    let len = (samples.len() as f64 * 24000. / f64::from(sr)).round() as usize;
-    let mut output = Vec::with_capacity(len);
     let mut input = resampler.input_buffer_allocate(true);
     let mut block = resampler.output_buffer_allocate(true);
-    let mut chunks = samples.chunks(resampler.input_frames_next());
-    while output.len() < len {
+    let mut chunks = samples[range].chunks(resampler.input_frames_next());
+    while !remaining.is_empty() {
         // After the last partial or full block, feed silence to flush the tail.
         let chunk = chunks.next().unwrap_or_default();
         input[0][..chunk.len()].copy_from_slice(chunk);
         input[0][chunk.len()..].fill(0.);
         let (_, written) = resampler.process_into_buffer(&input, &mut block, None)?;
-        let end = written.min(delay + len - output.len());
-        output.extend_from_slice(&block[0][delay..end]);
+        let count = (written - delay).min(remaining.len());
+        remaining[..count].copy_from_slice(&block[0][delay..delay + count]);
+        remaining = &mut remaining[count..];
         delay = 0;
     }
     Ok(output)
 }
 
-// Use the same boundaries for mono DC correction and stereo energy.
-// Ignore outer padding and gaps of at least 10 ms of digital silence
-// on all channels, but keep short zero crossings within each recording.
-fn for_each_recording<T: Default + PartialEq>(
-    mut frames: &mut [T],
-    sample_rate: u32,
-    mut process: impl FnMut(&mut [T]),
-) {
-    let silence = T::default();
+// Find outer padding and gaps of at least 10 ms separately in each
+// channel. A DC offset on one channel can hide the other's digital gaps.
+fn remove_dc_offset<const N: usize>(mut frames: &mut [[f32; N]], ch: usize, sample_rate: u32) {
     let gap = sample_rate.div_ceil(100) as usize;
-    while let Some(first) = frames.iter().position(|frame| *frame != silence) {
+    while let Some(first) = frames.iter().position(|frame| frame[ch] != 0.) {
         frames = &mut frames[first..];
         let mut end = 1;
         for (i, frame) in frames.iter().enumerate().skip(1) {
-            if *frame != silence {
+            if frame[ch] != 0. {
                 end = i + 1;
             } else if i + 1 - end >= gap {
                 break;
             }
         }
         let (recording, rest) = frames.split_at_mut(end);
-        process(recording);
+        let mean = recording
+            .iter()
+            .map(|frame| f64::from(frame[ch]))
+            .sum::<f64>()
+            / recording.len() as f64;
+        for frame in recording {
+            frame[ch] = (f64::from(frame[ch]) - mean) as f32;
+        }
         frames = rest;
     }
-}
-
-fn remove_dc_offset(samples: &mut [f32], sample_rate: u32) {
-    for_each_recording(samples, sample_rate, |recording| {
-        let mean = recording.iter().map(|&x| f64::from(x)).sum::<f64>() / recording.len() as f64;
-        for sample in recording {
-            *sample -= mean as f32;
-        }
-    });
 }
 
 // Hound 3.5.1 skips unknown RIFF chunks without their word-alignment
@@ -333,23 +335,16 @@ impl hound::Sample for ReferencePcm {
 
 fn downmix_reference(samples: &mut Vec<f32>, sample_rate: u32) {
     let (stereo, _) = samples.as_chunks_mut::<2>();
+    remove_dc_offset(stereo, 0, sample_rate);
+    remove_dc_offset(stereo, 1, sample_rate);
     let len = stereo.len();
     let (mut left, mut right, mut mix) = (0., 0., 0.);
-    // Measure AC energy without counting transitions between digital padding
-    // and a shared DC offset. Keep the samples intact until after downmixing.
-    for_each_recording(stereo, sample_rate, |recording| {
-        let mean = |ch: usize| {
-            recording.iter().map(|p| f64::from(p[ch])).sum::<f64>() / recording.len() as f64
-        };
-        let (l_mean, r_mean) = (mean(0), mean(1));
-        for &[l, r] in recording.iter() {
-            let l = f64::from(l) - l_mean;
-            let r = f64::from(r) - r_mean;
-            left += l * l;
-            right += r * r;
-            mix += ((l + r) * 0.5).powi(2);
-        }
-    });
+    for &[l, r] in stereo.iter() {
+        let (l, r) = (f64::from(l), f64::from(r));
+        left += l * l;
+        right += r * r;
+        mix += ((l + r) * 0.5).powi(2);
+    }
 
     // Fall back only if averaging loses more than 10 dB relative to
     // the mean channel power, as with opposite-polarity microphone pairs.
@@ -404,8 +399,9 @@ fn reference_metrics(wav: impl Read) -> anyhow::Result<SpeechMetrics> {
     }
     if spec.channels == 2 {
         downmix_reference(&mut samples, spec.sample_rate);
+    } else {
+        remove_dc_offset(samples.as_chunks_mut::<1>().0, 0, spec.sample_rate);
     }
-    remove_dc_offset(&mut samples, spec.sample_rate);
     if spec.sample_rate != 24000 {
         samples = resample_reference(&samples, spec.sample_rate)?;
     }
@@ -666,7 +662,7 @@ mod tests {
         let mut audio = [0.; 87];
         audio[1..4].copy_from_slice(&[0.25, 0., 0.5]);
         audio[84..86].copy_from_slice(&[-0.75, -0.25]);
-        remove_dc_offset(&mut audio, 8000);
+        remove_dc_offset(audio.as_chunks_mut::<1>().0, 0, 8000);
         assert_eq!(&audio[..4], &[0., 0., -0.25, 0.25]);
         assert_eq!(&audio[4..84], &[0.; 80]);
         assert_eq!(&audio[84..], &[-0.25, 0.25, 0.]);
@@ -709,6 +705,43 @@ mod tests {
         assert!(expected.contains("Pause briefly"));
         let padded = [vec![0.; 8000], audio, vec![0.; 8000]].concat();
         assert_eq!(delivery(&padded).unwrap(), expected);
+    }
+
+    #[test]
+    fn partial_frame_padding_preserves_the_ten_percent_pause_cue() {
+        for sr in [24000, 16000] {
+            let tone = |ms: u32| {
+                (0..ms * sr / 1000)
+                    .map(|i| (std::f32::consts::TAU * 200. * i as f32 / sr as f32).sin() * 0.25)
+                    .collect::<Vec<_>>()
+            };
+            let audio = [tone(405), vec![0.; (155 * sr / 1000) as usize], tone(940)].concat();
+            let measure = |padding: usize| {
+                let mut padded = vec![0.; padding];
+                padded.extend_from_slice(&audio);
+                padded.resize(padded.len() + padding, 0.);
+                let wav = write_wav_bytes(&padded, sr).unwrap();
+                reference_metrics(wav.as_slice()).unwrap()
+            };
+            let expected = measure(0);
+            assert_eq!(expected.pause_ms, 150);
+            assert_eq!(expected.pause_ratio, 0.1);
+            let cue = reference_prompt(&expected, false).unwrap();
+            assert!(cue.contains("Pause briefly"));
+            for padding in [sr as usize / 200, 1, sr as usize / 100 - 1] {
+                let actual = measure(padding);
+                assert_eq!(
+                    actual.pause_ms, expected.pause_ms,
+                    "{sr} Hz, {padding} samples"
+                );
+                assert_eq!(
+                    actual.pause_ratio, expected.pause_ratio,
+                    "{sr} Hz, {padding} samples"
+                );
+                assert_eq!(reference_prompt(&actual, false).unwrap(), cue);
+                assert!(actual.seconds > expected.seconds);
+            }
+        }
     }
 
     #[test]
@@ -805,6 +838,35 @@ mod tests {
     }
 
     #[test]
+    fn channel_specific_dc_correction_preserves_digital_pauses() {
+        let tone = (0..12000).map(|i| {
+            420_000 + (2_000_000. * (std::f32::consts::TAU * i as f32 / 120.).sin()) as i32
+        });
+        let speech = tone
+            .clone()
+            .chain(std::iter::repeat_n(0, 14400))
+            .chain(tone);
+        // A single PCM16 step on the otherwise silent channel must not
+        // hide the other channel's 600 ms digital pause.
+        for (channel, dc) in [(0, 0), (0, 256), (1, -256)] {
+            let stereo = speech.clone().flat_map(|x| {
+                let mut frame = [dc; 2];
+                frame[channel] = x;
+                frame
+            });
+            let wav = pcm24_reference(2, 24, stereo);
+            let metrics = reference_metrics(wav.as_slice()).unwrap();
+            assert_eq!(
+                metrics.longest_pause_ms, 600,
+                "channel {channel}, offset {dc}"
+            );
+            assert!(reference_prompt(&metrics, false)
+                .unwrap()
+                .contains("distinct"));
+        }
+    }
+
+    #[test]
     fn stereo_cancellation_uses_the_stronger_channel() {
         let tone = (0..12000)
             .map(|i| (1_000_000. * (std::f32::consts::TAU * i as f32 / 120.).sin()) as i32);
@@ -817,7 +879,12 @@ mod tests {
             let wav = pcm24_reference(2, 24, stereo);
             let actual = reference_metrics(wav.as_slice()).unwrap();
             assert_eq!(actual.pitch_hz, expected.pitch_hz);
-            assert_eq!(actual.rms_dbfs, expected.rms_dbfs);
+            if left * right < 0 {
+                assert_eq!(actual.rms_dbfs, expected.rms_dbfs);
+            } else {
+                // Each corrected channel rounds to f32 before averaging.
+                assert!((actual.rms_dbfs - expected.rms_dbfs).abs() < 1e-9);
+            }
         }
     }
 
