@@ -215,12 +215,14 @@ fn resample_reference(samples: &[f32], sr: u32) -> anyhow::Result<Vec<f32>> {
     let mut output = vec![0.; output_len(samples.len())];
     let len = output_len(range.len());
     let start = output_len(range.start).min(output.len() - len);
-    let mut remaining = &mut output[start..start + len];
+    let recording = &samples[range];
+    let resampled = &mut output[start..start + len];
+    let mut remaining = &mut *resampled;
     let mut resampler = FftFixedInOut::<f32>::new(sr as usize, 24000, 1024, 1)?;
     let mut delay = resampler.output_delay();
     let mut input = resampler.input_buffer_allocate(true);
     let mut block = resampler.output_buffer_allocate(true);
-    let mut chunks = samples[range].chunks(resampler.input_frames_next());
+    let mut chunks = recording.chunks(resampler.input_frames_next());
     while !remaining.is_empty() {
         // After the last partial or full block, feed silence to flush the tail.
         let chunk = chunks.next().unwrap_or_default();
@@ -232,13 +234,31 @@ fn resample_reference(samples: &[f32], sr: u32) -> anyhow::Result<Vec<f32>> {
         remaining = &mut remaining[count..];
         delay = 0;
     }
+
+    // FFT ringing at an abrupt cut can make a silent frame look active.
+    // Map both edges from the original sample positions to avoid drift.
+    let mut gap_start = 0;
+    for (i, &sample) in recording.iter().enumerate() {
+        if sample == 0. {
+            continue;
+        }
+        if i - gap_start >= digital_gap_samples(sr) {
+            resampled[output_len(gap_start)..output_len(i)].fill(0.);
+        }
+        gap_start = i + 1;
+    }
     Ok(output)
+}
+
+// One 10 ms activity frame of exact zeros separates recordings.
+fn digital_gap_samples(sample_rate: u32) -> usize {
+    sample_rate.div_ceil(100) as usize
 }
 
 // Find outer padding and gaps of at least 10 ms separately in each
 // channel. A DC offset on one channel can hide the other's digital gaps.
 fn remove_dc_offset<const N: usize>(mut frames: &mut [[f32; N]], ch: usize, sample_rate: u32) {
-    let gap = sample_rate.div_ceil(100) as usize;
+    let gap = digital_gap_samples(sample_rate);
     while let Some(first) = frames.iter().position(|frame| frame[ch] != 0.) {
         frames = &mut frames[first..];
         let mut end = 1;
@@ -741,6 +761,30 @@ mod tests {
                 assert_eq!(reference_prompt(&actual, false).unwrap(), cue);
                 assert!(actual.seconds > expected.seconds);
             }
+        }
+    }
+
+    #[test]
+    fn resampling_preserves_digital_gaps_at_the_pause_threshold() {
+        for sr in [24000, 16000, 8000, 44100, 48000] {
+            // Four 300 ms bursts with abrupt boundaries and three 100 ms gaps.
+            let burst: Vec<_> = (0..sr * 3 / 10)
+                .map(|i| (std::f32::consts::TAU * 200. * i as f32 / sr as f32).cos() * 0.3)
+                .collect();
+            let mut audio = burst.clone();
+            for _ in 0..3 {
+                audio.resize(audio.len() + (sr / 10) as usize, 0.);
+                audio.extend_from_slice(&burst);
+            }
+            let wav = write_wav_bytes(&audio, sr).unwrap();
+            let metrics = reference_metrics(wav.as_slice()).unwrap();
+            assert_eq!(metrics.seconds, 1.5);
+            assert_eq!(metrics.longest_pause_ms, 100, "{sr} Hz");
+            assert_eq!(metrics.pause_ms, 300, "{sr} Hz");
+            assert_eq!(metrics.pause_ratio, 0.2, "{sr} Hz");
+            assert!(reference_prompt(&metrics, false)
+                .unwrap()
+                .contains("Pause briefly"));
         }
     }
 

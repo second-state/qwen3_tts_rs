@@ -38,6 +38,7 @@ ogg = "0.9"
 
 # HTTP and file handling
 base64 = "0.22"
+same-file = "1.0.6"
 url = "2.5"
 
 # Error handling

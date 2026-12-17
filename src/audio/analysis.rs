@@ -26,8 +26,12 @@ pub struct SpeechMetrics {
     pub pitch_span: Option<f32>,
 }
 
+fn energy(x: &[f32]) -> f64 {
+    x.iter().map(|&v| f64::from(v).powi(2)).sum()
+}
+
 fn power(x: &[f32]) -> f64 {
-    x.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / x.len() as f64
+    energy(x) / x.len() as f64
 }
 
 /// Exclude only exact digital padding. Internal pauses stay in the signal.
@@ -50,8 +54,11 @@ impl SpeechMetrics {
         // Anchor both pause and pitch windows to the unpadded recording.
         // Keep the full signal for duration, RMS and clipping.
         let recording = &samples[unpadded_range(samples)?];
-        for (i, frame) in recording.chunks(240).enumerate() {
-            if power(frame) < 10f64.powf(-4.5) {
+        // Use the full 10 ms window even when the last frame ends early.
+        const FRAME_SAMPLES: usize = 240;
+        let min_energy = 10f64.powf(-4.5) * FRAME_SAMPLES as f64;
+        for (i, frame) in recording.chunks(FRAME_SAMPLES).enumerate() {
+            if energy(frame) < min_energy {
                 continue;
             }
             first.get_or_insert(i);
@@ -176,6 +183,23 @@ mod tests {
                 );
                 assert_eq!(actual.seconds, padded.len() as f64 / 24000.);
                 assert!(actual.rms_dbfs < expected.rms_dbfs);
+            }
+        }
+    }
+
+    #[test]
+    fn partial_final_frame_uses_the_full_activity_window() {
+        let mut audio = tone(200.);
+        audio[0] = 0.01; // Keep the 500 ms tone frame-aligned.
+        audio.resize(60000, 0.);
+        for (amplitude, pause_ms) in [(0.01, 0), (0.1, 2000)] {
+            let mut recording = audio.clone();
+            recording.extend([amplitude, -amplitude]);
+            for padding in [0, 238, 2400] {
+                recording.resize(audio.len() + 2 + padding, 0.);
+                let metrics = SpeechMetrics::measure(&recording).unwrap();
+                assert_eq!(metrics.longest_pause_ms, pause_ms);
+                assert_eq!(metrics.pause_ms, pause_ms);
             }
         }
     }

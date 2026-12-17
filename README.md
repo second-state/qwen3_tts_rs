@@ -150,7 +150,7 @@ libtorch when loading the model. Compare audio and speed on your own CPU.
 ### `tts` — Text-to-Speech
 
 ```
-tts [--device DEVICE] [--precision PRECISION] [--expressive] [--max-pause-ms MS] <model_path> [text] [speaker] [language] [instruction]
+tts [--device DEVICE] [--precision PRECISION] [--output PATH] [--expressive] [--max-pause-ms MS] <model_path> [text] [speaker] [language] [instruction]
 ```
 
 | Argument | Default | Description |
@@ -162,8 +162,7 @@ tts [--device DEVICE] [--precision PRECISION] [--expressive] [--max-pause-ms MS]
 | `instruction` | (empty) | Voice style instruction (1.7B models only) |
 | `--expressive` | off | Use sentence-specific delivery with 1.7B CustomVoice |
 | `--max-pause-ms` | 350 with `--expressive`, otherwise 0 | Limit long pauses at the original playback speed. Set 0 to disable. |
-
-Output: `output.wav` (24 kHz, 16-bit PCM)
+| `--output` | `output.wav` | Destination WAV file (24 kHz, 16-bit PCM) |
 
 **Available speakers** (CustomVoice models): Vivian, Serena, Ryan, Aiden, Uncle_fu, Ono_anna, Sohee, Eric, Dylan
 
@@ -208,6 +207,10 @@ reference WAV is optional. No transcript is needed.
   --prosody-reference story.wav
 ```
 
+To reuse a previous synthesis, pass `--prosody-reference output.wav --output next.wav`.
+The CLI rejects an output path that points to the reference recording,
+including symbolic links and hard links.
+
 Each non-empty line gets its own synthesis call when using narration
 controls. Give one `--emotion` for the whole passage or repeat it once per
 line in order. Repeat `--emphasis` for exact, case-sensitive phrases within
@@ -233,11 +236,13 @@ The CLI checks the duration in the header before loading samples. Incomplete
 recordings and non-finite samples are rejected. Float recordings with peaks
 above full scale are scaled down for analysis.
 Within each channel, the analyzer treats at least 10 ms of consecutive
-zero samples as a gap between recordings and preserves the gap during DC
-correction. It uses pitch variation, the longest internal pause and the
-proportion of time spent in pauses to guide delivery. Digital silence at
-the edges stays out of resampling, pitch and pause analysis. Duration
-and RMS measurements include that silence.
+zero samples as a gap between recordings. It preserves those gaps during DC
+correction and restores digital silence at the corresponding positions
+after resampling. It measures activity in 10 ms frames, counting missing
+samples in the last frame as silence. It uses pitch variation, the longest
+internal pause and the proportion of time spent in pauses to guide delivery.
+Digital silence at the edges stays out of resampling, pitch and pause
+analysis. Duration and RMS measurements include that silence.
 The selected voice stays in use. Exact pitch contours, timing and word
 stress are approximate and the model may ignore cues. Music, background
 noise and very quiet speech can distort the estimates. To copy a speaker's
