@@ -61,7 +61,7 @@ async fn vivian_expressive_wav_and_stream() {
     assert!(samples.iter().any(|s| s.abs() > 0.01));
 
     let stream = synthesize(
-        state,
+        state.clone(),
         json!({
             "input": "真的嗎？太好了！", "language": "chinese", "voice": "vivian",
             "expressive": true, "stream": true, "response_format": "pcm"
@@ -82,4 +82,31 @@ async fn vivian_expressive_wav_and_stream() {
         assert!(pcm.iter().any(|b| *b != 0));
     }
     assert_eq!(events[2]["type"], "speech.audio.done");
+
+    let incremental = synthesize(
+        state,
+        json!({
+            "input":"你猜，信裡說了什麼？", "voice":"vivian", "language":"chinese",
+            "stream":true,"response_format":"pcm","stream_frames":4,
+            "instructions":"帶著好奇提問。"
+        }),
+    )
+    .await;
+    let mut events: Vec<Value> = std::str::from_utf8(&incremental)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(events.pop().unwrap()["type"], "speech.audio.done");
+    assert!(events.len() > 1);
+    for (i, event) in events.iter().enumerate() {
+        assert_eq!(event["type"], "speech.audio.delta");
+        let pcm = STANDARD.decode(event["delta"].as_str().unwrap()).unwrap();
+        assert_eq!(pcm.len() % (1920 * 2), 0);
+        assert!((1..=4 * 1920 * 2).contains(&pcm.len()));
+        if i + 1 < events.len() {
+            assert_eq!(pcm.len(), 4 * 1920 * 2);
+        }
+    }
 }

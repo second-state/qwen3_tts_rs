@@ -52,6 +52,11 @@ pub(super) enum Stage {
 // it takes no timestamps and introduces no extra device synchronization.
 pub(super) trait Trace {
     fn mark(&mut self, _stage: Stage, _outputs: &[&Tensor]) {}
+
+    // The PCM sink consumes complete frames and can stop generation.
+    fn on_frame(&mut self, _frames: &[Tensor]) -> bool {
+        true
+    }
 }
 
 impl Trace for () {}

@@ -10,6 +10,10 @@ use crate::error::{Qwen3TTSError, Result};
 use std::collections::HashMap;
 use crate::tensor::{DType, Device, Tensor};
 
+mod stream;
+use stream::AttentionHistory;
+pub(crate) use stream::VocoderStream;
+
 /// Configuration for the vocoder decoder.
 #[derive(Debug, Clone)]
 pub struct VocoderConfig {
@@ -495,7 +499,11 @@ impl VocoderRotaryEmbedding {
 
     /// Compute cos and sin for given sequence length.
     pub fn forward(&self, seq_len: i64, device: Device) -> (Tensor, Tensor) {
-        let positions: Vec<f32> = (0..seq_len).map(|i| i as f32).collect();
+        self.at(0, seq_len, device)
+    }
+
+    fn at(&self, start: i64, seq_len: i64, device: Device) -> (Tensor, Tensor) {
+        let positions: Vec<f32> = (start..start + seq_len).map(|i| i as f32).collect();
         let positions = Tensor::from_slice_f32(&positions)
             .to_device(device)
             .unsqueeze(1);
@@ -608,6 +616,16 @@ impl VocoderAttention {
 
     /// Forward pass.
     pub fn forward(&self, hidden_states: &Tensor, cos: &Tensor, sin: &Tensor) -> Tensor {
+        self.forward_cached(hidden_states, cos, sin, None)
+    }
+
+    fn forward_cached(
+        &self,
+        hidden_states: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        cache: Option<&mut AttentionHistory>,
+    ) -> Tensor {
         let s = hidden_states.size();
         let batch = s[0];
         let seq_len = s[1];
@@ -631,24 +649,30 @@ impl VocoderAttention {
         // Apply rotary embeddings
         let (q, k) = apply_rotary_pos_emb(&q, &k, cos, sin);
 
+        let (k, v) = match cache {
+            Some(cache) => cache.append(k, v, self.sliding_window),
+            None => (k, v),
+        };
+        let keys = k.size()[2];
+        let past = keys - seq_len;
         // Scaled dot-product attention
         let attn_weights = q.matmul(&k.transpose(-2, -1)) * self.scaling;
 
         // Create causal mask with sliding window using masked_fill to avoid NaN
         let invalid =
-            Tensor::ones(&[seq_len, seq_len], DType::Bool, hidden_states.device()).triu(1);
+            Tensor::ones(&[seq_len, keys], DType::Bool, hidden_states.device()).triu(past + 1);
 
         // Apply sliding window: also mask positions more than sliding_window steps back
-        let invalid = if self.sliding_window > 0 && self.sliding_window < seq_len {
-            let too_far = Tensor::ones(&[seq_len, seq_len], DType::Bool, hidden_states.device())
-                .tril(-(self.sliding_window));
+        let invalid = if self.sliding_window > 0 && self.sliding_window < keys {
+            let too_far = Tensor::ones(&[seq_len, keys], DType::Bool, hidden_states.device())
+                .tril(past - self.sliding_window);
             invalid.logical_or(&too_far)
         } else {
             invalid
         };
 
         // Apply mask: set invalid positions to -inf
-        let attn_mask = Tensor::zeros(&[seq_len, seq_len], DType::Float32, hidden_states.device());
+        let attn_mask = Tensor::zeros(&[seq_len, keys], DType::Float32, hidden_states.device());
         let attn_mask = attn_mask.masked_fill(&invalid, f64::NEG_INFINITY);
         let attn_weights = attn_weights + attn_mask.unsqueeze(0).unsqueeze(0);
 
@@ -746,11 +770,23 @@ impl VocoderTransformerLayer {
 
     /// Forward pass.
     pub fn forward(&self, hidden_states: &Tensor, cos: &Tensor, sin: &Tensor) -> Tensor {
+        self.forward_cached(hidden_states, cos, sin, None)
+    }
+
+    fn forward_cached(
+        &self,
+        hidden_states: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        cache: Option<&mut AttentionHistory>,
+    ) -> Tensor {
         let residual = hidden_states;
 
         // Self attention
         let hidden_states = self.input_layernorm.forward(hidden_states);
-        let hidden_states = self.self_attn.forward(&hidden_states, cos, sin);
+        let hidden_states = self
+            .self_attn
+            .forward_cached(&hidden_states, cos, sin, cache);
         let hidden_states = residual + self.self_attn_layer_scale.forward(&hidden_states);
 
         // MLP
@@ -848,6 +884,15 @@ impl VocoderTransformer {
 
     /// Forward pass.
     pub fn forward(&self, hidden: &Tensor) -> Tensor {
+        self.forward_cached(hidden, 0, None)
+    }
+
+    fn forward_cached(
+        &self,
+        hidden: &Tensor,
+        start: i64,
+        mut cache: Option<&mut [AttentionHistory]>,
+    ) -> Tensor {
         // hidden: [batch, latent_dim, seq_len] -> transpose to [batch, seq_len, latent_dim]
         let hidden = hidden.transpose(1, 2);
 
@@ -857,11 +902,16 @@ impl VocoderTransformer {
 
         // Get sequence length and compute rotary embeddings
         let seq_len = hidden.size()[1];
-        let (cos, sin) = self.rotary_emb.forward(seq_len, hidden.device());
+        let (cos, sin) = self.rotary_emb.at(start, seq_len, hidden.device());
 
         // Run through transformer layers
-        for layer in &self.layers {
-            hidden = layer.forward(&hidden, &cos, &sin);
+        for (index, layer) in self.layers.iter().enumerate() {
+            hidden = layer.forward_cached(
+                &hidden,
+                &cos,
+                &sin,
+                cache.as_deref_mut().map(|c| &mut c[index]),
+            );
         }
 
         // Final norm
