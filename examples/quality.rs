@@ -76,6 +76,27 @@ fn review(a: &SpeechMetrics, b: &SpeechMetrics) -> Vec<&'static str> {
     flags
 }
 
+// A bare BPE tokenizer can silently drop Mandarin while still encoding English.
+fn validate_prompts(
+    tokenize: impl Fn(&str) -> qwen3_tts_rs::Result<Vec<u32>>,
+) -> anyhow::Result<()> {
+    for case in CASES {
+        for (field, input) in [("text", case.text), ("instruction", case.instruction)] {
+            if input.is_empty() {
+                continue;
+            }
+            let tokens = tokenize(input)
+                .with_context(|| format!("{}: failed to tokenize {field}", case.name))?;
+            ensure!(
+                !tokens.is_empty(),
+                "{}: {field} produced zero tokens. Generate tokenizer.json for this model before running quality.",
+                case.name
+            );
+        }
+    }
+    Ok(())
+}
+
 fn render(
     model_path: &Path,
     dir: &Path,
@@ -86,6 +107,7 @@ fn render(
     Prosody::default()
         .validate(model.config(), CASES[0].instruction, false)
         .map_err(anyhow::Error::msg)?;
+    validate_prompts(|input| model.tokenize(input))?;
     let mut metrics = vec![];
     for case in CASES {
         ensure!(
@@ -227,6 +249,33 @@ fn publish(dir: &Path, output: &Path) -> anyhow::Result<()> {
         fs::rename(dir.join(name), output.join(name))?;
     }
     Ok(())
+}
+
+#[test]
+fn rejects_discarded_mandarin_even_when_english_encodes() {
+    let err =
+        validate_prompts(|input| Ok(if input.is_ascii() { vec![1] } else { vec![] })).unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("question: text produced zero tokens"));
+    assert!(err.to_string().contains("tokenizer.json"));
+}
+
+#[test]
+fn validates_late_instructions_but_skips_intentionally_empty_ones() {
+    let narration = CASES.iter().find(|case| case.name == "narration").unwrap();
+    let err = validate_prompts(|input| {
+        assert!(!input.is_empty());
+        Ok(if input == narration.instruction {
+            vec![]
+        } else {
+            vec![1]
+        })
+    })
+    .unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("narration: instruction produced zero tokens"));
 }
 
 #[test]

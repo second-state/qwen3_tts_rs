@@ -616,6 +616,12 @@ a separate process with `--precision` and `/usr/bin/time -v` on Linux.
 
 ### INT8 speech regression checks
 
+[Generate `tokenizer.json`](#download-models-and-generate-tokenizer) for the
+model first. The fallback using only `vocab.json` and `merges.txt` can silently
+discard Mandarin. Before each synthesis pass, the example checks that every
+prompt and nonempty instruction produces tokens. A failed check leaves the
+previous report intact, even without `--strict`.
+
 ```bash
 OMP_WAIT_POLICY=PASSIVE cargo run --release --example quality -- \
   models/Qwen3-TTS-12Hz-1.7B-CustomVoice --threads 4
