@@ -18,6 +18,16 @@ use std::collections::HashMap;
 use std::path::Path;
 use tokenizers::Tokenizer;
 
+mod profile;
+pub use profile::InferenceProfile;
+use profile::{Profiler, Stage, Trace};
+
+#[derive(Clone, Copy)]
+struct Sampling {
+    temperature: f64,
+    top_k: i64,
+}
+
 /// A decoder lives for one generation, never on a shared model. Both transformers
 /// consume their prompt once and then receive only the newest position.
 struct Decoder<'a> {
@@ -257,8 +267,8 @@ impl CodePredictor {
             &mut decoder,
             main_hidden,
             code_0_embedding,
-            temperature,
-            top_k,
+            Sampling { temperature, top_k },
+            &mut (),
         )
         .0
     }
@@ -270,8 +280,8 @@ impl CodePredictor {
         decoder: &mut Decoder<'_>,
         main_hidden: &Tensor,
         code_0_embedding: &Tensor,
-        temperature: f64,
-        top_k: i64,
+        sampling: Sampling,
+        trace: &mut impl Trace,
     ) -> (Vec<i64>, Tensor) {
         decoder.reset();
         let mut codes = Vec::with_capacity(self.lm_heads.len());
@@ -283,7 +293,9 @@ impl CodePredictor {
             }
             let hidden = decoder.forward(input);
             let logits = head.forward(&hidden.squeeze_dim(1));
-            let code = sample(logits, temperature, top_k);
+            trace.mark(Stage::PredictorStep, &[&logits]);
+            let code = sample(logits, sampling.temperature, sampling.top_k);
+            trace.mark(Stage::Sampling, &[&code]);
             input = embedding.index_select(0, &code).unsqueeze(0);
             sum = &sum + &input;
             codes.push(code);
@@ -800,13 +812,19 @@ impl TalkerModel {
     fn predict_code_0(
         &self,
         normed_hidden: &Tensor,
-        temperature: f64,
-        top_k: i64,
+        sampling: Sampling,
         repetition_penalty: f64,
         past_codes: &[i64],
+        trace: &mut impl Trace,
     ) -> i64 {
         let last_hidden = normed_hidden.select(1, normed_hidden.size()[1] - 1);
         let mut logits = self.codec_head.forward(&last_hidden);
+        let stage = if past_codes.is_empty() {
+            Stage::Prefill
+        } else {
+            Stage::TalkerDecode
+        };
+        trace.mark(stage, &[&logits]);
 
         // Apply repetition penalty to previously generated codes
         if repetition_penalty != 1.0 && !past_codes.is_empty() {
@@ -829,9 +847,12 @@ impl TalkerModel {
             logits = Tensor::from_slice_f32(&modified)
                 .reshape(&logits.size())
                 .to_device(self.device);
+            trace.mark(Stage::RepetitionPenalty, &[&logits]);
         }
 
-        sample(logits, temperature, top_k).int64_value(&[0])
+        let code = sample(logits, sampling.temperature, sampling.top_k).int64_value(&[0]);
+        trace.mark(Stage::Sampling, &[]);
+        code
     }
 
     /// Generate all codes (code 0 from codec_head, codes 1-15 from code predictor).
@@ -843,6 +864,25 @@ impl TalkerModel {
         top_k: i64,
         eos_code: i64,
         tts_pad_embed: &Tensor,
+    ) -> Vec<Vec<i64>> {
+        self.generate_codes_traced(
+            input_embeddings,
+            max_codes,
+            Sampling { temperature, top_k },
+            eos_code,
+            tts_pad_embed,
+            &mut (),
+        )
+    }
+
+    fn generate_codes_traced(
+        &self,
+        input_embeddings: &Tensor,
+        max_codes: i64,
+        sampling: Sampling,
+        eos_code: i64,
+        tts_pad_embed: &Tensor,
+        trace: &mut impl Trace,
     ) -> Vec<Vec<i64>> {
         #[cfg(feature = "tch-backend")]
         let _guard = tch::no_grad_guard();
@@ -856,15 +896,16 @@ impl TalkerModel {
         let mut input = input_embeddings.shallow_clone();
 
         for step in 0..max_codes {
+            trace.mark(Stage::Reset, &[]);
             let normed_hidden = decoder.forward(input);
 
             // Predict code 0 from main model (with repetition penalty)
             let code_0 = self.predict_code_0(
                 &normed_hidden,
-                temperature,
-                top_k,
+                sampling,
                 repetition_penalty,
                 &past_code_0s,
+                trace,
             );
 
             // Track past code 0s for repetition penalty
@@ -883,12 +924,13 @@ impl TalkerModel {
                 &mut predictor_decoder,
                 &normed_hidden,
                 &code_0_embed,
-                temperature,
-                top_k,
+                sampling,
+                trace,
             );
             codes.insert(0, code_0);
             all_codes.push(codes);
             input = &sum + tts_pad_embed;
+            trace.mark(Stage::FrameComplete, &[&input]);
 
             if step % 10 == 0 {
                 println!("  Generated {} code frames", step + 1);
@@ -1119,6 +1161,59 @@ impl TTSInference {
         top_k: i64,
         max_codes: i64,
     ) -> Result<(Vec<f32>, u32)> {
+        self.generate_traced(
+            text,
+            speaker,
+            language,
+            Sampling { temperature, top_k },
+            max_codes,
+            &mut (),
+        )
+    }
+
+    /// Profile the same preset synthesis as [`Self::generate_with_params`].
+    /// Requires real vocoder output. Measure time to audio at the return of
+    /// this call, since the vocoder decodes the whole utterance at once.
+    pub fn generate_profiled(
+        &self,
+        text: &str,
+        speaker: &str,
+        language: &str,
+        temperature: f64,
+        top_k: i64,
+        max_codes: i64,
+    ) -> Result<(Vec<f32>, u32, InferenceProfile)> {
+        if !self.has_vocoder() {
+            return Err(Qwen3TTSError::Generation(
+                "Profiling requires a vocoder".into(),
+            ));
+        }
+        let mut profiler = Profiler::new(self.device);
+        let (samples, sr) = self.generate_traced(
+            text,
+            speaker,
+            language,
+            Sampling { temperature, top_k },
+            max_codes,
+            &mut profiler,
+        )?;
+        if profiler.stats.frames == 0 {
+            return Err(Qwen3TTSError::Generation(
+                "No codec frames to profile".into(),
+            ));
+        }
+        Ok((samples, sr, profiler.stats))
+    }
+
+    fn generate_traced(
+        &self,
+        text: &str,
+        speaker: &str,
+        language: &str,
+        sampling: Sampling,
+        max_codes: i64,
+        trace: &mut impl Trace,
+    ) -> Result<(Vec<f32>, u32)> {
         // Get speaker ID
         let speaker_id = self
             .config
@@ -1176,6 +1271,7 @@ impl TTSInference {
         let assistant_id = self.config.assistant_token_id as i64;
 
         // Tokenize just the text content
+        trace.mark(Stage::Reset, &[]);
         let text_tokens = self.tokenize(text)?;
         let text_ids: Vec<i64> = text_tokens.iter().map(|&id| id as i64).collect();
 
@@ -1188,6 +1284,7 @@ impl TTSInference {
         let mut token_ids_i64 = vec![im_start, assistant_id, newline_id];
         token_ids_i64.extend_from_slice(&text_ids);
         token_ids_i64.extend_from_slice(&[im_end, newline_id, im_start, assistant_id, newline_id]);
+        trace.mark(Stage::Tokenization, &[]);
 
         println!(
             "Token sequence: {} tokens, first 3 = {:?}, text = {} tokens, last 5 = {:?}",
@@ -1199,6 +1296,7 @@ impl TTSInference {
 
         // Build dual-stream input embeddings
         println!("Building input embeddings...");
+        trace.mark(Stage::Reset, &[]);
         let input_embeddings = self.talker.build_input_embeddings(
             &token_ids_i64,
             speaker_id,
@@ -1215,25 +1313,28 @@ impl TTSInference {
 
         // Pre-compute tts_pad embedding for trailing text during generation
         let tts_pad_embed = self.talker.embed_text(&[tts_pad_id]); // [1, 1, 1024]
+        trace.mark(Stage::Embedding, &[&input_embeddings, &tts_pad_embed]);
 
         // Generate codes autoregressively
         println!(
             "Generating audio codes (temp={}, top_k={}, max={})...",
-            temperature, top_k, max_codes
+            sampling.temperature, sampling.top_k, max_codes
         );
-        let codes = self.talker.generate_codes(
+        let codes = self.talker.generate_codes_traced(
             &input_embeddings,
             max_codes,
-            temperature,
-            top_k,
+            sampling,
             codec_eos_id,
             &tts_pad_embed,
+            trace,
         );
         println!("Generated {} code frames", codes.len());
 
         // Convert codes to audio using vocoder
         let sample_rate = 24000u32;
+        trace.mark(Stage::Reset, &[]);
         let waveform = if let Some(audio) = self.decode_codes_to_audio(&codes) {
+            trace.mark(Stage::Vocoder, &[]);
             audio
         } else if codes.is_empty() {
             println!("Warning: No codes generated, returning silence");
@@ -1828,7 +1929,16 @@ mod tests {
                 let row = predictor.code_embeddings[i].narrow(0, id, 1).unsqueeze(0);
                 prefix = Tensor::cat(&[prefix, row], 1);
             }
-            let (ids, sum) = predictor.generate_frame(&mut decoder, &main, &first, 0., 0);
+            let (ids, sum) = predictor.generate_frame(
+                &mut decoder,
+                &main,
+                &first,
+                Sampling {
+                    temperature: 0.,
+                    top_k: 0,
+                },
+                &mut (),
+            );
             assert_eq!(ids, expected);
             let expected_sum = prefix.narrow(1, 1, 16).sum_dim(&[1], true);
             assert!(sum
