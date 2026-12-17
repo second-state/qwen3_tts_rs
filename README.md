@@ -221,10 +221,13 @@ Add `--expressive` for sentence-specific directions within a paragraph.
 Omit it or use `--max-pause-ms 0` to preserve long pauses.
 
 Use a clear mono or stereo speech WAV lasting 0.5–30 seconds at 8–96 kHz.
-The analyzer supports both packed 24-bit PCM and 24 valid bits left-aligned
-in a 32-bit container. It normally averages stereo channels. If opposite
-polarity causes the mix to lose more than 10 dB relative to the average
-channel power, it uses the stronger channel for the entire recording.
+The analyzer skips RIFF metadata and its padding. It supports both packed
+24-bit PCM and 24 valid bits left-aligned in a 32-bit container.
+It normally averages stereo channels. When comparing channel power, it
+excludes digital silence at the edges and removes each channel's DC offset.
+If opposite polarity causes the mix to lose more than 10 dB relative to
+the average channel power, it uses the stronger channel for the entire
+recording.
 
 The CLI checks the duration in the header before loading samples. Incomplete
 recordings and non-finite samples are rejected. Float recordings with peaks

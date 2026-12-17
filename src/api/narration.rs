@@ -7,7 +7,7 @@ use super::prosody::{Prosody, Utterance};
 use crate::audio::{analysis::SpeechMetrics, normalize_audio};
 use anyhow::{ensure, Context};
 use rubato::{FftFixedInOut, Resampler};
-use std::io::Read;
+use std::io::{self, Read};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// Speaking pace requested from the model before synthesis.
@@ -225,27 +225,76 @@ fn resample_reference(samples: &[f32], sr: u32) -> anyhow::Result<Vec<f32>> {
     Ok(output)
 }
 
-// A frame (10 ms) of exact zeros can separate recordings with different
-// offsets. Leave these gaps and outer padding untouched. Short zero
-// crossings within speech still contribute to the recording's mean.
-fn remove_dc_offset(mut samples: &mut [f32], sample_rate: u32) {
+// Use the same boundaries for mono DC correction and stereo energy.
+// Ignore outer padding and gaps of at least 10 ms of digital silence
+// on all channels, but keep short zero crossings within each recording.
+fn for_each_recording<T: Default + PartialEq>(
+    mut frames: &mut [T],
+    sample_rate: u32,
+    mut process: impl FnMut(&mut [T]),
+) {
+    let silence = T::default();
     let gap = sample_rate.div_ceil(100) as usize;
-    while let Some(first) = samples.iter().position(|&x| x != 0.) {
-        samples = &mut samples[first..];
+    while let Some(first) = frames.iter().position(|frame| *frame != silence) {
+        frames = &mut frames[first..];
         let mut end = 1;
-        for (i, &x) in samples.iter().enumerate().skip(1) {
-            if x != 0. {
+        for (i, frame) in frames.iter().enumerate().skip(1) {
+            if *frame != silence {
                 end = i + 1;
             } else if i + 1 - end >= gap {
                 break;
             }
         }
-        let (recording, rest) = samples.split_at_mut(end);
+        let (recording, rest) = frames.split_at_mut(end);
+        process(recording);
+        frames = rest;
+    }
+}
+
+fn remove_dc_offset(samples: &mut [f32], sample_rate: u32) {
+    for_each_recording(samples, sample_rate, |recording| {
         let mean = recording.iter().map(|&x| f64::from(x)).sum::<f64>() / recording.len() as f64;
         for sample in recording {
             *sample -= mean as f32;
         }
-        samples = rest;
+    });
+}
+
+// Hound 3.5.1 skips unknown RIFF chunks without their word-alignment
+// padding. Stream past metadata and replay just the format and data
+// headers to hound, leaving the sample payload unread until validation.
+fn reference_reader(mut wav: impl Read) -> anyhow::Result<hound::WavReader<impl Read>> {
+    let file_size = hound::read_wave_header(&mut wav)?;
+    let mut wav = wav.take(file_size.saturating_sub(12));
+    let mut header = b"RIFF\0\0\0\0WAVE".to_vec();
+    loop {
+        let mut chunk = [0; 8];
+        wav.read_exact(&mut chunk)?;
+        let size = u32::from_le_bytes(chunk[4..].try_into().unwrap());
+        let padded = u64::from(size).next_multiple_of(2);
+        match &chunk[..4] {
+            b"fmt " => {
+                // PCM, WAVEFORMATEX and WAVEFORMATEXTENSIBLE.
+                ensure!(
+                    header.len() == 12 && matches!(size, 16 | 18 | 40),
+                    "Invalid fmt chunk"
+                );
+                header.extend_from_slice(&chunk);
+                header.resize(20 + size as usize, 0);
+                wav.read_exact(&mut header[20..])?;
+            }
+            b"data" => {
+                header.extend_from_slice(&chunk);
+                let riff_size =
+                    u32::try_from(padded + header.len() as u64 - 8).context("Invalid data size")?;
+                header[4..8].copy_from_slice(&riff_size.to_le_bytes());
+                return Ok(hound::WavReader::new(io::Cursor::new(header).chain(wav))?);
+            }
+            _ => {
+                let skipped = io::copy(&mut wav.by_ref().take(padded), &mut io::sink())?;
+                ensure!(skipped == padded, "Incomplete RIFF metadata");
+            }
+        }
     }
 }
 
@@ -283,23 +332,24 @@ impl hound::Sample for ReferencePcm {
 }
 
 fn downmix_reference(samples: &mut Vec<f32>, sample_rate: u32) {
-    let (stereo, _) = samples.as_chunks::<2>();
+    let (stereo, _) = samples.as_chunks_mut::<2>();
     let len = stereo.len();
     let (mut left, mut right, mut mix) = (0., 0., 0.);
-    // Measure AC energy in short blocks so microphone offsets and padding
-    // don't mask cancellation. Use one channel choice for the whole clip.
-    for block in stereo.chunks(sample_rate.div_ceil(100) as usize) {
-        let mean =
-            |ch: usize| block.iter().map(|p| f64::from(p[ch])).sum::<f64>() / block.len() as f64;
+    // Measure AC energy without counting transitions between digital padding
+    // and a shared DC offset. Keep the samples intact until after downmixing.
+    for_each_recording(stereo, sample_rate, |recording| {
+        let mean = |ch: usize| {
+            recording.iter().map(|p| f64::from(p[ch])).sum::<f64>() / recording.len() as f64
+        };
         let (l_mean, r_mean) = (mean(0), mean(1));
-        for &[l, r] in block {
+        for &[l, r] in recording.iter() {
             let l = f64::from(l) - l_mean;
             let r = f64::from(r) - r_mean;
             left += l * l;
             right += r * r;
             mix += ((l + r) * 0.5).powi(2);
         }
-    }
+    });
 
     // Fall back only if averaging loses more than 10 dB relative to
     // the mean channel power, as with opposite-polarity microphone pairs.
@@ -316,7 +366,7 @@ fn downmix_reference(samples: &mut Vec<f32>, sample_rate: u32) {
 }
 
 fn reference_metrics(wav: impl Read) -> anyhow::Result<SpeechMetrics> {
-    let reader = hound::WavReader::new(wav).context("Invalid prosody_reference WAV")?;
+    let reader = reference_reader(wav).context("Invalid prosody_reference WAV")?;
     let spec = reader.spec();
     ensure!(
         (1..=2).contains(&spec.channels) && (8000..=96000).contains(&spec.sample_rate),
@@ -685,6 +735,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn riff_metadata_is_word_aligned_before_format_and_audio() {
+        let wav = write_wav_bytes(&tone(200.), 16000).unwrap();
+        let expected = reference_metrics(wav.as_slice()).unwrap();
+        // The pad byte is outside the chunk's declared payload. Include
+        // even-length metadata and a false "data" tag in the payload too.
+        let mut tagged = wav;
+        tagged.splice(36..36, *b"JUNK\x01\0\0\0x\0JUNK\x04\0\0\0data");
+        tagged.splice(12..12, *b"JUNK\x03\0\0\0abc\0");
+        let size = (tagged.len() - 8) as u32;
+        tagged[4..8].copy_from_slice(&size.to_le_bytes());
+        let actual = reference_metrics(tagged.as_slice()).unwrap();
+        assert_eq!(actual.seconds, expected.seconds);
+        assert_eq!(actual.pitch_hz, expected.pitch_hz);
+        assert_eq!(actual.rms_dbfs, expected.rms_dbfs);
+        assert!(reference_metrics(&tagged[..23]).is_err());
+        tagged.remove(23); // Missing pad byte before the fmt chunk.
+        assert!(reference_metrics(tagged.as_slice()).is_err());
+    }
+
     fn pcm24_reference(channels: u16, width: u16, samples: impl Iterator<Item = i32>) -> Vec<u8> {
         let spec = hound::WavSpec {
             channels,
@@ -749,6 +819,31 @@ mod tests {
             assert_eq!(actual.pitch_hz, expected.pitch_hz);
             assert_eq!(actual.rms_dbfs, expected.rms_dbfs);
         }
+    }
+
+    #[test]
+    fn stereo_cancellation_ignores_padding_around_dc_biased_speech() {
+        let voice = (0..12000).flat_map(|i| {
+            let x =
+                0.025 * std::f32::consts::SQRT_2 * (std::f32::consts::TAU * i as f32 / 120.).sin();
+            [0.1 + x, 0.1 - x].map(|s| (s * 8388608.) as i32)
+        });
+        let measure = |padding: usize| {
+            let zeros = std::iter::repeat_n(0, padding * 2);
+            let stereo = zeros.clone().chain(voice.clone()).chain(zeros);
+            let wav = pcm24_reference(2, 24, stereo);
+            reference_metrics(wav.as_slice()).unwrap()
+        };
+        let expected = measure(0);
+        assert_eq!(expected.pitch_hz, Some(200.));
+        // The 5 ms edges straddle 10 ms analysis windows.
+        let padded = measure(120);
+        assert_eq!(padded.seconds, 0.51);
+        assert_eq!(padded.pitch_hz, expected.pitch_hz);
+        assert_eq!(
+            reference_prompt(&padded, false).unwrap(),
+            reference_prompt(&expected, false).unwrap()
+        );
     }
 
     fn float_reference(channels: u16, first: f32, amplitude: f32) -> Vec<u8> {
