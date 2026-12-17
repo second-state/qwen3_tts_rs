@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Descriptive speech measurements on mono 24 kHz samples.
+
+/// Timing, level and approximate pitch. Listen to the recording to check words and delivery.
+#[derive(Debug, serde::Serialize)]
+pub struct SpeechMetrics {
+    /// Duration including silence.
+    pub seconds: f64,
+    /// RMS level relative to full scale.
+    pub rms_dbfs: f64,
+    /// Samples outside the WAV range before encoding.
+    pub clipped: usize,
+    /// Longest internal gap below -45 dBFS, in 10 ms steps.
+    pub longest_pause_ms: usize,
+    /// Total internal silence in gaps at least 100 ms long.
+    pub pause_ms: usize,
+    /// Median estimated fundamental frequency of periodic windows.
+    pub pitch_hz: Option<f32>,
+    /// 10th to 90th percentile pitch span in semitones.
+    pub pitch_span: Option<f32>,
+}
+
+fn power(x: &[f32]) -> f64 {
+    x.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / x.len() as f64
+}
+
+impl SpeechMetrics {
+    /// Returns None for empty, silent or non-finite recordings.
+    pub fn measure(samples: &[f32]) -> Option<Self> {
+        if samples.is_empty() || samples.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        let mut last = None;
+        let mut longest = 0;
+        let mut pauses = 0;
+        for (i, frame) in samples.chunks(240).enumerate() {
+            if power(frame) < 10f64.powf(-4.5) {
+                continue;
+            }
+            if let Some(prev) = last {
+                let ms = (i - prev - 1) * 10;
+                if ms >= 100 {
+                    pauses += ms;
+                }
+                longest = longest.max(ms);
+            }
+            last = Some(i);
+        }
+        last?;
+        let mut pitches: Vec<_> = samples
+            .windows(960)
+            .step_by(480)
+            .filter_map(pitch)
+            .collect();
+        pitches.sort_by(f32::total_cmp);
+        let pitch_hz = pitches.get(pitches.len() / 2).copied();
+        let pitch_span = (pitches.len() >= 5).then(|| {
+            let ratio = pitches[pitches.len() * 9 / 10] / pitches[pitches.len() / 10];
+            12. * ratio.log2()
+        });
+        Some(Self {
+            seconds: samples.len() as f64 / 24000.,
+            rms_dbfs: 10. * power(samples).log10(),
+            clipped: samples.iter().filter(|v| v.abs() > 1.).count(),
+            longest_pause_ms: longest,
+            pause_ms: pauses,
+            pitch_hz,
+            pitch_span,
+        })
+    }
+}
+
+// Average groups of three samples to work at 8 kHz. Pick the first strong
+// autocorrelation peak near the best match to avoid counting repeated periods.
+fn pitch(frame: &[f32]) -> Option<f32> {
+    if power(frame) < 1e-4 {
+        return None;
+    }
+    let mut x = [0f32; 320];
+    let mean = frame.iter().sum::<f32>() / 960.;
+    for (out, group) in x.iter_mut().zip(frame.as_chunks::<3>().0) {
+        *out = group.iter().sum::<f32>() / 3. - mean;
+    }
+    let mut corr = [0f32; 118];
+    let mut best = 0f32;
+    for (lag, v) in corr.iter_mut().enumerate().skip(15) {
+        let (mut xy, mut xx, mut yy) = (0., 0., 0.);
+        for (&a, &b) in x.iter().zip(&x[lag..]) {
+            xy += a * b;
+            xx += a * a;
+            yy += b * b;
+        }
+        *v = xy / (xx * yy).sqrt().max(1e-10);
+        best = best.max(*v);
+    }
+    let lag = (16..117).find(|&i| {
+        corr[i] >= 0.65f32.max(best * 0.9) && corr[i] >= corr[i - 1] && corr[i] > corr[i + 1]
+    })?;
+    Some(8000. / lag as f32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tone(hz: f32) -> Vec<f32> {
+        (0..12000)
+            .map(|i| (std::f32::consts::TAU * hz * i as f32 / 24000.).sin() * 0.5)
+            .collect()
+    }
+
+    #[test]
+    fn counts_internal_pauses_and_estimates_pitch() {
+        let high = tone(200.);
+        let sustained = SpeechMetrics::measure(&high).unwrap();
+        assert_eq!(sustained.pitch_hz, Some(200.));
+        assert_eq!(sustained.pitch_span, Some(0.));
+        assert!((sustained.rms_dbfs + 9.03).abs() < 0.01);
+        let audio = [
+            vec![0.; 9600],
+            high,
+            vec![0.; 4800],
+            tone(100.),
+            vec![0.; 9600],
+        ]
+        .concat();
+        let stats = SpeechMetrics::measure(&audio).unwrap();
+        assert_eq!(stats.seconds, 2.);
+        assert_eq!(stats.longest_pause_ms, 200);
+        assert_eq!(stats.pause_ms, 200);
+        assert_eq!(stats.pitch_span, Some(12.));
+        assert_eq!(stats.clipped, 0);
+    }
+
+    #[test]
+    fn rejects_invalid_audio_and_allows_unvoiced_samples() {
+        for x in [&[][..], &[0.; 2400], &[1., f32::NAN], &[f32::INFINITY]] {
+            assert!(SpeechMetrics::measure(x).is_none());
+        }
+        let stats = SpeechMetrics::measure(&[-1.1, 1.1, 0., 1.]).unwrap();
+        assert_eq!(stats.clipped, 2);
+        assert!(stats.pitch_hz.is_none() && stats.pitch_span.is_none());
+    }
+}

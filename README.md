@@ -614,6 +614,27 @@ For equal-length performance measurements, omit `--text` and use `--frames 24`
 with the default long prompt. For peak process memory, run each precision in
 a separate process with `--precision` and `/usr/bin/time -v` on Linux.
 
+### INT8 speech regression checks
+
+```bash
+OMP_WAIT_POLICY=PASSIVE cargo run --release --example quality -- \
+  models/Qwen3-TTS-12Hz-1.7B-CustomVoice --threads 4
+```
+
+Open `target/audio-quality/index.html` to compare greedy FP32 and INT8 WAVs
+side by side. Check Vivian's question and longer story for missing or repeated
+words, the pronunciation of 櫃檯 (guì tái), the pause before the turn
+and the final question. Check Serena's time
+and floor numbers and Ryan's shift from quiet to excited speech.
+Use `--output-dir` to retain separate runs.
+
+`metrics.json` includes the prompts, duration, RMS, clipping, internal silence
+and approximate pitch statistics. Pitch estimates can miss unvoiced speech
+or jump an octave. Listen to both clips to assess pronunciation and delivery.
+Silent, invalid or frame-limited synthesis fails the run. With `--strict`,
+clipping or changes over 25% in duration, 6 dB in level or 400 ms in longest
+pause also fail the run after the report is written.
+
 ### CPU precision measurements
 
 On an Intel Core i7-10700 with libtorch 2.7.1 CPU, INT8 reduced mean synthesis
