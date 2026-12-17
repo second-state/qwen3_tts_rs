@@ -21,7 +21,7 @@ use qwen3_tts_rs::audio::write_wav_file;
 use qwen3_tts_rs::audio_encoder::AudioEncoder;
 use qwen3_tts_rs::inference::TTSInference;
 use qwen3_tts_rs::speaker_encoder::SpeakerEncoder;
-use qwen3_tts_rs::tensor::Device;
+use qwen3_tts_rs::tensor::{Device, Precision};
 use std::path::Path;
 
 /// Clone a voice using an optional reference transcript for ICL.
@@ -30,6 +30,9 @@ struct Args {
     /// Compute device (auto, cpu, cuda, cuda:N or metal, depending on backend).
     #[arg(long, default_value = "auto")]
     device: String,
+    /// Precision for the Talker, CodePredictor and KV caches.
+    #[arg(long, value_enum, default_value_t)]
+    precision: Precision,
     model_path: String,
     ref_audio: String,
     #[arg(
@@ -61,11 +64,12 @@ fn main() -> anyhow::Result<()> {
     println!();
 
     let device = Device::select(&args.device)?;
-    println!("Device: {device}");
+    println!("Device: {device}, precision: {}", args.precision);
 
     // Step 1: Load model
     println!("Loading model from: {}", model_path);
-    let inference = TTSInference::new(Path::new(model_path), device)?;
+    let inference =
+        TTSInference::new_with_precision(Path::new(model_path), device, args.precision)?;
 
     // Step 2: Load speaker encoder from the same weights
     println!();
@@ -214,9 +218,10 @@ mod tests {
         for extra in [vec![], vec!["hello", "english"]] {
             let mut args = vec!["voice_clone", "model", "ref.wav"];
             args.extend(extra);
-            args.extend(["--device", "cuda:1"]);
+            args.extend(["--device", "cuda:1", "--precision", "bf16"]);
             let args = Args::try_parse_from(args).unwrap();
             assert_eq!(args.device, "cuda:1");
+            assert_eq!(args.precision, Precision::Bf16);
             assert!(args.ref_text.is_none());
         }
     }

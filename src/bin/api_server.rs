@@ -14,7 +14,7 @@ use qwen3_tts_rs::api::routes::{self, AppState, Models};
 use qwen3_tts_rs::audio_encoder::AudioEncoder;
 use qwen3_tts_rs::inference::TTSInference;
 use qwen3_tts_rs::speaker_encoder::SpeakerEncoder;
-use qwen3_tts_rs::tensor::Device;
+use qwen3_tts_rs::tensor::{Device, Precision};
 
 use axum::routing::{get, post};
 use axum::Router;
@@ -28,6 +28,9 @@ struct Args {
     /// Compute device (auto, cpu, cuda, cuda:N or metal, depending on backend).
     #[arg(long, default_value = "auto")]
     device: String,
+    /// Precision for the Talker, CodePredictor and KV caches.
+    #[arg(long, value_enum, default_value_t)]
+    precision: Precision,
     /// Path to the model directory
     model_path: String,
 
@@ -54,11 +57,11 @@ async fn main() -> anyhow::Result<()> {
     let model_path = Path::new(&args.model_path);
 
     let device = Device::select(&args.device)?;
-    tracing::info!("Device: {device}");
+    tracing::info!("Device: {device}, precision: {}", args.precision);
 
     // Load main inference model
     tracing::info!("Loading TTS model from: {}", model_path.display());
-    let inference = TTSInference::new(model_path, device)?;
+    let inference = TTSInference::new_with_precision(model_path, device, args.precision)?;
 
     // Try to load speaker encoder for voice cloning
     let speaker_encoder = {

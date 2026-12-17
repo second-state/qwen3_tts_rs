@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Opt-in end-to-end smoke test for preset speech, using the local CPU model.
+//! Set QWEN3_TTS_TEST_PRECISION to fp16 or bf16 to exercise reduced precision.
 #![cfg(feature = "tch-backend")]
 
 use axum::{body::to_bytes, extract::State, Json};
 use base64::{engine::general_purpose::STANDARD, Engine};
+use clap::ValueEnum;
 use qwen3_tts_rs::{
     api::routes::{speech, AppState, Models},
     audio::load_wav_bytes,
     inference::TTSInference,
-    tensor::Device,
+    tensor::{Device, Precision},
 };
 use serde_json::{json, Value};
 use std::path::Path;
@@ -31,8 +33,18 @@ async fn synthesize(state: AppState, body: Value) -> Vec<u8> {
 #[ignore = "requires models/Qwen3-TTS-12Hz-1.7B-CustomVoice and CPU inference"]
 async fn vivian_expressive_wav_and_stream() {
     let path = Path::new("models/Qwen3-TTS-12Hz-1.7B-CustomVoice");
+    let inference = match std::env::var("QWEN3_TTS_TEST_PRECISION") {
+        Ok(name) => {
+            let precision = Precision::from_str(&name, false).unwrap();
+            let model = TTSInference::new_with_precision(path, Device::Cpu, precision).unwrap();
+            assert_eq!(model.precision(), precision);
+            model
+        }
+        Err(_) => TTSInference::new(path, Device::Cpu).unwrap(),
+    };
+    assert!(inference.has_vocoder());
     let state = Arc::new(Mutex::new(Models {
-        inference: TTSInference::new(path, Device::Cpu).unwrap(),
+        inference,
         speaker_encoder: None,
         audio_encoder: None,
     }));
