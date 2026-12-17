@@ -5,6 +5,7 @@
 // 2. Emits linker directives for mlx-c, MLX, Metal, and system frameworks
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(libtorch_cuda)");
     #[cfg(feature = "tch-backend")]
     link_cuda();
 
@@ -21,10 +22,14 @@ fn link_cuda() {
     // CUDA kernels register at library load time, without a direct symbol
     // reference from our binaries. Linux --as-needed can otherwise drop them.
     if let Some(dir) = std::env::var_os("DEP_TCH_LIBTORCH_LIB") {
-        if std::path::Path::new(&dir)
-            .join("libtorch_cuda.so")
-            .is_file()
-        {
+        let dir = std::path::Path::new(&dir);
+        // Watch the directory even in CPU builds so installing the CUDA
+        // variant under the same prefix invalidates our previous detection.
+        println!("cargo:rerun-if-changed={}", dir.display());
+        let cuda = dir.join("libtorch_cuda.so");
+        if cuda.is_file() {
+            println!("cargo:rerun-if-changed={}", cuda.display());
+            println!("cargo:rustc-cfg=libtorch_cuda");
             println!(
                 "cargo:rustc-link-arg=-Wl,--push-state,--no-as-needed,-ltorch_cuda,--pop-state"
             );

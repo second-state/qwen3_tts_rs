@@ -114,13 +114,36 @@ impl Device {
     pub fn select(name: &str) -> anyhow::Result<Self> {
         let index = match name {
             "cpu" => return Ok(Self::Cpu),
-            "auto" if !tch::Cuda::is_available() => return Ok(Self::Cpu),
             "auto" | "gpu" | "cuda" => 0,
             _ => name
                 .strip_prefix("cuda:")
                 .and_then(|s| s.parse::<usize>().ok())
                 .ok_or_else(|| anyhow::anyhow!("Expected auto, cpu, cuda or cuda:N, got {name}"))?,
         };
+        #[cfg(target_os = "linux")]
+        if cfg!(libtorch_cuda) {
+            // Cargo link arguments only cover this package's executables.
+            // Downstream binaries may drop torch_cuda under --as-needed.
+            // Load it before libtorch caches its first CUDA availability check.
+            use std::sync::OnceLock;
+            static CUDA: OnceLock<Result<libloading::Library, libloading::Error>> = OnceLock::new();
+            let library = CUDA.get_or_init(|| {
+                // SAFETY: Load the same libtorch dependency as our binaries
+                // through the system loader. Keep its registered kernels alive
+                // for the process lifetime and never access symbols directly.
+                unsafe { libloading::Library::new("libtorch_cuda.so") }
+            });
+            if let Err(e) = library {
+                if name != "auto" {
+                    anyhow::bail!("Cannot load libtorch_cuda.so: {e}");
+                }
+                eprintln!("Cannot load libtorch_cuda.so, falling back to CPU: {e}");
+                return Ok(Self::Cpu);
+            }
+        }
+        if name == "auto" && !tch::Cuda::is_available() {
+            return Ok(Self::Cpu);
+        }
         let count = tch::Cuda::device_count();
         anyhow::ensure!(
             index < count as usize,
@@ -1628,10 +1651,27 @@ impl std::ops::AddAssign<Tensor> for Tensor {
     }
 }
 
-#[cfg(all(test, feature = "tch-backend"))]
+#[cfg(test)]
 mod tests {
+    #[cfg(feature = "tch-backend")]
     use super::Device;
+    use super::Tensor;
 
+    #[test]
+    fn integer_extraction_preserves_logical_order_for_views() {
+        #[cfg(feature = "mlx")]
+        crate::backend::mlx::stream::init_mlx(false);
+
+        let repeated = Tensor::from_slice_i64(&[7]).expand(&[4], false);
+        assert_eq!(repeated.to_vec_i64(), [7, 7, 7, 7]);
+        let matrix = Tensor::from_slice_i64(&[1, 2, 3, 4, 5, 6]).view(&[2, 3]);
+        assert_eq!(matrix.transpose(0, 1).to_vec_i64(), [1, 4, 2, 5, 3, 6]);
+        assert_eq!(matrix.narrow(1, 1, 2).to_vec_i64(), [2, 3, 5, 6]);
+        assert!(matrix.narrow(0, 0, 0).to_vec_i64().is_empty());
+        assert_eq!(Tensor::from_slice_i32(&[-1, 9]).to_vec_i64(), [-1, 9]);
+    }
+
+    #[cfg(feature = "tch-backend")]
     #[test]
     fn explicit_device_does_not_silently_fall_back() {
         assert_eq!(Device::select("cpu").unwrap(), Device::Cpu);

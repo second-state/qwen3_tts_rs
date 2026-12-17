@@ -350,6 +350,16 @@ for bin in tts api_server voice_clone; do
 done
 ```
 
+When replacing a CPU installation with CUDA or vice versa at the same path,
+rebuild `torch-sys` as well. This crate watches the libtorch library directory,
+but `torch-sys` caches its own native link flags. This also applies when swapping
+PyTorch wheels inside one Python environment.
+
+```bash
+cargo clean --release -p torch-sys
+cargo build --release
+```
+
 ### Download models and generate tokenizer
 
 After building, download models and generate `tokenizer.json` for each:
@@ -389,6 +399,12 @@ qwen3-tts-rs = "0.2"
 
 See the [API documentation on docs.rs](https://docs.rs/qwen3-tts-rs) for library usage examples.
 
+On Linux, call `qwen3_tts_rs::tensor::Device::select("auto")` or
+`Device::select("cuda:0")` before the first CUDA query. In CUDA builds,
+this loads `libtorch_cuda.so` even if the application's linker dropped it
+under `--as-needed`. Keep the matching libtorch directory on the runtime
+library search path as shown in the [Linux build instructions](#linux-libtorch-backend).
+
 ## Benchmark inference
 
 The Talker caches attention keys and values for one synthesis call. After the
@@ -398,7 +414,9 @@ requests start with fresh caches.
 
 Use the benchmark example to compare devices on a fixed Chinese prompt with
 Vivian and greedy decoding. Each run includes tokenization and waveform decoding.
-The benchmark reports load time separately and excludes WAV writing.
+The benchmark excludes WAV writing and reports libtorch load time separately.
+MLX runs one extra synthesis to materialize lazy weights and reports this warmup
+separately from the requested runs. Very short clips can contain only the initial silence.
 
 ```bash
 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 cargo run --release --example benchmark -- \

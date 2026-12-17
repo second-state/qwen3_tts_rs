@@ -32,10 +32,14 @@ struct Args {
     device: String,
     model_path: String,
     ref_audio: String,
-    #[arg(default_value = "Hello! This is a test of voice cloning with Qwen3 TTS.")]
+    #[arg(
+        allow_hyphen_values = true,
+        default_value = "Hello! This is a test of voice cloning with Qwen3 TTS."
+    )]
     text: String,
     #[arg(default_value = "english")]
     language: String,
+    #[arg(allow_hyphen_values = true)]
     ref_text: Option<String>,
 }
 
@@ -181,4 +185,39 @@ fn main() -> anyhow::Result<()> {
     );
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hyphenated_dialogue_and_transcript_can_be_mixed_with_device() {
+        let args = Args::try_parse_from([
+            "voice_clone",
+            "model",
+            "ref.wav",
+            "- Do you hear me?",
+            "english",
+            "-- Yes, I do.",
+            "--device",
+            "cpu",
+        ])
+        .unwrap();
+        assert_eq!(args.text, "- Do you hear me?");
+        assert_eq!(args.ref_text.as_deref(), Some("-- Yes, I do."));
+        assert_eq!(args.device, "cpu");
+    }
+
+    #[test]
+    fn device_option_is_not_consumed_as_optional_text_or_transcript() {
+        for extra in [vec![], vec!["hello", "english"]] {
+            let mut args = vec!["voice_clone", "model", "ref.wav"];
+            args.extend(extra);
+            args.extend(["--device", "cuda:1"]);
+            let args = Args::try_parse_from(args).unwrap();
+            assert_eq!(args.device, "cuda:1");
+            assert!(args.ref_text.is_none());
+        }
+    }
 }

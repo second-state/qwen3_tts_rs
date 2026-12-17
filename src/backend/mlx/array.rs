@@ -250,12 +250,25 @@ impl MlxArray {
         unsafe { std::slice::from_raw_parts(ptr, size).to_vec() }
     }
 
-    /// Read int64 data. Calls eval automatically.
+    /// Read int64 data in logical row-major order, including strided views.
     pub fn to_vec_i64(&self) -> Vec<i64> {
-        self.eval();
-        let size = self.size() as usize;
-        let ptr = unsafe { ffi::mlx_array_data_int64(self.ptr) };
+        assert_eq!(self.dtype(), ffi::mlx_dtype::MLX_INT64);
+        let size = unsafe { ffi::mlx_array_size(self.ptr) };
+        if size == 0 {
+            return Vec::new();
+        }
+
+        // A no-op cast can retain zero strides or column-major storage.
+        // Require row-major layout before reading the logical element count.
+        let mut rows = Self::empty();
+        let status =
+            unsafe { ffi::mlx_contiguous(&mut rows.ptr, self.ptr, false, default_stream()) };
+        assert_eq!(status, 0, "mlx_contiguous failed");
+        let status = unsafe { ffi::mlx_array_eval(rows.ptr) };
+        assert_eq!(status, 0, "mlx_array_eval failed");
+        let ptr = unsafe { ffi::mlx_array_data_int64(rows.ptr) };
         assert!(!ptr.is_null(), "data pointer is null after eval");
+        // SAFETY: rows owns the evaluated contiguous i64 storage until the copy completes.
         unsafe { std::slice::from_raw_parts(ptr, size).to_vec() }
     }
 
