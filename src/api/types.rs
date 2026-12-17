@@ -53,6 +53,14 @@ pub struct SpeechRequest {
     #[serde(flatten)]
     pub prosody: super::prosody::Prosody,
 
+    /// Optional paragraph emotions, speaking pace and emphasis phrases.
+    #[serde(flatten)]
+    pub narration: super::narration::Narration,
+
+    /// Base64 WAV for measuring pitch variation and pauses in preset speech.
+    #[serde(default)]
+    pub prosody_reference: Option<String>,
+
     /// Base64-encoded reference audio for voice cloning (ICL mode).
     /// Must be accompanied by `audio_sample_text` with the reference transcript.
     #[serde(default)]

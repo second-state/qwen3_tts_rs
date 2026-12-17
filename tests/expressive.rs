@@ -102,7 +102,8 @@ async fn vivian_expressive_wav_and_stream() {
         json!({
             "input":"你猜，信裡說了什麼？", "voice":"vivian", "language":"chinese",
             "stream":true,"response_format":"pcm","stream_frames":4,
-            "instructions":"帶著好奇提問。"
+            "instructions":"像朋友聊天。","emotions":["好奇"],"emphasis":["信裡"],
+            "pace":"brisk","prosody_reference":STANDARD.encode(&wav)
         }),
     )
     .await;

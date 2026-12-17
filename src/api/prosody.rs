@@ -30,6 +30,21 @@ pub struct Utterance {
 }
 
 impl Prosody {
+    /// Check all generated directions, including emphasis on a later chunk.
+    pub fn validate_plan(
+        self,
+        config: &Qwen3TTSConfig,
+        chunks: &[Utterance],
+        cloning: bool,
+    ) -> Result<(), &'static str> {
+        let instruction = chunks
+            .iter()
+            .map(|chunk| chunk.instruction.as_str())
+            .find(|s| !s.trim().is_empty())
+            .unwrap_or_default();
+        self.validate(config, instruction, cloning)
+    }
+
     /// Check capabilities before generating audio or starting an SSE response.
     pub fn validate(
         self,

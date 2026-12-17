@@ -305,6 +305,25 @@ struct Speech {
 impl Speech {
     fn prepare(state: AppState, req: SpeechRequest) -> Result<(Self, Vec<Utterance>), ApiError> {
         let instruction = req.instructions.as_deref().unwrap_or_default();
+        let language = req.language.as_deref().unwrap_or("english");
+        // Analyze the recording outside the model lock and before opening SSE.
+        let reference = req
+            .prosody_reference
+            .as_deref()
+            .map(|s| BASE64_STANDARD.decode(s))
+            .transpose()
+            .map_err(|_| ApiError::bad_request("Invalid base64 prosody_reference"))?;
+        let chunks = req
+            .narration
+            .plan(
+                req.prosody,
+                &req.input,
+                language,
+                instruction,
+                req.stream,
+                reference.as_deref(),
+            )
+            .map_err(|e| ApiError::bad_request(e.to_string()))?;
         let clone_data = {
             let models = state
                 .lock()
@@ -316,9 +335,9 @@ impl Speech {
                     .map_err(|e| ApiError::bad_request(e.to_string()))?;
             }
             req.prosody
-                .validate(
+                .validate_plan(
                     models.inference.config(),
-                    instruction,
+                    &chunks,
                     req.audio_sample.is_some(),
                 )
                 .map_err(ApiError::bad_request)?;
@@ -328,14 +347,10 @@ impl Speech {
                 None
             }
         };
-        let language = req.language.unwrap_or_else(|| "english".into());
-        let chunks = req
-            .prosody
-            .plan(&req.input, &language, instruction, req.stream);
         let speech = Self {
             state,
             voice: map_voice(&req.voice).to_owned(),
-            language,
+            language: language.to_owned(),
             prosody: req.prosody,
             clone_data,
         };

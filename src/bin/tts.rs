@@ -4,6 +4,7 @@
 //! Generate speech from text using Qwen3 TTS.
 
 use clap::Parser;
+use qwen3_tts_rs::api::narration::Narration;
 use qwen3_tts_rs::api::prosody::Prosody;
 use qwen3_tts_rs::audio::write_wav_file;
 use qwen3_tts_rs::inference::TTSInference;
@@ -31,6 +32,11 @@ struct Args {
     instruction: String,
     #[command(flatten)]
     prosody: Prosody,
+    #[command(flatten)]
+    narration: Narration,
+    /// WAV to guide pitch variation and pauses while keeping the preset voice.
+    #[arg(long)]
+    prosody_reference: Option<PathBuf>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -43,8 +49,19 @@ fn main() -> anyhow::Result<()> {
         language,
         instruction,
         prosody,
+        narration,
+        prosody_reference,
     } = Args::parse();
     anyhow::ensure!(!text.trim().is_empty(), "Input text is empty");
+    let reference = prosody_reference.map(std::fs::read).transpose()?;
+    let chunks = narration.plan(
+        prosody,
+        &text,
+        &language,
+        &instruction,
+        false,
+        reference.as_deref(),
+    )?;
 
     let device = Device::select(&device)?;
     println!("Device: {device}, precision: {precision}");
@@ -64,9 +81,8 @@ fn main() -> anyhow::Result<()> {
     println!();
 
     prosody
-        .validate(inference.config(), &instruction, false)
+        .validate_plan(inference.config(), &chunks, false)
         .map_err(anyhow::Error::msg)?;
-    let chunks = prosody.plan(&text, &language, &instruction, false);
     let num_chunks = chunks.len();
 
     let mut all_waveform: Vec<f32> = Vec::new();
@@ -115,6 +131,32 @@ fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narration_flags_keep_the_requested_voice() {
+        let args = Args::try_parse_from([
+            "tts",
+            "model",
+            "你猜？\n三分鐘！",
+            "Vivian",
+            "chinese",
+            "--emotion",
+            "好奇",
+            "--emotion",
+            "驚喜",
+            "--emphasis",
+            "三分鐘",
+            "--pace",
+            "brisk",
+            "--prosody-reference",
+            "story.wav",
+        ])
+        .unwrap();
+        assert_eq!(args.speaker, "Vivian");
+        assert_eq!(args.narration.emotions, ["好奇", "驚喜"]);
+        assert_eq!(args.narration.emphasis, ["三分鐘"]);
+        assert_eq!(args.prosody_reference, Some("story.wav".into()));
+    }
 
     #[test]
     fn precision_defaults_to_fp32_and_rejects_unknown_values() {

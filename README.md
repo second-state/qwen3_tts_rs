@@ -195,6 +195,34 @@ streaming. This also reduces leading and trailing silence. The limit is approxim
 and applies before the API's `speed` adjustment. Disable trimming to preserve intentional
 long pauses or very quiet speech.
 
+### Narration with a preset voice
+
+Use 1.7B CustomVoice to direct Vivian or another built-in voice. The
+reference WAV is optional. No transcript is needed.
+
+```bash
+./tts models/Qwen3-TTS-12Hz-1.7B-CustomVoice \
+  '你猜，花了多久？
+只要三分鐘！' Vivian chinese \
+  --emotion 好奇 --emotion 驚喜 --emphasis 三分鐘 --pace brisk \
+  --prosody-reference story.wav
+```
+
+Each non-empty line gets its own synthesis call when using narration
+controls. Give one `--emotion` for the whole passage or repeat it once per
+line in order. Repeat `--emphasis` for exact phrases within an utterance.
+Choose `--pace slow`, `natural` or `brisk` to request a speaking style.
+Add `--expressive` for sentence-specific directions within a paragraph.
+Omit it or use `--max-pause-ms 0` to preserve long pauses.
+
+Use a clear mono or stereo speech WAV lasting 0.5–30 seconds at 8–96 kHz.
+The analyzer converts estimated pitch variation, the longest internal
+pause and the proportion of silence into broad style instructions.
+The selected voice stays in use. Exact pitch contours, timing and word
+stress are approximate and the model may ignore cues. Music, background
+noise and very quiet speech can distort the estimates. To copy a speaker's
+voice, see the separate cloning workflow below.
+
 ### `voice_clone` — Voice Cloning
 
 ```
@@ -272,6 +300,10 @@ api_server [--device DEVICE] [--precision PRECISION] <model_path> [--host 127.0.
 | `instructions` | string | — | Overall style direction (1.7B CustomVoice only) |
 | `expressive` | bool | false | Add a delivery cue to each sentence (1.7B CustomVoice only) |
 | `max_pause_ms` | integer | 350 if expressive, otherwise 0 | Shorten long pauses, including between chunks. Set 0 to disable. |
+| `emotions` | string array | empty | One emotion or one per non-empty line |
+| `emphasis` | string array | empty | Exact phrases to stress, up to 16. Each phrase and emotion is 1–80 characters. |
+| `pace` | string | omitted | `slow`, `natural` or `brisk` style prompt, independent of playback `speed` |
+| `prosody_reference` | string | omitted | Base64 WAV to guide pitch variation and pauses while keeping the preset voice |
 | `audio_sample` | string | — | Base64-encoded reference WAV for voice cloning |
 | `audio_sample_text` | string | — | Transcript of reference audio (required with `audio_sample`) |
 
@@ -305,7 +337,23 @@ curl -fsS http://localhost:8080/v1/audio/speech \
   -o expressive.wav
 ```
 
-The server returns HTTP 400 for style instructions or expressive mode with an unsupported
+The [narration controls](#narration-with-a-preset-voice) also work with PCM
+streaming. This example sends a short WAV as JSON from standard input.
+
+```bash
+python3 - <<'PY' | curl -sS http://localhost:8080/v1/audio/speech -H 'Content-Type: application/json' --data-binary @- -o narration.wav
+import base64, json, pathlib
+print(json.dumps({
+    "input": "你猜，花了多久？\n只要三分鐘！", "language": "chinese", "voice": "vivian",
+    "emotions": ["好奇", "驚喜"], "emphasis": ["三分鐘"], "pace": "brisk",
+    "prosody_reference": base64.b64encode(pathlib.Path("story.wav").read_bytes()).decode()
+}))
+PY
+```
+
+Keep the entire JSON body below the server's 2 MiB limit. A short mono
+24 kHz PCM16 recording usually fits. The server returns HTTP 400 for
+narration controls, style instructions or expressive mode with an unsupported
 model or an `audio_sample` request. Voice cloning and 0.6B preset voices can use
 `max_pause_ms` independently.
 
