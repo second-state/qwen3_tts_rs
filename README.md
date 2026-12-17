@@ -210,7 +210,10 @@ reference WAV is optional. No transcript is needed.
 
 Each non-empty line gets its own synthesis call when using narration
 controls. Give one `--emotion` for the whole passage or repeat it once per
-line in order. Repeat `--emphasis` for exact phrases within an utterance.
+line in order. Repeat `--emphasis` for exact, case-sensitive phrases within
+an utterance. Phrases must start and end at Unicode word boundaries.
+For example, `he` matches `he left` but skips `the house`. Chinese phrases
+such as `三分鐘` match within `只要三分鐘` without spaces.
 Choose `--pace slow`, `natural` or `brisk` to request a speaking style.
 Add `--expressive` for sentence-specific directions within a paragraph.
 Omit it or use `--max-pause-ms 0` to preserve long pauses.
@@ -297,11 +300,11 @@ api_server [--device DEVICE] [--precision PRECISION] <model_path> [--host 127.0.
 | `stream` | bool | false | Enable SSE streaming (requires `"pcm"`) |
 | `stream_frames` | integer | omitted | Emit PCM every 1–64 codec frames during preset speech generation |
 | `language` | string | `"english"` | `english`, `chinese`, `japanese`, `korean`, `auto` |
-| `instructions` | string | — | Overall style direction (1.7B CustomVoice only) |
+| `instructions` | string | — | Overall style direction, up to 1024 characters (1.7B CustomVoice only) |
 | `expressive` | bool | false | Add a delivery cue to each sentence (1.7B CustomVoice only) |
 | `max_pause_ms` | integer | 350 if expressive, otherwise 0 | Shorten long pauses, including between chunks. Set 0 to disable. |
 | `emotions` | string array | empty | One emotion or one per non-empty line |
-| `emphasis` | string array | empty | Exact phrases to stress, up to 16. Each phrase and emotion is 1–80 characters. |
+| `emphasis` | string array | empty | Up to 16 exact phrases at Unicode word boundaries. Each phrase and emotion is 1–80 characters. |
 | `pace` | string | omitted | `slow`, `natural` or `brisk` style prompt, independent of playback `speed` |
 | `prosody_reference` | string | omitted | Base64 WAV to guide pitch variation and pauses while keeping the preset voice |
 | `audio_sample` | string | — | Base64-encoded reference WAV for voice cloning |

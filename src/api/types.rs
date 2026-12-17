@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 /// Maximum input text length in characters.
 pub const MAX_INPUT_LENGTH: usize = 4096;
 
+/// Maximum overall style instruction length before it is copied per utterance.
+pub const MAX_INSTRUCTION_LENGTH: usize = 1024;
+
 /// OpenAI-compatible speech synthesis request.
 #[derive(Debug, Deserialize)]
 pub struct SpeechRequest {

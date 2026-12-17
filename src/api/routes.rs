@@ -51,12 +51,8 @@ pub async fn list_models() -> Json<ModelsResponse> {
     })
 }
 
-/// POST /v1/audio/speech — dispatch to full or streaming handler.
-pub async fn speech(
-    State(state): State<AppState>,
-    Json(req): Json<SpeechRequest>,
-) -> Result<Response, ApiError> {
-    // Validate input
+// Bound both dimensions before copying the instruction into each utterance.
+fn validate_text(req: &SpeechRequest) -> Result<(), ApiError> {
     if req.input.trim().is_empty() {
         return Err(ApiError::bad_request("Input text is empty"));
     }
@@ -66,6 +62,37 @@ pub async fn speech(
             MAX_INPUT_LENGTH
         )));
     }
+    if req
+        .instructions
+        .as_deref()
+        .is_some_and(|s| s.chars().nth(MAX_INSTRUCTION_LENGTH).is_some())
+    {
+        return Err(ApiError::bad_request(format!(
+            "Style instructions cannot exceed {MAX_INSTRUCTION_LENGTH} characters"
+        )));
+    }
+    Ok(())
+}
+
+#[test]
+fn limits_per_utterance_instructions_in_characters() {
+    let mut req: SpeechRequest = serde_json::from_value(serde_json::json!({
+        "input": "a\n".repeat(MAX_INPUT_LENGTH / 2),
+        "pace": "brisk",
+        "instructions": "語".repeat(MAX_INSTRUCTION_LENGTH),
+    }))
+    .unwrap();
+    assert!(validate_text(&req).is_ok());
+    req.instructions.as_mut().unwrap().push('音');
+    assert_eq!(validate_text(&req).unwrap_err().status, 400);
+}
+
+/// POST /v1/audio/speech — dispatch to full or streaming handler.
+pub async fn speech(
+    State(state): State<AppState>,
+    Json(req): Json<SpeechRequest>,
+) -> Result<Response, ApiError> {
+    validate_text(&req)?;
     if req.speed < 0.25 || req.speed > 4.0 {
         return Err(ApiError::bad_request("Speed must be between 0.25 and 4.0"));
     }
@@ -305,7 +332,33 @@ struct Speech {
 impl Speech {
     fn prepare(state: AppState, req: SpeechRequest) -> Result<(Self, Vec<Utterance>), ApiError> {
         let instruction = req.instructions.as_deref().unwrap_or_default();
-        let language = req.language.as_deref().unwrap_or("english");
+        let clone_data = {
+            let models = state
+                .lock()
+                .map_err(|e| ApiError::internal(e.to_string()))?;
+            if req.stream_frames.is_some() {
+                models
+                    .inference
+                    .validate_stream(map_voice(&req.voice))
+                    .map_err(|e| ApiError::bad_request(e.to_string()))?;
+            }
+            req.prosody
+                .validate_style(
+                    models.inference.config(),
+                    !instruction.trim().is_empty()
+                        || req
+                            .narration
+                            .has_directions(req.prosody_reference.is_some()),
+                    req.audio_sample.is_some(),
+                )
+                .map_err(ApiError::bad_request)?;
+            if req.audio_sample.is_some() {
+                Some(prepare_clone_data(&models, &req)?)
+            } else {
+                None
+            }
+        };
+        let language = req.language.unwrap_or_else(|| "english".into());
         // Analyze the recording outside the model lock and before opening SSE.
         let reference = req
             .prosody_reference
@@ -318,39 +371,16 @@ impl Speech {
             .plan(
                 req.prosody,
                 &req.input,
-                language,
+                &language,
                 instruction,
                 req.stream,
                 reference.as_deref(),
             )
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
-        let clone_data = {
-            let models = state
-                .lock()
-                .map_err(|e| ApiError::internal(e.to_string()))?;
-            if req.stream_frames.is_some() {
-                models
-                    .inference
-                    .validate_stream(map_voice(&req.voice))
-                    .map_err(|e| ApiError::bad_request(e.to_string()))?;
-            }
-            req.prosody
-                .validate_plan(
-                    models.inference.config(),
-                    &chunks,
-                    req.audio_sample.is_some(),
-                )
-                .map_err(ApiError::bad_request)?;
-            if req.audio_sample.is_some() {
-                Some(prepare_clone_data(&models, &req)?)
-            } else {
-                None
-            }
-        };
         let speech = Self {
             state,
             voice: map_voice(&req.voice).to_owned(),
-            language: language.to_owned(),
+            language,
             prosody: req.prosody,
             clone_data,
         };

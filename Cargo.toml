@@ -21,6 +21,7 @@ rayon = { version = "1.11", optional = true }
 
 # Tokenization
 tokenizers = "0.21"
+unicode-segmentation = "1.12"
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }

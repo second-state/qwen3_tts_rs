@@ -4,8 +4,10 @@
 //! CustomVoice style instructions. Speaker conditioning stays unchanged.
 
 use super::prosody::{Prosody, Utterance};
-use crate::audio::{analysis::SpeechMetrics, load_wav_bytes, resample};
+use crate::audio::{analysis::SpeechMetrics, load_wav_bytes};
 use anyhow::{ensure, Context};
+use rubato::{FftFixedInOut, Resampler};
+use unicode_segmentation::UnicodeSegmentation;
 
 /// Speaking pace requested from the model before synthesis.
 #[derive(Clone, Copy, Debug, clap::ValueEnum, serde::Deserialize)]
@@ -36,6 +38,13 @@ pub struct Narration {
 }
 
 impl Narration {
+    pub(super) fn has_directions(&self, has_reference: bool) -> bool {
+        !self.emotions.is_empty()
+            || !self.emphasis.is_empty()
+            || self.pace.is_some()
+            || has_reference
+    }
+
     /// Plan speech from non-empty lines. Without directions, preserve the
     /// existing text splitter, including its treatment of newlines.
     pub fn plan(
@@ -47,11 +56,7 @@ impl Narration {
         streaming: bool,
         reference_wav: Option<&[u8]>,
     ) -> anyhow::Result<Vec<Utterance>> {
-        if self.emotions.is_empty()
-            && self.emphasis.is_empty()
-            && self.pace.is_none()
-            && reference_wav.is_none()
-        {
+        if !self.has_directions(reference_wav.is_some()) {
             return Ok(prosody.plan(text, language, instruction, streaming));
         }
 
@@ -106,7 +111,7 @@ impl Narration {
             let phrase = phrase.trim();
             let mut found = false;
             for chunk in &mut chunks {
-                if chunk.text.contains(phrase) {
+                if contains_phrase(&chunk.text, phrase) {
                     found = true;
                     let cue = if zh {
                         format!("重讀「{phrase}」。")
@@ -128,6 +133,43 @@ impl Narration {
     }
 }
 
+// Unicode word boundaries keep contractions together and allow matches
+// between adjacent Han characters without requiring whitespace.
+fn contains_phrase(text: &str, phrase: &str) -> bool {
+    let boundaries: Vec<_> = text
+        .split_word_bound_indices()
+        .map(|(i, _)| i)
+        .chain(std::iter::once(text.len()))
+        .collect();
+    boundaries.iter().any(|&start| {
+        text[start..].starts_with(phrase)
+            && boundaries.binary_search(&(start + phrase.len())).is_ok()
+    })
+}
+
+// Use complete FFT blocks so even a short recording at an unusual sample
+// rate produces output. The overlap adds a half-block delay at the start.
+fn resample_reference(samples: &[f32], sr: u32) -> anyhow::Result<Vec<f32>> {
+    let mut resampler = FftFixedInOut::<f32>::new(sr as usize, 24000, 1024, 1)?;
+    let mut delay = resampler.output_delay();
+    let len = (samples.len() as f64 * 24000. / f64::from(sr)).round() as usize;
+    let mut output = Vec::with_capacity(len);
+    let mut input = resampler.input_buffer_allocate(true);
+    let mut block = resampler.output_buffer_allocate(true);
+    let mut chunks = samples.chunks(resampler.input_frames_next());
+    while output.len() < len {
+        // After the last partial or full block, feed silence to flush the tail.
+        let chunk = chunks.next().unwrap_or_default();
+        input[0][..chunk.len()].copy_from_slice(chunk);
+        input[0][chunk.len()..].fill(0.);
+        let (_, written) = resampler.process_into_buffer(&input, &mut block, None)?;
+        let end = written.min(delay + len - output.len());
+        output.extend_from_slice(&block[0][delay..end]);
+        delay = 0;
+    }
+    Ok(output)
+}
+
 fn reference_metrics(bytes: &[u8]) -> anyhow::Result<SpeechMetrics> {
     let reader = hound::WavReader::new(std::io::Cursor::new(bytes))
         .context("Invalid prosody_reference WAV")?;
@@ -147,7 +189,7 @@ fn reference_metrics(bytes: &[u8]) -> anyhow::Result<SpeechMetrics> {
         "Incomplete prosody_reference WAV"
     );
     if sr != 24000 {
-        samples = resample(&samples, sr, 24000)?;
+        samples = resample_reference(&samples, sr)?;
     }
     SpeechMetrics::measure(&samples).context("Reference speech is silent or invalid")
 }
@@ -231,6 +273,26 @@ mod tests {
     }
 
     #[test]
+    fn emphasis_requires_whole_words_in_the_same_utterance() {
+        let mut n = Narration {
+            emphasis: vec!["he".into()],
+            ..Default::default()
+        };
+        let plan =
+            |n: &Narration, text| n.plan(Prosody::default(), text, "english", "", false, None);
+        let chunks = plan(&n, "the house\nhe left").unwrap();
+        assert!(chunks[0].instruction.is_empty());
+        assert_eq!(chunks[1].instruction, "Stress “he”.");
+        assert!(plan(&n, "the hero, he's here").is_err());
+        assert!(plan(&n, "the hero said “he”.").is_ok());
+        n.emphasis = vec!["he left".into()];
+        assert!(plan(&n, "the left and he leftover").is_err());
+        assert!(plan(&n, "then he left!").is_ok());
+        n.emphasis = vec!["año".into()];
+        assert!(plan(&n, "daño").is_err());
+    }
+
+    #[test]
     fn checks_missing_phrases_and_late_directions() {
         let p = Prosody::default();
         let mut n = Narration {
@@ -276,6 +338,29 @@ mod tests {
             assert_eq!(plan[0].text, "What happened?");
             let style = &plan[0].instruction;
             assert!(style.contains(pitch) && style.contains(gap), "{style}");
+        }
+    }
+
+    #[test]
+    fn resampling_keeps_reference_duration_and_voiced_ending() {
+        for sr in [44101, 8000, 44100, 96000] {
+            // A 550 ms recording with speech only in the final 150 ms.
+            let len = (sr * 55 + 50) / 100;
+            let audio: Vec<_> = (0..len)
+                .map(|i| {
+                    if i < sr * 4 / 10 {
+                        0.
+                    } else {
+                        (std::f32::consts::TAU * 200. * i as f32 / sr as f32).sin() * 0.5
+                    }
+                })
+                .collect();
+            let wav = write_wav_bytes(&audio, sr).unwrap();
+            let metrics = reference_metrics(&wav).unwrap_or_else(|e| panic!("{sr} Hz: {e}"));
+            let expected = (f64::from(len) * 24000. / f64::from(sr)).round();
+            assert_eq!((metrics.seconds * 24000.).round(), expected, "{sr} Hz");
+            assert_eq!(metrics.pitch_hz, Some(200.), "{sr} Hz");
+            assert!(metrics.pitch_span.is_some(), "{sr} Hz");
         }
     }
 

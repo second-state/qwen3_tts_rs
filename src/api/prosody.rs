@@ -37,12 +37,10 @@ impl Prosody {
         chunks: &[Utterance],
         cloning: bool,
     ) -> Result<(), &'static str> {
-        let instruction = chunks
+        let has_instructions = chunks
             .iter()
-            .map(|chunk| chunk.instruction.as_str())
-            .find(|s| !s.trim().is_empty())
-            .unwrap_or_default();
-        self.validate(config, instruction, cloning)
+            .any(|chunk| !chunk.instruction.trim().is_empty());
+        self.validate_style(config, has_instructions, cloning)
     }
 
     /// Check capabilities before generating audio or starting an SSE response.
@@ -52,7 +50,16 @@ impl Prosody {
         instruction: &str,
         cloning: bool,
     ) -> Result<(), &'static str> {
-        if self.expressive || !instruction.trim().is_empty() {
+        self.validate_style(config, !instruction.trim().is_empty(), cloning)
+    }
+
+    pub(super) fn validate_style(
+        self,
+        config: &Qwen3TTSConfig,
+        has_instructions: bool,
+        cloning: bool,
+    ) -> Result<(), &'static str> {
+        if self.expressive || has_instructions {
             if cloning {
                 return Err("audio_sample cannot be combined with expressive or instructions");
             }
