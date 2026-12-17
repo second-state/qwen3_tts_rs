@@ -36,6 +36,16 @@ Generate speech with a named speaker using the CustomVoice model:
 # Output: output.wav (24 kHz)
 ```
 
+For expressive narration with Vivian, select **1.7B** during installation and run:
+
+```bash
+./tts models/Qwen3-TTS-12Hz-1.7B-CustomVoice \
+  '你猜，花了多久？只要三分鐘！不過，這還只是第一步。' Vivian chinese --expressive
+```
+
+This keeps Vivian's voice and generates each sentence with its own style instruction.
+The same options work with the [speech API](#expressive-speech-via-api).
+
 ### Voice Cloning
 
 Clone a voice from reference audio using the Base model (ICL mode):
@@ -69,7 +79,7 @@ curl -X POST http://localhost:8080/v1/audio/speech \
 ### `tts` — Text-to-Speech
 
 ```
-tts <model_path> [text] [speaker] [language] [instruction]
+tts [--expressive] [--max-pause-ms MS] <model_path> [text] [speaker] [language] [instruction]
 ```
 
 | Argument | Default | Description |
@@ -79,6 +89,8 @@ tts <model_path> [text] [speaker] [language] [instruction]
 | `speaker` | Vivian | Speaker name (see below) |
 | `language` | english | Language: `english`, `chinese`, `japanese`, `korean` |
 | `instruction` | (empty) | Voice style instruction (1.7B models only) |
+| `--expressive` | off | Use sentence-specific delivery with 1.7B CustomVoice |
+| `--max-pause-ms` | 350 with `--expressive`, otherwise 0 | Limit long pauses at the original playback speed. Set 0 to disable. |
 
 Output: `output.wav` (24 kHz, 16-bit PCM)
 
@@ -89,6 +101,28 @@ Output: `output.wav` (24 kHz, 16-bit PCM)
 - `"Speak happily and joyfully"`
 - `"Speak slowly and calmly"`
 - `"Speak in a whisper"`
+
+With `--expressive`, an optional instruction replaces the default conversational style.
+The tool adds a short cue for each question, exclamation, contrast or statement.
+These cues use punctuation and a small set of Chinese and English keywords.
+Each sentence requires a separate synthesis call, so long passages can take longer and
+the delivery can change between sentences. Leave the flag off to use a single direction
+for an entire short passage.
+
+```bash
+./tts models/Qwen3-TTS-12Hz-1.7B-CustomVoice \
+  '你猜，花了多久？只要三分鐘！' Vivian chinese '像在跟朋友分享好消息。' --expressive
+
+# Pause control also works on 0.6B without style instructions.
+./tts models/Qwen3-TTS-12Hz-0.6B-CustomVoice \
+  '你猜，花了多久？只要三分鐘！' Vivian chinese --max-pause-ms 300
+```
+
+Pause control shortens runs of quiet 10 ms frames below −50 dBFS. Each chunk keeps
+up to half the pause limit at either edge so pauses stay bounded across joins, including
+streaming. This also reduces leading and trailing silence. The limit is approximate
+and applies before the API's `speed` adjustment. Disable trimming to preserve intentional
+long pauses or very quiet speech.
 
 ### `voice_clone` — Voice Cloning
 
@@ -150,10 +184,7 @@ api_server <model_path> [--host 127.0.0.1] [--port 8080]
   "response_format": "wav",
   "speed": 1.0,
   "stream": false,
-  "language": "english",
-  "instructions": "Speak urgently",
-  "audio_sample": "<base64-encoded WAV>",
-  "audio_sample_text": "Transcript of the reference audio"
+  "language": "english"
 }
 ```
 
@@ -166,7 +197,9 @@ api_server <model_path> [--host 127.0.0.1] [--port 8080]
 | `speed` | float | 1.0 | Speed multiplier (0.25–4.0) |
 | `stream` | bool | false | Enable SSE streaming (requires `"pcm"`) |
 | `language` | string | `"english"` | `english`, `chinese`, `japanese`, `korean`, `auto` |
-| `instructions` | string | — | Voice style instruction (1.7B models only) |
+| `instructions` | string | — | Overall style direction (1.7B CustomVoice only) |
+| `expressive` | bool | false | Add a delivery cue to each sentence (1.7B CustomVoice only) |
+| `max_pause_ms` | integer | 350 if expressive, otherwise 0 | Shorten long pauses, including between chunks. Set 0 to disable. |
 | `audio_sample` | string | — | Base64-encoded reference WAV for voice cloning |
 | `audio_sample_text` | string | — | Transcript of reference audio (required with `audio_sample`) |
 
@@ -182,6 +215,27 @@ api_server <model_path> [--host 127.0.0.1] [--port 8080]
 | shimmer | sohee |
 
 You can also pass Qwen3 speaker names directly (e.g., `"voice": "vivian"`).
+
+#### Expressive speech via API
+
+Start the server with the 1.7B CustomVoice model. The JSON `model` field has no effect on the loaded weights.
+
+```bash
+./api_server models/Qwen3-TTS-12Hz-1.7B-CustomVoice --port 8080
+```
+
+In another terminal:
+
+```bash
+curl -fsS http://localhost:8080/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"input":"你猜，花了多久？只要三分鐘！","voice":"vivian","language":"chinese","expressive":true,"max_pause_ms":350}' \
+  -o expressive.wav
+```
+
+The server returns HTTP 400 for style instructions or expressive mode with an unsupported
+model or an `audio_sample` request. Voice cloning and 0.6B preset voices can use
+`max_pause_ms` independently.
 
 **Streaming:** When `stream: true` and `response_format: "pcm"`, the server returns Server-Sent Events with base64-encoded PCM chunks:
 
@@ -269,6 +323,8 @@ After building, download models and generate `tokenizer.json` for each:
 pip install huggingface_hub transformers
 
 huggingface-cli download Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice --local-dir models/Qwen3-TTS-12Hz-0.6B-CustomVoice
+# For expressive preset speech:
+huggingface-cli download Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice --local-dir models/Qwen3-TTS-12Hz-1.7B-CustomVoice
 
 python3 -c "
 from transformers import AutoTokenizer

@@ -1,175 +1,136 @@
 // Copyright 2026 Michael Yuan.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Text chunking strategies for streaming TTS.
-//!
-//! The streaming chunker aggressively splits the first chunk at the earliest
-//! clause boundary for minimal time-to-first-audio, then uses sentence-level
-//! splitting for subsequent chunks.
+//! Unicode-safe text segmentation for the CLI and the speech API.
 
-/// Default maximum length for the first (aggressive) chunk.
+/// Maximum characters in the first streaming chunk.
 pub const FIRST_CHUNK_MAX: usize = 60;
 
-/// Default maximum length for subsequent chunks.
+/// Maximum characters in a regular chunk.
 pub const REST_CHUNK_MAX: usize = 400;
 
-/// Chunk text into sentences for non-streaming TTS.
-///
-/// Uses uniform sentence-level splitting (no aggressive first-chunk behavior).
-/// For short text that fits in a single chunk, returns it as-is.
+const SENTENCE_END: &str = ".!?。！？…";
+const CLAUSE_END: &str = ",;:—，、；：";
+pub(crate) const CLOSERS: &str = "」』”’）》】〉〕〗)]}\"'";
+
+/// Keep short passages together so the model can use the surrounding context.
 pub fn chunk_text(text: &str, max_len: usize) -> Vec<String> {
-    chunk_text_streaming(text, max_len, max_len)
+    split(text, max_len, max_len, false, false)
 }
 
-/// Chunk text for streaming TTS.
-///
-/// The first chunk is split aggressively at clause boundaries (`,;:—-`) to
-/// minimize latency to first audio. Subsequent chunks are split at sentence
-/// boundaries (`[.!?]`).
+/// Prefer a short first clause to reduce time to first audio.
 pub fn chunk_text_streaming(text: &str, first_max: usize, rest_max: usize) -> Vec<String> {
+    split(text, first_max, rest_max, true, false)
+}
+
+/// Produce independent utterances for sentence-specific style instructions.
+pub(crate) fn chunk_utterances(text: &str, streaming: bool) -> Vec<String> {
+    let first = if streaming {
+        FIRST_CHUNK_MAX
+    } else {
+        REST_CHUNK_MAX
+    };
+    split(text, first, REST_CHUNK_MAX, false, true)
+}
+
+fn split(
+    text: &str,
+    first: usize,
+    rest: usize,
+    early_clause: bool,
+    per_sentence: bool,
+) -> Vec<String> {
     let text = text.trim();
     if text.is_empty() {
-        return vec![];
+        return Vec::new();
     }
-
-    // If text is short enough, return as single chunk
-    if text.len() <= first_max {
+    let first = first.max(1);
+    if !per_sentence && text.chars().count() <= first {
         return vec![ensure_punctuation(text)];
     }
 
     let mut chunks = Vec::new();
-
-    // First chunk: split at earliest clause boundary for minimal latency
-    let first_chunk_end = find_clause_boundary(text, first_max);
-    let (first, rest) = text.split_at(first_chunk_end);
-    let first = first.trim();
-    if !first.is_empty() {
-        chunks.push(ensure_punctuation(first));
+    for sentence in sentences(text) {
+        let mut tail = sentence.trim();
+        while !tail.is_empty() {
+            let limit = if chunks.is_empty() {
+                first
+            } else {
+                rest.max(1)
+            };
+            // All slices use byte offsets obtained from char_indices, even at a hard limit.
+            let end = tail
+                .char_indices()
+                .nth(limit)
+                .map_or(tail.len(), |(i, _)| i);
+            let prefix = &tail[..end];
+            let cut = if end < tail.len() || (early_clause && chunks.is_empty()) {
+                prefix
+                    .char_indices()
+                    .rev()
+                    .find(|&(_, c)| CLAUSE_END.contains(c))
+                    .map(|(i, c)| i + c.len_utf8())
+                    .or_else(|| {
+                        prefix
+                            .rfind(char::is_whitespace)
+                            .filter(|_| end < tail.len())
+                    })
+                    .unwrap_or(end)
+            } else {
+                end
+            };
+            // Keep terminal punctuation and closing quotes attached at the limit.
+            let mut end = cut;
+            for c in tail[cut..].chars() {
+                if !SENTENCE_END.contains(c) && !CLOSERS.contains(c) && !CLAUSE_END.contains(c) {
+                    break;
+                }
+                end += c.len_utf8();
+            }
+            chunks.push(ensure_punctuation(&tail[..end]));
+            tail = tail[end..].trim_start();
+        }
     }
-
-    // Remaining text: split at sentence boundaries
-    let rest = rest.trim();
-    if !rest.is_empty() {
-        let sentence_chunks = chunk_by_sentences(rest, rest_max);
-        chunks.extend(sentence_chunks);
-    }
-
     chunks
 }
 
-/// Find the best clause boundary position within `max_len` characters.
-///
-/// Looks for `,`, `;`, `:`, `—`, `-` boundaries. Falls back to word boundary,
-/// then to `max_len`.
-fn find_clause_boundary(text: &str, max_len: usize) -> usize {
-    let search_end = max_len.min(text.len());
-    let search_text = &text[..search_end];
-
-    // Look for clause-level punctuation (last occurrence within limit)
-    let clause_delimiters = [',', ';', ':', '\u{2014}' /* em-dash */];
-    let mut best_pos = None;
-    for (i, c) in search_text.char_indices() {
-        if clause_delimiters.contains(&c) {
-            best_pos = Some(i + c.len_utf8());
-        }
-    }
-    if let Some(pos) = best_pos {
-        return pos;
-    }
-
-    // Fall back to word boundary
-    if let Some(pos) = search_text.rfind(' ') {
-        return pos + 1;
-    }
-
-    // Last resort: split at max_len
-    search_end
-}
-
-/// Split text into chunks at sentence boundaries.
-///
-/// Each sentence becomes its own chunk for streaming (one TTS generation per
-/// sentence). Only sentences that exceed `max_len` are split further at word
-/// boundaries.
-fn chunk_by_sentences(text: &str, max_len: usize) -> Vec<String> {
-    let mut chunks = Vec::new();
-
-    // Split on sentence-ending punctuation
-    let sentences = split_sentences(text);
-
-    for sentence in sentences {
-        let sentence = sentence.trim();
-        if sentence.is_empty() {
+// Keep punctuation runs and closing quotes together. A period inside a number,
+// hostname or version is not a sentence boundary.
+fn sentences(text: &str) -> Vec<&str> {
+    let mut result = Vec::new();
+    let mut start = 0;
+    let mut chars = text.char_indices().peekable();
+    while let Some((_, c)) = chars.next() {
+        if c == '.'
+            && chars
+                .peek()
+                .is_some_and(|(_, next)| next.is_ascii_alphanumeric())
+        {
             continue;
         }
-
-        if sentence.len() <= max_len {
-            chunks.push(ensure_punctuation(sentence));
-        } else {
-            // Long sentence: split at word boundaries
-            let mut remaining = sentence.to_string();
-            while remaining.len() > max_len {
-                let split_pos = find_word_boundary(&remaining, max_len);
-                let (left, right) = remaining.split_at(split_pos);
-                chunks.push(ensure_punctuation(left.trim()));
-                remaining = right.trim().to_string();
-            }
-            if !remaining.is_empty() {
-                chunks.push(ensure_punctuation(&remaining));
-            }
+        if !SENTENCE_END.contains(c) && c != '\n' {
+            continue;
         }
-    }
-
-    chunks
-}
-
-/// Split text into sentences at `.`, `!`, `?` boundaries.
-fn split_sentences(text: &str) -> Vec<String> {
-    let mut sentences = Vec::new();
-    let mut start = 0;
-
-    for (i, c) in text.char_indices() {
-        if c == '.' || c == '!' || c == '?' {
-            let end = i + c.len_utf8();
-            let sentence = text[start..end].trim();
-            if !sentence.is_empty() {
-                sentences.push(sentence.to_string());
-            }
-            start = end;
+        while chars
+            .peek()
+            .is_some_and(|&(_, c)| SENTENCE_END.contains(c) || CLOSERS.contains(c))
+        {
+            chars.next();
         }
+        let end = chars.peek().map_or(text.len(), |&(j, _)| j);
+        result.push(&text[start..end]);
+        start = end;
     }
-
-    // Remaining text after last sentence-ending punctuation
-    let remaining = text[start..].trim();
-    if !remaining.is_empty() {
-        sentences.push(remaining.to_string());
-    }
-
-    sentences
+    result.push(&text[start..]);
+    result
 }
 
-/// Find a word boundary position near `max_len`.
-fn find_word_boundary(text: &str, max_len: usize) -> usize {
-    let search_end = max_len.min(text.len());
-    let search_text = &text[..search_end];
-    if let Some(pos) = search_text.rfind(' ') {
-        pos + 1
-    } else {
-        search_end
-    }
-}
-
-/// Ensure text ends with punctuation. Appends a comma if none found.
+/// Preserve existing punctuation, including full-width punctuation and quoted endings.
 fn ensure_punctuation(text: &str) -> String {
     let text = text.trim();
-    if text.is_empty() {
-        return text.to_string();
-    }
-    let last = text.chars().last().unwrap();
-    if ".!?,;:".contains(last) {
-        text.to_string()
-    } else {
-        format!("{},", text)
+    match text.chars().last() {
+        Some(c) if c.is_ascii_alphanumeric() => format!("{text},"),
+        _ => text.to_owned(),
     }
 }
 
@@ -194,7 +155,8 @@ mod tests {
 
     #[test]
     fn test_three_chunks_comma_then_sentences() {
-        let text = "Hello there, this is a streaming test. The quick brown fox jumps over the lazy dog.";
+        let text =
+            "Hello there, this is a streaming test. The quick brown fox jumps over the lazy dog.";
         let chunks = chunk_text_streaming(text, 60, 400);
         assert_eq!(chunks.len(), 3);
         assert_eq!(chunks[0], "Hello there,");
@@ -222,5 +184,45 @@ mod tests {
     fn test_empty_text() {
         let chunks = chunk_text_streaming("", 60, 400);
         assert!(chunks.is_empty());
+    }
+
+    #[test]
+    fn chinese_punctuation_and_closing_quotes_survive() {
+        for text in [
+            "你猜，結果怎麼樣？",
+            "真的！",
+            "今天。",
+            "等等……",
+            "他說：「好。」",
+            "第一，",
+            "注意：",
+            "再見；",
+        ] {
+            assert_eq!(chunk_text(text, 400), [text]);
+            assert_eq!(chunk_text_streaming(text, 60, 400), [text]);
+        }
+        assert_eq!(
+            chunk_utterances("他問：「真的嗎？！」是的。\n等一下……", false),
+            ["他問：「真的嗎？！」", "是的。", "等一下……"]
+        );
+        assert_eq!(
+            chunk_utterances("花了3.14秒！版本v1.2。", false),
+            ["花了3.14秒！", "版本v1.2。"]
+        );
+    }
+
+    #[test]
+    fn lengths_are_characters_even_at_hard_splits() {
+        let short = "今天我們來做個實驗。".repeat(14);
+        assert_eq!(chunk_text(&short, 400), [short]);
+        let long = "漢🦀文".repeat(312);
+        let chunks = chunk_text(&long, 400);
+        assert_eq!(chunks[0].chars().count(), 400);
+        assert_eq!(chunks.concat(), long);
+        assert_eq!(
+            chunk_text_streaming("開始，第二句。結束！", 5, 5),
+            ["開始，", "第二句。", "結束！"]
+        );
+        assert_eq!(chunk_text_streaming("語音", 0, 0), ["語", "音"]);
     }
 }
