@@ -5,5 +5,6 @@
 
 pub mod chunking;
 pub mod encode;
+pub mod prosody;
 pub mod routes;
 pub mod types;

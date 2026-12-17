@@ -45,6 +45,10 @@ pub struct SpeechRequest {
     #[serde(default)]
     pub instructions: Option<String>,
 
+    /// Optional per-sentence style and pause settings.
+    #[serde(flatten)]
+    pub prosody: super::prosody::Prosody,
+
     /// Base64-encoded reference audio for voice cloning (ICL mode).
     /// Must be accompanied by `audio_sample_text` with the reference transcript.
     #[serde(default)]

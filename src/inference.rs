@@ -1403,12 +1403,11 @@ impl TTSInference {
         // Tokenize special strings
         let newline_tokens = self.tokenize("\n")?;
         let newline_id = newline_tokens.first().copied().unwrap_or(198) as i64;
-        let user_tokens = self.tokenize("user")?;
-        let user_id = user_tokens.first().copied().unwrap_or(882) as i64;
-
-        // Build instruction prefix embeddings (text + codec_pad for each position)
-        // The instruction is conditioning context, not synthesized speech
+        // Qwen's user turn is projected text only. Codec padding belongs to the
+        // assistant's synthesis text, which starts after the instruction prefix.
         let instruct_embeddings = if !instruct.is_empty() {
+            let user_tokens = self.tokenize("user")?;
+            let user_id = user_tokens.first().copied().unwrap_or(882) as i64;
             // Tokenize instruction: <|im_start|>user\n{instruct}<|im_end|>\n
             let instruct_tokens = self.tokenize(instruct)?;
             let instruct_ids: Vec<i64> = instruct_tokens.iter().map(|&id| id as i64).collect();
@@ -1417,17 +1416,7 @@ impl TTSInference {
             instruct_token_ids.extend_from_slice(&instruct_ids);
             instruct_token_ids.extend_from_slice(&[im_end, newline_id]);
 
-            // Embed instruction tokens (text side)
-            let instruct_text_embed = self.talker.embed_text(&instruct_token_ids);
-
-            // Codec side: codec_pad for all instruction positions
-            let codec_pad_embed = self.talker.embed_codec(&[codec_pad_id]);
-            let num_instruct = instruct_token_ids.len() as i64;
-            let codec_pad_repeated =
-                codec_pad_embed.expand(&[1, num_instruct, self.talker.hidden_size], false);
-
-            // Sum text + codec_pad for instruction
-            Some(&instruct_text_embed + &codec_pad_repeated)
+            Some(self.talker.embed_text(&instruct_token_ids))
         } else {
             None
         };

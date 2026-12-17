@@ -2,56 +2,41 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Generate speech from text using Qwen3 TTS.
-//!
-//! Usage:
-//!   tts <model_path> [text] [speaker] [language] [instruction]
-//!
-//! Example (basic):
-//!   tts ./models/Qwen3-TTS-12Hz-0.6B-CustomVoice "Hello, world!" Vivian english
-//!
-//! Example (with instruction control, requires 1.7B model):
-//!   tts ./models/Qwen3-TTS-12Hz-1.7B-CustomVoice "This is urgent news!" Vivian english "Speak in an urgent and excited voice"
 
-use qwen3_tts_rs::api::chunking::chunk_text;
+use clap::Parser;
+use qwen3_tts_rs::api::prosody::Prosody;
 use qwen3_tts_rs::audio::write_wav_file;
 use qwen3_tts_rs::inference::TTSInference;
-use std::path::Path;
 use qwen3_tts_rs::tensor::Device;
+use std::path::PathBuf;
+
+/// Generate speech with a Qwen3 CustomVoice model.
+#[derive(Parser, Debug)]
+struct Args {
+    model_path: PathBuf,
+    #[arg(default_value = "Hello! This is a test of the Qwen3 TTS system.")]
+    text: String,
+    #[arg(default_value = "Vivian")]
+    speaker: String,
+    #[arg(default_value = "english")]
+    language: String,
+    /// Optional style direction for 1.7B CustomVoice.
+    #[arg(default_value = "")]
+    instruction: String,
+    #[command(flatten)]
+    prosody: Prosody,
+}
 
 fn main() -> anyhow::Result<()> {
-    let args: Vec<String> = std::env::args().collect();
-
-    if args.len() < 2 {
-        eprintln!(
-            "Usage: {} <model_path> [text] [speaker] [language] [instruction]",
-            args[0]
-        );
-        eprintln!();
-        eprintln!("Example (basic):");
-        eprintln!(
-            "  {} ./models/Qwen3-TTS-12Hz-0.6B-CustomVoice \"Hello, world!\" Vivian english",
-            args[0]
-        );
-        eprintln!();
-        eprintln!("Example (with instruction control, requires 1.7B model):");
-        eprintln!(
-            "  {} ./models/Qwen3-TTS-12Hz-1.7B-CustomVoice \"This is urgent news!\" Vivian english \"Speak in an urgent voice\"",
-            args[0]
-        );
-        std::process::exit(1);
-    }
-
-    let model_path = &args[1];
-    let text = args
-        .get(2)
-        .map(|s| s.as_str())
-        .unwrap_or("Hello! This is a test of the Qwen3 TTS system.");
-    let speaker = args.get(3).map(|s| s.as_str()).unwrap_or("Vivian");
-    let language = args.get(4).map(|s| s.as_str()).unwrap_or("english");
-    let instruction = args.get(5).map(|s| s.as_str()).unwrap_or("");
-
-    println!("=== Qwen3 TTS Rust Demo ===");
-    println!();
+    let Args {
+        model_path,
+        text,
+        speaker,
+        language,
+        instruction,
+        prosody,
+    } = Args::parse();
+    anyhow::ensure!(!text.trim().is_empty(), "Input text is empty");
 
     // Initialize MLX backend with GPU (Metal) when using the mlx feature
     #[cfg(feature = "mlx")]
@@ -60,9 +45,9 @@ fn main() -> anyhow::Result<()> {
         println!("MLX backend initialized (Metal GPU)");
     }
 
-    println!("Loading model from: {}", model_path);
+    println!("Loading model from: {}", model_path.display());
 
-    let inference = TTSInference::new(Path::new(model_path), Device::Cpu)?;
+    let inference = TTSInference::new(&model_path, Device::Cpu)?;
 
     println!();
     println!("Generating speech...");
@@ -74,7 +59,10 @@ fn main() -> anyhow::Result<()> {
     }
     println!();
 
-    let chunks = chunk_text(text, 400);
+    prosody
+        .validate(inference.config(), &instruction, false)
+        .map_err(anyhow::Error::msg)?;
+    let chunks = prosody.plan(&text, &language, &instruction, false);
     let num_chunks = chunks.len();
 
     let mut all_waveform: Vec<f32> = Vec::new();
@@ -83,20 +71,21 @@ fn main() -> anyhow::Result<()> {
     for (i, chunk) in chunks.iter().enumerate() {
         if num_chunks > 1 {
             println!("Generating chunk {}/{}...", i + 1, num_chunks);
-            println!("  Chunk: \"{}\"", chunk);
+            println!("  Chunk: \"{}\"", chunk.text);
         }
 
-        let (waveform, sr) = inference.generate_with_instruct(
-            chunk,
-            speaker,
-            language,
-            instruction,
+        let (mut waveform, sr) = inference.generate_with_instruct(
+            &chunk.text,
+            &speaker,
+            &language,
+            &chunk.instruction,
             0.9,  // temperature
             50,   // top_k
             2048, // max_codes
         )?;
 
         sample_rate = sr;
+        prosody.limit_pauses(&mut waveform, sr);
         all_waveform.extend_from_slice(&waveform);
     }
 
@@ -117,4 +106,38 @@ fn main() -> anyhow::Result<()> {
     );
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn positional_instruction_and_style_flags_are_independent() {
+        let args = Args::try_parse_from([
+            "tts",
+            "models/voice",
+            "Hello!",
+            "Vivian",
+            "english",
+            "Be cheerful",
+        ])
+        .unwrap();
+        assert_eq!(args.instruction, "Be cheerful");
+        assert!(!args.prosody.expressive);
+        let args = Args::try_parse_from([
+            "tts",
+            "models/voice",
+            "你好？",
+            "Vivian",
+            "chinese",
+            "--expressive",
+            "--max-pause-ms",
+            "250",
+        ])
+        .unwrap();
+        assert!(args.instruction.is_empty());
+        assert!(args.prosody.expressive);
+        assert_eq!(args.prosody.max_pause_ms, Some(250));
+    }
 }
