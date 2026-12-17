@@ -76,10 +76,34 @@ curl -X POST http://localhost:8080/v1/audio/speech \
 
 ## Reference
 
+### Compute device
+
+All three tools accept `--device` and report the selected device at startup.
+The default `auto` uses CUDA with a compatible libtorch build and NVIDIA driver,
+or Metal with the MLX build. It falls back to CPU when no accelerator is available.
+Explicit requests for an unavailable device fail before model loading.
+
+| Option | Backend | Device |
+|--------|---------|--------|
+| `--device cpu` | Both | Force CPU |
+| `--device gpu` | Both | Require the first GPU for the current backend |
+| `--device cuda` or `--device cuda:0` | libtorch | First visible CUDA device |
+| `--device cuda:1` | libtorch | Second visible CUDA device |
+| `--device metal` | MLX | Apple GPU |
+
+```bash
+./api_server models/Qwen3-TTS-12Hz-1.7B-CustomVoice --device cuda:0 --port 8080
+```
+
+The server uses the same device for all requests. For repeated synthesis it
+also keeps the model loaded. Allow roughly 7 GB for 1.7B FP32 weights plus
+space for the vocoder, attention cache, activations and runtime. Device
+selection does not check free GPU memory. Use `--device cpu` if memory is tight.
+
 ### `tts` — Text-to-Speech
 
 ```
-tts [--expressive] [--max-pause-ms MS] <model_path> [text] [speaker] [language] [instruction]
+tts [--device DEVICE] [--expressive] [--max-pause-ms MS] <model_path> [text] [speaker] [language] [instruction]
 ```
 
 | Argument | Default | Description |
@@ -127,7 +151,7 @@ long pauses or very quiet speech.
 ### `voice_clone` — Voice Cloning
 
 ```
-voice_clone <model_path> <ref_audio> [text] [language] [ref_text]
+voice_clone [--device DEVICE] <model_path> <ref_audio> [text] [language] [ref_text]
 ```
 
 | Argument | Default | Description |
@@ -157,7 +181,7 @@ ffmpeg -i input.m4a -ac 1 -ar 24000 -sample_fmt s16 reference.wav
 ### `api_server` — OpenAI-Compatible API
 
 ```
-api_server <model_path> [--host 127.0.0.1] [--port 8080]
+api_server [--device DEVICE] <model_path> [--host 127.0.0.1] [--port 8080]
 ```
 
 | Option | Default | Description |
@@ -301,6 +325,7 @@ tar xzf libtorch-cxx11-abi-aarch64-cuda12.6-2.7.1.tar.gz
 ```bash
 export LIBTORCH=$(pwd)/libtorch
 export LIBTORCH_BYPASS_VERSION_CHECK=1
+export LD_LIBRARY_PATH="$LIBTORCH/lib:${LD_LIBRARY_PATH:-}"
 
 git clone https://github.com/second-state/qwen3_tts_rs.git
 cd qwen3_tts_rs
@@ -313,6 +338,26 @@ Alternatively, use pip-installed PyTorch instead of downloading libtorch:
 pip install torch==2.7.1
 export LIBTORCH_USE_PYTORCH=1
 export LD_LIBRARY_PATH=$(python3 -c "import torch; print(torch.__path__[0])")/lib:$LD_LIBRARY_PATH
+```
+
+For a Linux CUDA build, check that each binary loads the library that
+registers CUDA kernels. Expect one matching line per binary. To verify
+inference on the GPU, run the [benchmark](#benchmark-inference) with `--device cuda:0`.
+
+```bash
+for bin in tts api_server voice_clone; do
+  readelf -d "target/release/$bin" | grep -F 'Shared library: [libtorch_cuda.so]'
+done
+```
+
+When replacing a CPU installation with CUDA or vice versa at the same path,
+rebuild `torch-sys` as well. This crate watches the libtorch library directory,
+but `torch-sys` caches its own native link flags. This also applies when swapping
+PyTorch wheels inside one Python environment.
+
+```bash
+cargo clean --release -p torch-sys
+cargo build --release
 ```
 
 ### Download models and generate tokenizer
@@ -354,7 +399,37 @@ qwen3-tts-rs = "0.2"
 
 See the [API documentation on docs.rs](https://docs.rs/qwen3-tts-rs) for library usage examples.
 
-## Performance (Apple M4 Mac, MLX backend)
+On Linux, call `qwen3_tts_rs::tensor::Device::select("auto")` or
+`Device::select("cuda:0")` before the first CUDA query. In CUDA builds,
+this loads `libtorch_cuda.so` even if the application's linker dropped it
+under `--as-needed`. Keep the matching libtorch directory on the runtime
+library search path as shown in the [Linux build instructions](#linux-libtorch-backend).
+
+## Benchmark inference
+
+The Talker caches attention keys and values for one synthesis call. After the
+prompt it processes one position per audio frame. The CodePredictor uses a
+separate cache that resets at every frame. Independent sentences and API
+requests start with fresh caches.
+
+Use the benchmark example to compare devices on a fixed Chinese prompt with
+Vivian and greedy decoding. Each run includes tokenization and waveform decoding.
+The benchmark excludes WAV writing and reports libtorch load time separately.
+MLX runs one extra synthesis to materialize lazy weights and reports this warmup
+separately from the requested runs. Very short clips can contain only the initial silence.
+
+```bash
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 cargo run --release --example benchmark -- \
+  models/Qwen3-TTS-12Hz-1.7B-CustomVoice --device cpu --frames 24 --runs 3 --output sample.wav
+```
+
+Use `--device cuda:0` for CUDA. For Metal, add `--no-default-features --features mlx`
+before the `--` separator and use `--device metal`. At 12.5 frames per second of audio,
+24 frames cap the output at 1.92 seconds. Compare runs at the same duration, device
+and thread count. RTF is inference time divided by audio duration. Values
+below 1 mean faster than real time.
+
+## Earlier performance measurements (Apple M4 Mac, MLX backend)
 
 Test sentences: ~15–20 words in English ("The quick brown fox..." / "Scientists have discovered...") and Chinese.
 **RTF** = Real-Time Factor (wall time / audio duration). Lower is better; < 1.0 means faster than real-time.

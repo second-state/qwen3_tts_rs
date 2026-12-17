@@ -164,8 +164,12 @@ impl RotaryEmbedding {
     }
 
     /// Apply rotary embedding to query and key tensors.
-    #[allow(unused_variables)]
     pub fn forward(&self, q: &Tensor, k: &Tensor, seq_len: i64) -> (Tensor, Tensor) {
+        self.forward_at(q, k, seq_len, 0)
+    }
+
+    #[allow(unused_variables)]
+    fn forward_at(&self, q: &Tensor, k: &Tensor, seq_len: i64, offset: i64) -> (Tensor, Tensor) {
         // Use MLX fused RoPE kernel for better performance on Apple Silicon
         #[cfg(feature = "mlx")]
         {
@@ -180,7 +184,7 @@ impl RotaryEmbedding {
                 false, // GPT-NeoX style (not traditional)
                 Some(&base),
                 1.0, // scale
-                0,   // offset
+                offset as i32,
             ));
             let k_rope = Tensor::from_mlx(mlx::ops::fast_rope(
                 k.as_mlx(),
@@ -188,15 +192,15 @@ impl RotaryEmbedding {
                 false,
                 Some(&base),
                 1.0,
-                0,
+                offset as i32,
             ));
 
             return (q_rope, k_rope);
         }
         #[cfg(not(feature = "mlx"))]
         {
-            let cos = self.cos_cache.narrow(0, 0, seq_len);
-            let sin = self.sin_cache.narrow(0, 0, seq_len);
+            let cos = self.cos_cache.narrow(0, offset, seq_len);
+            let sin = self.sin_cache.narrow(0, offset, seq_len);
 
             let q_embed = self.apply_rope(q, &cos, &sin);
             let k_embed = self.apply_rope(k, &cos, &sin);
@@ -229,6 +233,68 @@ impl RotaryEmbedding {
 
         // Concatenate back
         Tensor::cat(&[out1, out2], -1)
+    }
+}
+
+/// Per-layer state of a single autoregressive sequence. Keys are already
+/// rotated. Both tensors keep the compact [batch, kv_heads, time, dim] shape.
+#[derive(Default)]
+pub(crate) struct KvCache {
+    len: i64,
+    buffers: Option<(Tensor, Tensor)>,
+}
+
+impl KvCache {
+    /// Start a new sequence, retaining the allocated storage for the predictor.
+    pub(crate) fn reset(&mut self) {
+        self.len = 0;
+        #[cfg(feature = "mlx")]
+        {
+            self.buffers = None;
+        }
+    }
+
+    #[cfg(feature = "tch-backend")]
+    fn append(&mut self, key: Tensor, value: Tensor) -> (Tensor, Tensor) {
+        let mut shape = key.size();
+        let added = shape[2];
+        let end = self.len + added;
+        // Grow geometrically. Avoid copying the prefix on every decode step
+        // or reserving max_codes worth of memory for short utterances.
+        if self.buffers.as_ref().is_none_or(|(k, _)| k.size()[2] < end) {
+            shape[2] = (end as usize).next_power_of_two().max(16) as i64;
+            let allocate = || Tensor::zeros(&shape, key.kind(), key.device());
+            let buffers = (allocate(), allocate());
+            if let Some((old_k, old_v)) = self.buffers.take() {
+                buffers
+                    .0
+                    .as_tch()
+                    .narrow(2, 0, self.len)
+                    .copy_(&old_k.as_tch().narrow(2, 0, self.len));
+                buffers
+                    .1
+                    .as_tch()
+                    .narrow(2, 0, self.len)
+                    .copy_(&old_v.as_tch().narrow(2, 0, self.len));
+            }
+            self.buffers = Some(buffers);
+        }
+        let (k, v) = self.buffers.as_ref().unwrap();
+        k.as_tch().narrow(2, self.len, added).copy_(key.as_tch());
+        v.as_tch().narrow(2, self.len, added).copy_(value.as_tch());
+        self.len = end;
+        (k.narrow(2, 0, end), v.narrow(2, 0, end))
+    }
+
+    #[cfg(feature = "mlx")]
+    fn append(&mut self, key: Tensor, value: Tensor) -> (Tensor, Tensor) {
+        self.len += key.size()[2];
+        let (k, v) = match self.buffers.take() {
+            Some((k, v)) => (Tensor::cat(&[k, key], 2), Tensor::cat(&[v, value], 2)),
+            None => (key, value),
+        };
+        self.buffers = Some((k.shallow_clone(), v.shallow_clone()));
+        (k, v)
     }
 }
 
@@ -323,6 +389,16 @@ impl Attention {
         rotary_emb: &RotaryEmbedding,
         attention_mask: Option<&Tensor>,
     ) -> Tensor {
+        self.forward_with_cache(hidden_states, rotary_emb, attention_mask, None)
+    }
+
+    fn forward_with_cache(
+        &self,
+        hidden_states: &Tensor,
+        rotary_emb: &RotaryEmbedding,
+        attention_mask: Option<&Tensor>,
+        cache: Option<&mut KvCache>,
+    ) -> Tensor {
         let size = hidden_states.size();
         let batch_size = size[0];
         let seq_len = size[1];
@@ -390,41 +466,11 @@ impl Attention {
             key
         };
 
-        // Apply rotary embeddings
-        let (query, key) = rotary_emb.forward(&query, &key, seq_len);
-
-        // Expand KV heads for GQA if needed
-        let (key, value) = if self.num_kv_heads != self.num_heads {
-            let repeat_factor = self.num_heads / self.num_kv_heads;
-            let key = key
-                .unsqueeze(2)
-                .expand(
-                    &[
-                        batch_size,
-                        self.num_kv_heads,
-                        repeat_factor,
-                        seq_len,
-                        self.head_dim,
-                    ],
-                    false,
-                )
-                .reshape(&[batch_size, self.num_heads, seq_len, self.head_dim]);
-            let value = value
-                .unsqueeze(2)
-                .expand(
-                    &[
-                        batch_size,
-                        self.num_kv_heads,
-                        repeat_factor,
-                        seq_len,
-                        self.head_dim,
-                    ],
-                    false,
-                )
-                .reshape(&[batch_size, self.num_heads, seq_len, self.head_dim]);
-            (key, value)
-        } else {
-            (key, value)
+        let offset = cache.as_ref().map_or(0, |c| c.len);
+        let (query, key) = rotary_emb.forward_at(&query, &key, seq_len, offset);
+        let (key, value) = match cache {
+            Some(cache) => cache.append(key, value),
+            None => (key, value),
         };
 
         // Compute attention
@@ -443,7 +489,17 @@ impl Attention {
         #[cfg(not(feature = "mlx"))]
         let attn_output = {
             let scale = (self.head_dim as f64).sqrt();
-            let attn_weights = query.matmul(&key.transpose(-2, -1)) / scale;
+            // Group queries by KV head, avoiding expansion of the entire
+            // key/value history at every token. Restore heads for mask broadcast.
+            let kv_len = key.size()[2];
+            let grouped_len = (self.num_heads / self.num_kv_heads) * seq_len;
+            let query = query.reshape(&[batch_size, self.num_kv_heads, grouped_len, self.head_dim]);
+            let attn_weights = query.matmul(&key.transpose(-2, -1)).view(&[
+                batch_size,
+                self.num_heads,
+                seq_len,
+                kv_len,
+            ]) / scale;
 
             // Clamp attention weights to prevent overflow in softmax
             let attn_weights = attn_weights.clamp(-100.0, 100.0);
@@ -459,7 +515,10 @@ impl Attention {
             let attn_weights = attn_weights.softmax(-1);
 
             // Apply attention to values
-            attn_weights.matmul(&value)
+            attn_weights
+                .view(&[batch_size, self.num_kv_heads, grouped_len, kv_len])
+                .matmul(&value)
+                .view(&[batch_size, self.num_heads, seq_len, self.head_dim])
         };
 
         // Reshape back: (batch, heads, seq, head_dim) -> (batch, seq, hidden)
@@ -768,10 +827,22 @@ impl TransformerLayer {
         rotary_emb: &RotaryEmbedding,
         attention_mask: Option<&Tensor>,
     ) -> Tensor {
+        self.forward_with_cache(hidden_states, rotary_emb, attention_mask, None)
+    }
+
+    pub(crate) fn forward_with_cache(
+        &self,
+        hidden_states: &Tensor,
+        rotary_emb: &RotaryEmbedding,
+        attention_mask: Option<&Tensor>,
+        cache: Option<&mut KvCache>,
+    ) -> Tensor {
         // Self-attention with residual
         let residual = hidden_states;
         let hidden = self.input_layernorm.forward(hidden_states);
-        let hidden = self.self_attn.forward(&hidden, rotary_emb, attention_mask);
+        let hidden = self
+            .self_attn
+            .forward_with_cache(&hidden, rotary_emb, attention_mask, cache);
         let hidden = residual + hidden;
 
         // MLP with residual

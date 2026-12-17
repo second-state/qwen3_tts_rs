@@ -108,6 +108,90 @@ impl Device {
     pub fn gpu() -> Self {
         Device::Gpu(0)
     }
+
+    /// Resolve a CLI device before loading weights. Only auto may fall back to CPU.
+    #[cfg(feature = "tch-backend")]
+    pub fn select(name: &str) -> anyhow::Result<Self> {
+        let index = match name {
+            "cpu" => return Ok(Self::Cpu),
+            "auto" | "gpu" | "cuda" => 0,
+            _ => name
+                .strip_prefix("cuda:")
+                .and_then(|s| s.parse::<usize>().ok())
+                .ok_or_else(|| anyhow::anyhow!("Expected auto, cpu, cuda or cuda:N, got {name}"))?,
+        };
+        #[cfg(target_os = "linux")]
+        if cfg!(libtorch_cuda) {
+            // Cargo link arguments only cover this package's executables.
+            // Downstream binaries may drop torch_cuda under --as-needed.
+            // Load it before libtorch caches its first CUDA availability check.
+            use std::sync::OnceLock;
+            static CUDA: OnceLock<Result<libloading::Library, libloading::Error>> = OnceLock::new();
+            let library = CUDA.get_or_init(|| {
+                // SAFETY: Load the same libtorch dependency as our binaries
+                // through the system loader. Keep its registered kernels alive
+                // for the process lifetime and never access symbols directly.
+                unsafe { libloading::Library::new("libtorch_cuda.so") }
+            });
+            if let Err(e) = library {
+                if name != "auto" {
+                    anyhow::bail!("Cannot load libtorch_cuda.so: {e}");
+                }
+                eprintln!("Cannot load libtorch_cuda.so, falling back to CPU: {e}");
+                return Ok(Self::Cpu);
+            }
+        }
+        if name == "auto" && !tch::Cuda::is_available() {
+            return Ok(Self::Cpu);
+        }
+        let count = tch::Cuda::device_count();
+        anyhow::ensure!(
+            index < count as usize,
+            "CUDA device {index} unavailable ({count} visible). Check the driver and CUDA libtorch build."
+        );
+        // Check kernel registration before attempting to move the model.
+        if let Err(e) = tch::Tensor::f_zeros([1], (tch::Kind::Float, tch::Device::Cuda(index))) {
+            if name != "auto" {
+                anyhow::bail!("Cannot initialize CUDA device {index}: {e}");
+            }
+            eprintln!("CUDA initialization failed, falling back to CPU: {e}");
+            return Ok(Self::Cpu);
+        }
+        Ok(Self::Gpu(index))
+    }
+
+    /// Resolve a CLI device and initialize the process-wide MLX stream.
+    #[cfg(feature = "mlx")]
+    pub fn select(name: &str) -> anyhow::Result<Self> {
+        use crate::backend::mlx::stream;
+        let gpu = match name {
+            "cpu" => false,
+            "auto" => stream::metal_available(),
+            "metal" | "gpu" => {
+                anyhow::ensure!(stream::metal_available(), "Metal GPU unavailable");
+                true
+            }
+            _ => anyhow::bail!("Expected auto, cpu or metal, got {name}"),
+        };
+        stream::init_mlx(gpu);
+        anyhow::ensure!(
+            stream::using_gpu() == gpu,
+            "MLX already initialized on another device"
+        );
+        Ok(if gpu { Self::gpu() } else { Self::Cpu })
+    }
+}
+
+impl std::fmt::Display for Device {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cpu => write!(f, "cpu"),
+            #[cfg(feature = "tch-backend")]
+            Self::Gpu(index) => write!(f, "cuda:{index}"),
+            #[cfg(feature = "mlx")]
+            Self::Gpu(_) => write!(f, "metal"),
+        }
+    }
 }
 
 #[cfg(feature = "tch-backend")]
@@ -613,6 +697,14 @@ impl Tensor {
 
     pub fn f64_value(&self, indices: &[i64]) -> f64 {
         self.inner.double_value(indices)
+    }
+
+    pub fn to_vec_i64(&self) -> Vec<i64> {
+        let mut result = vec![0i64; self.inner.numel()];
+        self.inner
+            .to_kind(tch::Kind::Int64)
+            .copy_data(&mut result, self.inner.numel());
+        result
     }
 
     pub fn to_vec_f32(&self) -> Vec<f32> {
@@ -1284,7 +1376,11 @@ impl Tensor {
 
     pub fn device(&self) -> Device {
         // MLX arrays don't track device; computation device is global.
-        Device::Gpu(0)
+        if crate::backend::mlx::stream::using_gpu() {
+            Device::gpu()
+        } else {
+            Device::Cpu
+        }
     }
 
     pub fn shallow_clone(&self) -> Self {
@@ -1314,6 +1410,12 @@ impl Tensor {
         let strides: Vec<i32> = vec![1; indices.len()];
         let sliced = crate::backend::mlx::ops::slice(&self.inner, &starts, &stops, &strides);
         sliced.item_f32() as f64
+    }
+
+    pub fn to_vec_i64(&self) -> Vec<i64> {
+        self.inner
+            .astype(crate::backend::mlx::ffi::mlx_dtype::MLX_INT64)
+            .to_vec_i64()
     }
 
     pub fn to_vec_f32(&self) -> Vec<f32> {
@@ -1546,5 +1648,41 @@ impl std::ops::AddAssign<&Tensor> for Tensor {
 impl std::ops::AddAssign<Tensor> for Tensor {
     fn add_assign(&mut self, rhs: Tensor) {
         *self = &*self + &rhs;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(feature = "tch-backend")]
+    use super::Device;
+    use super::Tensor;
+
+    #[test]
+    fn integer_extraction_preserves_logical_order_for_views() {
+        #[cfg(feature = "mlx")]
+        crate::backend::mlx::stream::init_mlx(false);
+
+        let repeated = Tensor::from_slice_i64(&[7]).expand(&[4], false);
+        assert_eq!(repeated.to_vec_i64(), [7, 7, 7, 7]);
+        let matrix = Tensor::from_slice_i64(&[1, 2, 3, 4, 5, 6]).view(&[2, 3]);
+        assert_eq!(matrix.transpose(0, 1).to_vec_i64(), [1, 4, 2, 5, 3, 6]);
+        assert_eq!(matrix.narrow(1, 1, 2).to_vec_i64(), [2, 3, 5, 6]);
+        assert!(matrix.narrow(0, 0, 0).to_vec_i64().is_empty());
+        assert_eq!(Tensor::from_slice_i32(&[-1, 9]).to_vec_i64(), [-1, 9]);
+    }
+
+    #[cfg(feature = "tch-backend")]
+    #[test]
+    fn explicit_device_does_not_silently_fall_back() {
+        assert_eq!(Device::select("cpu").unwrap(), Device::Cpu);
+        for invalid in ["cuda:", "cuda:-1", "cuda:x", "metal", "unknown"] {
+            assert!(Device::select(invalid).is_err());
+        }
+        let count = tch::Cuda::device_count();
+        assert!(Device::select(&format!("cuda:{count}")).is_err());
+        if count == 0 {
+            assert_eq!(Device::select("auto").unwrap(), Device::Cpu);
+            assert!(Device::select("cuda").is_err());
+        }
     }
 }

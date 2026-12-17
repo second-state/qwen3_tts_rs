@@ -11,12 +11,100 @@
 
 use crate::config::{Qwen3TTSConfig, TalkerCodePredictorConfig, TalkerConfig};
 use crate::error::{Qwen3TTSError, Result};
-use crate::layers::{Linear, RMSNorm, RotaryEmbedding, TransformerLayer};
+use crate::layers::{KvCache, Linear, RMSNorm, RotaryEmbedding, TransformerLayer};
 use crate::vocoder::{load_vocoder_weights, Vocoder, VocoderConfig};
 use std::collections::HashMap;
 use std::path::Path;
 use crate::tensor::{Tensor, Device, DType};
 use tokenizers::Tokenizer;
+
+/// A decoder lives for one generation, never on a shared model. Both transformers
+/// consume their prompt once and then receive only the newest position.
+struct Decoder<'a> {
+    layers: &'a [TransformerLayer],
+    rope: &'a RotaryEmbedding,
+    norm: &'a RMSNorm,
+    cache: Vec<KvCache>,
+}
+
+impl<'a> Decoder<'a> {
+    fn new(layers: &'a [TransformerLayer], rope: &'a RotaryEmbedding, norm: &'a RMSNorm) -> Self {
+        Self {
+            layers,
+            rope,
+            norm,
+            cache: (0..layers.len()).map(|_| KvCache::default()).collect(),
+        }
+    }
+
+    fn reset(&mut self) {
+        for cache in &mut self.cache {
+            cache.reset();
+        }
+    }
+
+    /// Only the prefill needs a causal mask. A single query at the end of
+    /// the cache can attend to every stored key, including its own.
+    fn forward(&mut self, mut hidden: Tensor) -> Tensor {
+        let n = hidden.size()[1];
+        let mask = (n > 1).then(|| causal_mask(n, hidden.device()));
+        for (layer, cache) in self.layers.iter().zip(&mut self.cache) {
+            hidden = layer.forward_with_cache(&hidden, self.rope, mask.as_ref(), Some(cache));
+        }
+        self.norm.forward(&hidden.narrow(1, n - 1, 1))
+    }
+}
+
+fn causal_mask(n: i64, device: Device) -> Tensor {
+    let upper = Tensor::ones(&[n, n], DType::Bool, device).triu(1);
+    Tensor::zeros(&[n, n], DType::Float32, device)
+        .masked_fill(&upper, f64::NEG_INFINITY)
+        .view(&[1, 1, n, n])
+}
+
+/// Return one token per batch item, keeping IDs on the compute device.
+fn sample(logits: Tensor, temperature: f64, top_k: i64) -> Tensor {
+    if temperature <= 0.0 {
+        return logits.argmax(-1, false);
+    }
+    let mut logits = &logits / temperature;
+    if top_k > 0 {
+        let k = top_k.min(logits.size()[logits.dim() - 1]);
+        let (values, _) = logits.topk(k, -1, true, true);
+        let threshold = values.select(-1, k - 1);
+        let mask = logits.lt_tensor(&threshold.unsqueeze(-1));
+        logits = logits.masked_fill(&mask, f64::NEG_INFINITY);
+    }
+    logits.softmax(-1).multinomial(1, true).squeeze_dim(-1)
+}
+
+/// Gather all reference frames together, once per codebook. A missing group
+/// contributes zero, as it does when summing a single ragged frame.
+fn reference_embeddings(frames: &[Vec<i64>], first: &Tensor, others: &[Tensor]) -> Tensor {
+    let n = frames.len() as i64;
+    let device = first.device();
+    let mut sum = Tensor::zeros(&[n, first.size()[1]], DType::Float32, device);
+    for (group, table) in std::iter::once(first).chain(others).enumerate() {
+        let ids: Vec<_> = frames
+            .iter()
+            .map(|f| f.get(group).copied().unwrap_or(0))
+            .collect();
+        let indices = Tensor::from_slice_i64(&ids).to_device(device);
+        let mut rows = table.index_select(0, &indices);
+        if frames.iter().any(|f| f.len() <= group) {
+            let present: Vec<_> = frames
+                .iter()
+                .map(|f| u8::from(f.len() > group) as f32)
+                .collect();
+            let mask = Tensor::from_slice_f32(&present)
+                .to_device(device)
+                .unsqueeze(1);
+            rows = rows * mask;
+        }
+        sum += rows;
+    }
+    sum.unsqueeze(0)
+}
 
 /// Code predictor sub-transformer for generating codes 1-15 autoregressively.
 ///
@@ -37,10 +125,6 @@ pub struct CodePredictor {
     /// Optional projection from main model hidden size to code predictor hidden size
     /// Present in 1.7B+ models where talker hidden_size > code_predictor hidden_size
     small_to_mtp_projection: Option<Linear>,
-    /// Hidden size
-    _hidden_size: i64,
-    /// Device
-    device: Device,
 }
 
 impl CodePredictor {
@@ -68,9 +152,10 @@ impl CodePredictor {
         let mut code_embeddings = Vec::new();
         for i in 0..(num_code_groups - 1) {
             let key = format!("talker.code_predictor.model.codec_embedding.{}.weight", i);
-            if let Some(tensor) = weights.get(&key) {
-                code_embeddings.push(tensor.to_device(device).to_dtype(DType::Float32));
-            }
+            let tensor = weights
+                .get(&key)
+                .ok_or_else(|| Qwen3TTSError::ModelLoad(format!("Missing {key}")))?;
+            code_embeddings.push(tensor.to_device(device).to_dtype(DType::Float32));
         }
         println!(
             "  Loaded {} code_predictor embeddings",
@@ -111,11 +196,12 @@ impl CodePredictor {
         let mut lm_heads = Vec::new();
         for i in 0..(num_code_groups - 1) {
             let key = format!("talker.code_predictor.lm_head.{}.weight", i);
-            if let Some(tensor) = weights.get(&key) {
-                lm_heads.push(Linear::from_weights(
-                    tensor.to_device(device).to_dtype(DType::Float32),
-                ));
-            }
+            let tensor = weights
+                .get(&key)
+                .ok_or_else(|| Qwen3TTSError::ModelLoad(format!("Missing {key}")))?;
+            lm_heads.push(Linear::from_weights(
+                tensor.to_device(device).to_dtype(DType::Float32),
+            ));
         }
         println!("  Loaded {} code_predictor LM heads", lm_heads.len());
 
@@ -153,8 +239,6 @@ impl CodePredictor {
             lm_heads,
             rotary_emb,
             small_to_mtp_projection,
-            _hidden_size: hidden_size,
-            device,
         })
     }
 
@@ -172,80 +256,51 @@ impl CodePredictor {
         temperature: f64,
         top_k: i64,
     ) -> Vec<i64> {
-        let mut codes = Vec::new();
+        #[cfg(feature = "tch-backend")]
+        let _guard = tch::no_grad_guard();
+        let mut decoder = Decoder::new(&self.layers, &self.rotary_emb, &self.norm);
+        self.generate_frame(
+            &mut decoder,
+            main_hidden,
+            code_0_embedding,
+            temperature,
+            top_k,
+        )
+        .0
+    }
 
-        // Start with [main_hidden, code_0_embedding] as input
-        // Note: For 1.7B+ models, these are at main_hidden_size (2048), not code_predictor hidden_size (1024)
-        let mut sequence = Tensor::cat(
-            &[
-                main_hidden.shallow_clone(),
-                code_0_embedding.shallow_clone(),
-            ],
-            1,
-        );
-
-        for step in 0..self.lm_heads.len() {
-            let seq_len = sequence.size()[1];
-
-            // Create causal mask
-            let mask = Tensor::zeros(&[seq_len, seq_len], DType::Float32, self.device);
-            let upper = Tensor::ones(&[seq_len, seq_len], DType::Bool, self.device).triu(1);
-            let causal_mask = mask.masked_fill(&upper, f64::NEG_INFINITY);
-            let causal_mask = causal_mask.view(&[1, 1, seq_len, seq_len]);
-
-            // Apply projection if present (1.7B+ models: project from 2048 to 1024)
-            let projected_sequence = if let Some(ref proj) = self.small_to_mtp_projection {
-                proj.forward(&sequence)
-            } else {
-                sequence.shallow_clone()
-            };
-
-            // Run through transformer layers
-            let mut hidden = projected_sequence;
-            for layer in &self.layers {
-                hidden = layer.forward(&hidden, &self.rotary_emb, Some(&causal_mask));
+    /// Each frame is a separate predictor sequence. Reuse its embedding
+    /// lookups to build the next talker input and transfer all IDs together.
+    fn generate_frame(
+        &self,
+        decoder: &mut Decoder<'_>,
+        main_hidden: &Tensor,
+        code_0_embedding: &Tensor,
+        temperature: f64,
+        top_k: i64,
+    ) -> (Vec<i64>, Tensor) {
+        decoder.reset();
+        let mut codes = Vec::with_capacity(self.lm_heads.len());
+        let mut sum = code_0_embedding.shallow_clone();
+        let mut input = Tensor::cat(&[main_hidden.shallow_clone(), sum.shallow_clone()], 1);
+        for (head, embedding) in self.lm_heads.iter().zip(&self.code_embeddings) {
+            if let Some(projection) = &self.small_to_mtp_projection {
+                input = projection.forward(&input);
             }
-
-            // Apply final norm and get logits at last position
-            let normed = self.norm.forward(&hidden);
-            let last_hidden = normed.select(1, seq_len - 1).unsqueeze(0);
-            let logits = self.lm_heads[step].forward(&last_hidden).squeeze_dim(0);
-
-            // Sample or argmax
-            let code = if temperature <= 0.0 {
-                logits.argmax(-1, false).int64_value(&[0])
-            } else {
-                let logits = &logits / temperature;
-
-                // Apply top-k filtering
-                let logits = if top_k > 0 {
-                    let vocab_size = logits.size()[logits.dim() - 1];
-                    let k = top_k.min(vocab_size);
-                    let (top_values, _) = logits.topk(k, -1, true, true);
-                    let threshold = top_values.select(-1, k - 1);
-                    let mask = logits.lt_tensor(&threshold.unsqueeze(-1));
-                    logits.masked_fill(&mask, f64::NEG_INFINITY)
-                } else {
-                    logits
-                };
-
-                let probs = logits.softmax(-1);
-                probs.multinomial(1, true).int64_value(&[0, 0])
-            };
-
+            let hidden = decoder.forward(input);
+            let logits = head.forward(&hidden.squeeze_dim(1));
+            let code = sample(logits, temperature, top_k);
+            input = embedding.index_select(0, &code).unsqueeze(0);
+            sum = &sum + &input;
             codes.push(code);
-
-            // Embed the predicted code and append to sequence
-            if step < self.code_embeddings.len() {
-                let code_tensor = Tensor::from_slice_i64(&[code]).to_device(self.device);
-                let emb = self.code_embeddings[step]
-                    .index_select(0, &code_tensor)
-                    .unsqueeze(0); // [1, 1, hidden_size]
-                sequence = Tensor::cat(&[sequence, emb], 1);
-            }
         }
 
-        codes
+        let ids = if codes.is_empty() {
+            Vec::new()
+        } else {
+            Tensor::cat(&codes, 0).to_vec_i64()
+        };
+        (ids, sum)
     }
 }
 
@@ -743,36 +798,16 @@ impl TalkerModel {
 
         // Compute ref codec frame embeddings: sum of all 16 codebook group embeddings per frame
         let num_ref_frames = ref_codes.len();
-        let mut ref_codec_embeds = Vec::new();
-        for frame_codes in ref_codes {
-            let mut frame_embed =
-                Tensor::zeros(&[1, 1, self.hidden_size], DType::Float32, self.device);
-            // Code 0: use main codec_embedding
-            if !frame_codes.is_empty() {
-                let code0_ids = Tensor::from_slice_i64(&[frame_codes[0]]).to_device(self.device);
-                let code0_embed = self
-                    .codec_embedding
-                    .index_select(0, &code0_ids)
-                    .unsqueeze(0);
-                frame_embed = &frame_embed + &code0_embed;
-            }
-            // Codes 1-15: use code_predictor embeddings
-            for (i, &code) in frame_codes.iter().enumerate().skip(1) {
-                if i - 1 < self.code_predictor.code_embeddings.len() {
-                    let code_ids = Tensor::from_slice_i64(&[code]).to_device(self.device);
-                    let code_embed = self.code_predictor.code_embeddings[i - 1]
-                        .index_select(0, &code_ids)
-                        .unsqueeze(0);
-                    frame_embed = &frame_embed + &code_embed;
-                }
-            }
-            ref_codec_embeds.push(frame_embed);
-        }
-
-        // Concatenate: codec_bos + ref_codec_frames → [1, 1+R, 1024]
-        let mut codec_parts = vec![codec_bos_embed];
-        codec_parts.extend(ref_codec_embeds);
-        let codec_stream = Tensor::cat(&codec_parts, 1); // [1, 1+R, 1024]
+        let codec_stream = if ref_codes.is_empty() {
+            codec_bos_embed
+        } else {
+            let reference = reference_embeddings(
+                ref_codes,
+                &self.codec_embedding,
+                &self.code_predictor.code_embeddings,
+            );
+            Tensor::cat(&[codec_bos_embed, reference], 1)
+        };
         let codec_len = codec_stream.size()[1];
 
         // Pair each codec position with tts_pad
@@ -802,18 +837,6 @@ impl TalkerModel {
         input_embeddings
     }
 
-    /// Run the transformer forward pass on embeddings.
-    /// Returns NORMED hidden states (used for both codec_head and code predictor).
-    fn forward_embeds(&self, embeddings: &Tensor, attention_mask: Option<&Tensor>) -> Tensor {
-        let mut hidden = embeddings.shallow_clone();
-
-        for layer in &self.layers {
-            hidden = layer.forward(&hidden, &self.rotary_emb, attention_mask);
-        }
-
-        self.norm.forward(&hidden)
-    }
-
     /// Predict code 0 from normed hidden states at the last position.
     fn predict_code_0(
         &self,
@@ -828,9 +851,8 @@ impl TalkerModel {
 
         // Apply repetition penalty to previously generated codes
         if repetition_penalty != 1.0 && !past_codes.is_empty() {
-            let logits_data = logits.to_vec_f32();
-            let vocab_size = logits.size()[logits.dim() - 1] as usize;
-            let mut modified = logits_data.clone();
+            let mut modified = logits.to_vec_f32();
+            let vocab_size = modified.len();
 
             for &code in past_codes {
                 let idx = code as usize;
@@ -850,25 +872,7 @@ impl TalkerModel {
                 .to_device(self.device);
         }
 
-        if temperature <= 0.0 {
-            logits.argmax(-1, false).int64_value(&[0])
-        } else {
-            let logits = &logits / temperature;
-
-            let logits = if top_k > 0 {
-                let vocab_size = logits.size()[logits.dim() - 1];
-                let k = top_k.min(vocab_size);
-                let (top_values, _) = logits.topk(k, -1, true, true);
-                let threshold = top_values.select(-1, k - 1);
-                let mask = logits.lt_tensor(&threshold.unsqueeze(-1));
-                logits.masked_fill(&mask, f64::NEG_INFINITY)
-            } else {
-                logits
-            };
-
-            let probs = logits.softmax(-1);
-            probs.multinomial(1, true).int64_value(&[0, 0])
-        }
+        sample(logits, temperature, top_k).int64_value(&[0])
     }
 
     /// Generate all codes (code 0 from codec_head, codes 1-15 from code predictor).
@@ -881,22 +885,19 @@ impl TalkerModel {
         eos_code: i64,
         tts_pad_embed: &Tensor,
     ) -> Vec<Vec<i64>> {
+        #[cfg(feature = "tch-backend")]
+        let _guard = tch::no_grad_guard();
         let repetition_penalty = 1.05; // From generation_config.json
         let mut all_codes = Vec::new();
         let mut past_code_0s: Vec<i64> = Vec::new();
-        let mut full_sequence = input_embeddings.shallow_clone();
+        let mut decoder = Decoder::new(&self.layers, &self.rotary_emb, &self.norm);
+        let predictor = &self.code_predictor;
+        let mut predictor_decoder =
+            Decoder::new(&predictor.layers, &predictor.rotary_emb, &predictor.norm);
+        let mut input = input_embeddings.shallow_clone();
 
         for step in 0..max_codes {
-            let seq_len = full_sequence.size()[1];
-
-            // Create causal mask
-            let mask_zeros = Tensor::zeros(&[seq_len, seq_len], DType::Float32, self.device);
-            let upper = Tensor::ones(&[seq_len, seq_len], DType::Bool, self.device).triu(1);
-            let causal_mask = mask_zeros.masked_fill(&upper, f64::NEG_INFINITY);
-            let causal_mask = causal_mask.view(&[1, 1, seq_len, seq_len]);
-
-            // Run through transformer
-            let normed_hidden = self.forward_embeds(&full_sequence, Some(&causal_mask));
+            let normed_hidden = decoder.forward(input);
 
             // Predict code 0 from main model (with repetition penalty)
             let code_0 = self.predict_code_0(
@@ -916,48 +917,19 @@ impl TalkerModel {
                 break;
             }
 
-            // Get main model's normed hidden state at last position for code predictor
-            // (Python: past_hidden = hidden_states[:, -1:, :] where hidden_states = outputs.last_hidden_state after norm)
-            // select(1, idx) on [1, seq_len, H] → [1, H], then unsqueeze(1) → [1, 1, H]
-            let main_hidden = normed_hidden.select(1, seq_len - 1).unsqueeze(1); // [1, 1, hidden_size]
-
-            // Embed code 0 through main codec_embedding
-            let code_0_tensor = Tensor::from_slice_i64(&[code_0]).to_device(self.device);
-            let code_0_embed = self
-                .codec_embedding
-                .index_select(0, &code_0_tensor)
-                .unsqueeze(0); // [1, 1, hidden_size]
-
-            // Generate codes 1-15 using code predictor
-            let predictor_codes =
-                self.code_predictor
-                    .generate_codes(&main_hidden, &code_0_embed, temperature, top_k);
-
-            // Collect all 16 codes
-            let mut frame_codes = vec![code_0];
-            frame_codes.extend_from_slice(&predictor_codes);
-            all_codes.push(frame_codes);
-
-            // Build next input: sum of all code embeddings + tts_pad (trailing text)
-            // Code 0 embedding (from main codec_embedding)
-            let mut code_embeds_sum = code_0_embed.shallow_clone();
-
-            // Codes 1-15 embeddings (from code predictor embeddings)
-            for (i, &code) in predictor_codes.iter().enumerate() {
-                if i < self.code_predictor.code_embeddings.len() {
-                    let ct = Tensor::from_slice_i64(&[code]).to_device(self.device);
-                    let emb = self.code_predictor.code_embeddings[i]
-                        .index_select(0, &ct)
-                        .unsqueeze(0); // [1, 1, hidden_size]
-                    code_embeds_sum = &code_embeds_sum + &emb;
-                }
-            }
-
-            // Add trailing text (tts_pad for non-streaming mode)
-            let next_input = &code_embeds_sum + tts_pad_embed;
-
-            // Append to sequence
-            full_sequence = Tensor::cat(&[full_sequence, next_input], 1);
+            // The EOS check already materialized this ID. Slice the row
+            // directly instead of uploading a new one-element index tensor.
+            let code_0_embed = self.codec_embedding.narrow(0, code_0, 1).unsqueeze(0);
+            let (mut codes, sum) = predictor.generate_frame(
+                &mut predictor_decoder,
+                &normed_hidden,
+                &code_0_embed,
+                temperature,
+                top_k,
+            );
+            codes.insert(0, code_0);
+            all_codes.push(codes);
+            input = &sum + tts_pad_embed;
 
             if step % 10 == 0 {
                 println!("  Generated {} code frames", step + 1);
@@ -1020,10 +992,9 @@ impl TTSInference {
         // Load weights
         let weights_path = model_path.join("model.safetensors");
         let tensors = Tensor::load_safetensors(&weights_path)?;
-        let weights: HashMap<String, Tensor> = tensors
-            .into_iter()
-            .map(|(name, tensor)| (name, tensor.to_device(device)))
-            .collect();
+        // Each layer moves its own weights to the compute device. Keep the
+        // source map on the host to avoid a second copy of the model in VRAM.
+        let weights: HashMap<String, Tensor> = tensors.into_iter().collect();
 
         println!("Loaded {} weight tensors", weights.len());
 
@@ -1073,6 +1044,11 @@ impl TTSInference {
             config,
             device,
         })
+    }
+
+    /// Whether a real vocoder is available for decoding audio.
+    pub fn has_vocoder(&self) -> bool {
+        self.vocoder.is_some()
     }
 
     /// Tokenize input text.
@@ -1777,10 +1753,129 @@ impl TTSInference {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tch-backend"))]
 mod tests {
+    use super::*;
+    use tch::nn::VarStore;
+
+    fn inputs(n: i64, width: i64, shift: f32) -> Tensor {
+        let data: Vec<f32> = (0..n * width)
+            .map(|i| (i as f32 * 0.37 + shift).sin())
+            .collect();
+        Tensor::from_slice_f32(&data).view(&[1, n, width])
+    }
+
+    // Full causal pass without a KV cache, returning every position at once.
+    fn full_pass(decoder: &Decoder<'_>, mut input: Tensor) -> Tensor {
+        let mask = causal_mask(input.size()[1], Device::Cpu);
+        for layer in decoder.layers {
+            input = layer.forward(&input, decoder.rope, Some(&mask));
+        }
+        decoder.norm.forward(&input)
+    }
+
     #[test]
-    fn test_inference_placeholder() {
-        assert!(true);
+    fn cached_decoding_matches_causal_pass_across_growth_and_reset() {
+        let _guard = tch::no_grad_guard();
+        tch::manual_seed(7);
+        for kv_heads in [2, 4] {
+            let vs = VarStore::new(tch::Device::Cpu);
+            let layers: Vec<_> = (0..2)
+                .map(|i| TransformerLayer::new(&vs.root().sub(i), 16, 32, 4, kv_heads, 4, 1e-6))
+                .collect();
+            let rope = RotaryEmbedding::new(4, 64, 10000., Device::Cpu);
+            let norm = RMSNorm::new(&vs.root(), 16, 1e-6);
+            let mut decoder = Decoder::new(&layers, &rope, &norm);
+
+            for (prompt, length, shift) in [(7, 35, 0.), (2, 16, 2.), (1, 4, 4.)] {
+                decoder.reset();
+                let x = inputs(length, 16, shift);
+                let reference = full_pass(&decoder, x.shallow_clone());
+                let mut start = 0;
+                for end in prompt..=length {
+                    let actual = decoder.forward(x.narrow(1, start, end - start));
+                    let expected = reference.narrow(1, end - 1, 1);
+                    assert!(
+                        actual
+                            .as_tch()
+                            .allclose(expected.as_tch(), 1e-4, 1e-5, false),
+                        "kv_heads={kv_heads}, prompt={prompt}, end={end}"
+                    );
+                    start = end;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn predictor_matches_full_prefix_and_reuses_embeddings() {
+        let _guard = tch::no_grad_guard();
+        tch::manual_seed(12);
+        let vs = VarStore::new(tch::Device::Cpu);
+        let root = vs.root();
+        let predictor = CodePredictor {
+            code_embeddings: (0..15)
+                .map(|i| inputs(32, 24, i as f32).squeeze_dim(0))
+                .collect(),
+            layers: vec![TransformerLayer::new(
+                &root.sub("layer"),
+                16,
+                32,
+                4,
+                2,
+                4,
+                1e-6,
+            )],
+            norm: RMSNorm::new(&root, 16, 1e-6),
+            lm_heads: (0..15).map(|i| Linear::new(&root.sub(i), 16, 32)).collect(),
+            rotary_emb: RotaryEmbedding::new(4, 32, 10000., Device::Cpu),
+            small_to_mtp_projection: Some(Linear::new(&root.sub("projection"), 24, 16)),
+        };
+        let mut decoder = Decoder::new(&predictor.layers, &predictor.rotary_emb, &predictor.norm);
+        for shift in [0., 1.] {
+            let main = inputs(1, 24, shift);
+            let first = inputs(1, 24, shift + 1.);
+            let mut prefix = Tensor::cat(&[main.shallow_clone(), first.shallow_clone()], 1);
+            let mut expected = Vec::new();
+            for (i, head) in predictor.lm_heads.iter().enumerate() {
+                let projected = predictor
+                    .small_to_mtp_projection
+                    .as_ref()
+                    .unwrap()
+                    .forward(&prefix);
+                let hidden = full_pass(&decoder, projected);
+                let logits = head.forward(&hidden.select(1, prefix.size()[1] - 1));
+                let id = logits.argmax(-1, false).int64_value(&[0]);
+                expected.push(id);
+                let row = predictor.code_embeddings[i].narrow(0, id, 1).unsqueeze(0);
+                prefix = Tensor::cat(&[prefix, row], 1);
+            }
+            let (ids, sum) = predictor.generate_frame(&mut decoder, &main, &first, 0., 0);
+            assert_eq!(ids, expected);
+            let expected_sum = prefix.narrow(1, 1, 16).sum_dim(&[1], true);
+            assert!(sum
+                .as_tch()
+                .allclose(expected_sum.as_tch(), 1e-5, 1e-5, false));
+        }
+    }
+
+    #[test]
+    fn reference_codebooks_preserve_frame_order_and_missing_groups() {
+        let first = Tensor::from_slice_f32(&[1., 2., 3., 4.]).view(&[2, 2]);
+        let second = Tensor::from_slice_f32(&[10., 20., 30., 40.]).view(&[2, 2]);
+        let frames = [vec![1, 0], vec![0, 1], vec![1], vec![]];
+        let reference = reference_embeddings(&frames, &first, &[second]);
+        assert_eq!(reference.size(), [1, 4, 2]);
+        assert_eq!(reference.to_vec_f32(), [13., 24., 31., 42., 3., 4., 0., 0.]);
+    }
+
+    #[test]
+    fn sampling_keeps_one_id_per_row() {
+        let logits = Tensor::from_slice_f32(&[2., 1., 0., 3.]).view(&[2, 2]);
+        for (temperature, top_k) in [(0., 0), (0.9, 1)] {
+            let ids = sample(logits.shallow_clone(), temperature, top_k);
+            assert_eq!(ids.size(), [2]);
+            assert_eq!(ids.to_vec_i64(), [0, 1]);
+        }
     }
 }

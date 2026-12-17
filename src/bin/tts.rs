@@ -13,6 +13,9 @@ use std::path::PathBuf;
 /// Generate speech with a Qwen3 CustomVoice model.
 #[derive(Parser, Debug)]
 struct Args {
+    /// Compute device (auto, cpu, cuda, cuda:N or metal, depending on backend).
+    #[arg(long, default_value = "auto")]
+    device: String,
     model_path: PathBuf,
     #[arg(default_value = "Hello! This is a test of the Qwen3 TTS system.")]
     text: String,
@@ -29,6 +32,7 @@ struct Args {
 
 fn main() -> anyhow::Result<()> {
     let Args {
+        device,
         model_path,
         text,
         speaker,
@@ -38,16 +42,12 @@ fn main() -> anyhow::Result<()> {
     } = Args::parse();
     anyhow::ensure!(!text.trim().is_empty(), "Input text is empty");
 
-    // Initialize MLX backend with GPU (Metal) when using the mlx feature
-    #[cfg(feature = "mlx")]
-    {
-        qwen3_tts_rs::backend::mlx::stream::init_mlx(true);
-        println!("MLX backend initialized (Metal GPU)");
-    }
+    let device = Device::select(&device)?;
+    println!("Device: {device}");
 
     println!("Loading model from: {}", model_path.display());
 
-    let inference = TTSInference::new(&model_path, Device::Cpu)?;
+    let inference = TTSInference::new(&model_path, device)?;
 
     println!();
     println!("Generating speech...");
