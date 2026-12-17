@@ -14,6 +14,8 @@ exclude = ["models/", "*.wav", ".DS_Store"]
 # PyTorch bindings via libtorch (0.20 for PyTorch 2.7.1 compatibility)
 # Only used with the tch-backend feature
 tch = { version = "0.20", optional = true }
+# Exposes libtorch's resolved library directory to build.rs.
+torch-sys = { version = "0.20", optional = true }
 
 # Tokenization
 tokenizers = "0.21"
@@ -54,7 +56,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 [features]
 default = ["tch-backend"]
 # Use libtorch/PyTorch as the computation backend (default)
-tch-backend = ["dep:tch"]
+tch-backend = ["dep:tch", "dep:torch-sys"]
 # Use Apple MLX as the computation backend (macOS Apple Silicon only).
 # Requires the mlx-c git submodule: `git submodule update --init --recursive`
 mlx = []

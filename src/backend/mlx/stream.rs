@@ -17,6 +17,7 @@ static DEFAULT_STREAM: OnceLock<MlxStream> = OnceLock::new();
 /// Safe wrapper around an MLX stream handle.
 pub struct MlxStream {
     pub(crate) ptr: ffi::mlx_stream,
+    gpu: bool,
 }
 
 // MlxStream is created once and lives for the program duration.
@@ -32,6 +33,16 @@ impl Drop for MlxStream {
     }
 }
 
+pub(crate) fn metal_available() -> bool {
+    let mut available = false;
+    unsafe { ffi::mlx_metal_is_available(&mut available) };
+    available
+}
+
+pub(crate) fn using_gpu() -> bool {
+    DEFAULT_STREAM.get().expect("MLX not initialized").gpu
+}
+
 /// Initialize the MLX backend with the given device type.
 /// Should be called once at startup. Sets the default device and creates
 /// the default stream.
@@ -40,16 +51,13 @@ impl Drop for MlxStream {
 /// Otherwise falls back to CPU.
 pub fn init_mlx(use_gpu: bool) {
     DEFAULT_STREAM.get_or_init(|| {
-        let device_type = if use_gpu {
-            let mut available = false;
-            unsafe { ffi::mlx_metal_is_available(&mut available) };
-            if available {
-                ffi::mlx_device_type::MLX_GPU
-            } else {
-                eprintln!("Warning: Metal GPU not available, falling back to CPU");
-                ffi::mlx_device_type::MLX_CPU
-            }
+        let gpu = use_gpu && metal_available();
+        let device_type = if gpu {
+            ffi::mlx_device_type::MLX_GPU
         } else {
+            if use_gpu {
+                eprintln!("Warning: Metal GPU not available, falling back to CPU");
+            }
             ffi::mlx_device_type::MLX_CPU
         };
 
@@ -59,7 +67,7 @@ pub fn init_mlx(use_gpu: bool) {
         let stream = unsafe { ffi::mlx_stream_new_device(device) };
         unsafe { ffi::mlx_device_free(device) };
 
-        MlxStream { ptr: stream }
+        MlxStream { ptr: stream, gpu }
     });
 }
 

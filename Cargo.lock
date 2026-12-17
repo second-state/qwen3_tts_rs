@@ -1542,6 +1542,7 @@ dependencies = [
  "tokenizers",
  "tokio",
  "tokio-stream",
+ "torch-sys",
  "tower-http",
  "tracing",
  "tracing-subscriber",

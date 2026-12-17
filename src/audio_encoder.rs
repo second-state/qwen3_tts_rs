@@ -672,12 +672,13 @@ impl AudioEncoder {
         let num_quantizers = all_codes.size()[1] as usize;
         let num_frames = all_codes.size()[2] as usize;
 
+        // Materialize the whole sequence with one device-to-host transfer.
+        let codes = all_codes.to_vec_i64();
         let mut frames = Vec::with_capacity(num_frames);
         for t in 0..num_frames {
             let mut frame_codes = Vec::with_capacity(num_quantizers);
             for q in 0..num_quantizers {
-                let code = all_codes.int64_value(&[0, q as i64, t as i64]);
-                frame_codes.push(code);
+                frame_codes.push(codes[q * num_frames + t]);
             }
             frames.push(frame_codes);
         }

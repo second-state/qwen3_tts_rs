@@ -15,6 +15,7 @@
 //!     "Hello world, this is a voice cloning test." english \
 //!     "This is the transcript of the reference audio."
 
+use clap::Parser;
 use qwen3_tts_rs::api::chunking::chunk_text;
 use qwen3_tts_rs::audio::write_wav_file;
 use qwen3_tts_rs::audio_encoder::AudioEncoder;
@@ -23,38 +24,28 @@ use qwen3_tts_rs::speaker_encoder::SpeakerEncoder;
 use qwen3_tts_rs::tensor::Device;
 use std::path::Path;
 
+/// Clone a voice using an optional reference transcript for ICL.
+#[derive(Parser)]
+struct Args {
+    /// Compute device (auto, cpu, cuda, cuda:N or metal, depending on backend).
+    #[arg(long, default_value = "auto")]
+    device: String,
+    model_path: String,
+    ref_audio: String,
+    #[arg(default_value = "Hello! This is a test of voice cloning with Qwen3 TTS.")]
+    text: String,
+    #[arg(default_value = "english")]
+    language: String,
+    ref_text: Option<String>,
+}
+
 fn main() -> anyhow::Result<()> {
-    let args: Vec<String> = std::env::args().collect();
-
-    if args.len() < 3 {
-        eprintln!(
-            "Usage: {} <model_path> <ref_audio> [text] [language] [ref_text]",
-            args[0]
-        );
-        eprintln!();
-        eprintln!("Examples:");
-        eprintln!(
-            "  {} models/Qwen3-TTS-12Hz-0.6B-Base ref.wav \"Hello world!\" english",
-            args[0]
-        );
-        eprintln!();
-        eprintln!("  With reference text (ICL mode):");
-        eprintln!(
-            "  {} models/Qwen3-TTS-12Hz-0.6B-Base ref.wav \"Hello!\" english \"Ref transcript\"",
-            args[0]
-        );
-        std::process::exit(1);
-    }
-
-    let model_path = &args[1];
-    let ref_audio_path = &args[2];
-    let text = args
-        .get(3)
-        .map(|s| s.as_str())
-        .unwrap_or("Hello! This is a test of voice cloning with Qwen3 TTS.");
-    let language = args.get(4).map(|s| s.as_str()).unwrap_or("english");
-    let ref_text = args.get(5).map(|s| s.as_str());
-
+    let args = Args::parse();
+    let model_path = &args.model_path;
+    let ref_audio_path = &args.ref_audio;
+    let text = args.text.as_str();
+    let language = args.language.as_str();
+    let ref_text = args.ref_text.as_deref();
     let icl_mode = ref_text.is_some();
 
     println!("=== Qwen3 TTS Voice Clone Demo ===");
@@ -65,16 +56,11 @@ fn main() -> anyhow::Result<()> {
     }
     println!();
 
-    // Initialize MLX backend with GPU (Metal) when using the mlx feature
-    #[cfg(feature = "mlx")]
-    {
-        qwen3_tts_rs::backend::mlx::stream::init_mlx(true);
-        println!("MLX backend initialized (Metal GPU)");
-    }
+    let device = Device::select(&args.device)?;
+    println!("Device: {device}");
 
     // Step 1: Load model
     println!("Loading model from: {}", model_path);
-    let device = Device::Cpu;
     let inference = TTSInference::new(Path::new(model_path), device)?;
 
     // Step 2: Load speaker encoder from the same weights

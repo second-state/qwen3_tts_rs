@@ -25,6 +25,9 @@ use tower_http::trace::TraceLayer;
 #[derive(Parser, Debug)]
 #[command(name = "api_server", about = "OpenAI-compatible TTS API server")]
 struct Args {
+    /// Compute device (auto, cpu, cuda, cuda:N or metal, depending on backend).
+    #[arg(long, default_value = "auto")]
+    device: String,
     /// Path to the model directory
     model_path: String,
 
@@ -50,15 +53,8 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let model_path = Path::new(&args.model_path);
 
-    // Initialize MLX backend if feature enabled
-    #[cfg(feature = "mlx")]
-    {
-        qwen3_tts_rs::backend::mlx::stream::init_mlx(true);
-        tracing::info!("MLX backend initialized (Metal GPU)");
-    }
-
-    // Select device
-    let device = Device::Cpu;
+    let device = Device::select(&args.device)?;
+    tracing::info!("Device: {device}");
 
     // Load main inference model
     tracing::info!("Loading TTS model from: {}", model_path.display());
