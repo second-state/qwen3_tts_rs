@@ -663,6 +663,14 @@ impl Tensor {
         Tensor::from_tch(self.inner.lt_tensor(&other.inner))
     }
 
+    pub(crate) fn eq_i32(&self, value: i32) -> Self {
+        Tensor::from_tch(self.inner.eq(i64::from(value)))
+    }
+
+    pub(crate) fn where_cond(&self, yes: &Tensor, no: &Tensor) -> Self {
+        Tensor::from_tch(yes.inner.where_self(&self.inner, &no.inner))
+    }
+
     pub fn logical_or(&self, other: &Tensor) -> Self {
         Tensor::from_tch(self.inner.logical_or(&other.inner))
     }
@@ -1312,6 +1320,19 @@ impl Tensor {
 
     pub fn lt_tensor(&self, other: &Tensor) -> Self {
         Tensor::from_mlx(crate::backend::mlx::ops::less(&self.inner, &other.inner))
+    }
+
+    pub(crate) fn eq_i32(&self, value: i32) -> Self {
+        let value = crate::backend::mlx::array::MlxArray::scalar_i32(value);
+        Tensor::from_mlx(crate::backend::mlx::ops::equal(&self.inner, &value))
+    }
+
+    pub(crate) fn where_cond(&self, yes: &Tensor, no: &Tensor) -> Self {
+        Tensor::from_mlx(crate::backend::mlx::ops::where_cond(
+            &self.inner,
+            &yes.inner,
+            &no.inner,
+        ))
     }
 
     pub fn logical_or(&self, other: &Tensor) -> Self {

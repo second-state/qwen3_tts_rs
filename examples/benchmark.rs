@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Measure deterministic end-to-end synthesis separately from model loading.
+//! Measure end-to-end synthesis separately from model loading.
 
 use anyhow::Context;
 use clap::Parser;
 use qwen3_tts_rs::{
+    api::chunking::{chunk_text_streaming, FIRST_CHUNK_MAX, REST_CHUNK_MAX},
     audio::write_wav_file,
-    inference::TTSInference,
+    inference::{InferenceProfile, TTSInference},
     tensor::{Device, Precision, Tensor},
 };
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Parser)]
 struct Args {
@@ -28,6 +29,18 @@ struct Args {
     /// Number of calls with the same model and prompt.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
     runs: u32,
+    /// Break down synthesis time by stage. Adds synchronization on accelerators.
+    #[arg(long)]
+    profile: bool,
+    /// Use normal preset speech sampling (temperature 0.9, top-k 50).
+    #[arg(long, conflicts_with = "compare_dir")]
+    sample: bool,
+    /// Set libtorch CPU intra-op threads, or compare counts (e.g. 1,2,4,8).
+    #[arg(long, value_delimiter = ',', value_parser = clap::value_parser!(i32).range(1..))]
+    threads: Vec<i32>,
+    /// Use the speech API's text chunks. The frame limit applies to each chunk.
+    #[arg(long)]
+    stream_chunks: bool,
     /// Chinese text for Vivian. Defaults to a fixed narration prompt.
     #[arg(long)]
     text: Option<String>,
@@ -39,15 +52,56 @@ struct Args {
     compare_dir: Option<PathBuf>,
 }
 
+impl Args {
+    fn validate(&self, device: Device) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.text.as_ref().is_some_and(|s| s.trim().is_empty()),
+            "Input text is empty"
+        );
+        anyhow::ensure!(
+            self.threads.is_empty() || device == Device::Cpu,
+            "--threads requires --device cpu"
+        );
+        anyhow::ensure!(
+            self.threads.len() <= 1 || (self.output.is_none() && self.compare_dir.is_none()),
+            "use a single thread count with --output or --compare-dir"
+        );
+        Ok(())
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let device = Device::select(&args.device)?;
-    if let Some(dir) = &args.compare_dir {
+    args.validate(device)?;
+    if let Some(&threads) = args.threads.first() {
+        set_threads(threads)?;
+    }
+    if args.threads.len() > 1 {
+        let model = load_model(&args, device, args.precision)?;
+        let mut results = Vec::new();
+        for &threads in &args.threads {
+            set_threads(threads)?;
+            let result = measure(&args, &model)?;
+            results.push((
+                threads,
+                result.mean,
+                result.ttfa,
+                result.mean_audio,
+                result.rtf,
+            ));
+        }
+        println!("\nCPU threads   Mean(s)  TTFA(s)  Audio(s)     RTF");
+        for (threads, mean, ttfa, audio, rtf) in results {
+            println!("{threads:11} {mean:9.3} {ttfa:8.3} {audio:9.3} {rtf:7.3}");
+        }
+    } else if let Some(dir) = &args.compare_dir {
         std::fs::create_dir_all(dir)?;
         let mut results = Vec::new();
         for precision in [Precision::Fp32, Precision::Fp16, Precision::Bf16] {
             // Drop each model before loading the next. Keep only the last waveform.
-            let result = measure(&args, device, precision)
+            let result = load_model(&args, device, precision)
+                .and_then(|model| measure(&args, &model))
                 .with_context(|| format!("benchmarking {precision} on {device}"))?;
             let path = dir.join(format!("{precision}.wav"));
             write_wav_file(
@@ -77,7 +131,7 @@ fn main() -> anyhow::Result<()> {
             dir.display()
         );
     } else {
-        let result = measure(&args, device, args.precision)?;
+        let result = measure(&args, &load_model(&args, device, args.precision)?)?;
         if let Some(path) = &args.output {
             write_wav_file(path, &result.samples, result.sr)?;
         }
@@ -85,17 +139,32 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "tch-backend")]
+fn set_threads(threads: i32) -> anyhow::Result<()> {
+    tch::set_num_threads(threads);
+    anyhow::ensure!(
+        tch::get_num_threads() == threads,
+        "libtorch could not set {threads} threads"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "mlx")]
+fn set_threads(_: i32) -> anyhow::Result<()> {
+    anyhow::bail!("--threads requires the libtorch CPU backend")
+}
+
 struct Measurement {
     precision: Precision,
     mean: f64,
+    mean_audio: f64,
+    ttfa: f64,
     rtf: f64,
     samples: Vec<f32>,
     sr: u32,
 }
 
-fn measure(args: &Args, device: Device, precision: Precision) -> anyhow::Result<Measurement> {
-    let text = args.text.as_deref().unwrap_or("你有沒有想過，為什麼同樣一句話，有些人說起來特別生動？今天我們就來做個小實驗，仔細聽聽看，每一次的停頓和語調有什麼不同。");
-    anyhow::ensure!(!text.trim().is_empty(), "Input text is empty");
+fn load_model(args: &Args, device: Device, precision: Precision) -> anyhow::Result<TTSInference> {
     println!("Device: {device}, precision: {precision}");
     let start = Instant::now();
     let model = TTSInference::new_with_precision(&args.model_path, device, precision)?;
@@ -103,51 +172,165 @@ fn measure(args: &Args, device: Device, precision: Precision) -> anyhow::Result<
         model.has_vocoder(),
         "Benchmark requires a working speech_tokenizer"
     );
-    let synthesize = || model.generate_with_params(text, "Vivian", "chinese", 0.0, 0, args.frames);
     #[cfg(not(feature = "mlx"))]
     println!("Load: {:.3}s", start.elapsed().as_secs_f64());
     #[cfg(feature = "mlx")]
-    {
-        println!("MLX setup: {:.3}s", start.elapsed().as_secs_f64());
-        // MLX defers loading and casting weights. Exercise both decoders and
-        // the vocoder through waveform extraction before starting run 1.
-        let warmup = Instant::now();
-        synthesize()?;
-        qwen3_tts_rs::backend::mlx::stream::synchronize();
-        println!(
-            "MLX warmup (including lazy loads): {:.3}s",
-            warmup.elapsed().as_secs_f64()
-        );
+    println!("MLX setup: {:.3}s", start.elapsed().as_secs_f64());
+    Ok(model)
+}
+
+fn measure(args: &Args, model: &TTSInference) -> anyhow::Result<Measurement> {
+    let text = args.text.as_deref().unwrap_or("你有沒有想過，為什麼同樣一句話，有些人說起來特別生動？今天我們就來做個小實驗，仔細聽聽看，每一次的停頓和語調有什麼不同。");
+    let chunks = if args.stream_chunks {
+        chunk_text_streaming(text, FIRST_CHUNK_MAX, REST_CHUNK_MAX)
+    } else {
+        vec![text.to_owned()]
+    };
+    let (temperature, top_k) = if args.sample { (0.9, 50) } else { (0.0, 0) };
+    let synthesize = |chunk: &str| {
+        model.generate_with_params(chunk, "Vivian", "chinese", temperature, top_k, args.frames)
+    };
+    #[cfg(feature = "tch-backend")]
+    if model.device() == Device::Cpu {
+        println!("CPU intra-op threads: {}", tch::get_num_threads());
     }
+    if args.profile {
+        println!("Stage profiling enabled. Device synchronization can affect throughput.");
+    }
+    if cfg!(feature = "mlx") || args.threads.len() > 1 {
+        // Materialize MLX's lazy weights and give every CPU thread count
+        // its own unmeasured warmup, including the first count.
+        let warmup = Instant::now();
+        for chunk in &chunks {
+            synthesize(chunk)?;
+        }
+        #[cfg(feature = "mlx")]
+        qwen3_tts_rs::backend::mlx::stream::synchronize();
+        let label = if cfg!(feature = "mlx") {
+            "MLX warmup (including lazy loads)"
+        } else {
+            "CPU warmup"
+        };
+        println!("{label}: {:.3}s", warmup.elapsed().as_secs_f64());
+    }
+    let (first, rest) = chunks.split_first().context("no speech chunks")?;
+    let mut profiles = Vec::new();
+    let mut generate = |chunk: &str| {
+        if !args.profile {
+            return synthesize(chunk);
+        }
+        let (samples, sr, profile) =
+            model.generate_profiled(chunk, "Vivian", "chinese", temperature, top_k, args.frames)?;
+        profiles.push(profile);
+        Ok((samples, sr))
+    };
     let mut total_time = 0.0;
     let mut total_audio = 0.0;
+    let mut total_ttfa = 0.0;
     let mut last = None;
     for run in 1..=args.runs {
         let start = Instant::now();
-        let (samples, sr) = synthesize()?;
+        let (mut samples, sr) = generate(first)?;
+        // A codec frame can't be played until the vocoder returns PCM.
+        let ttfa = start.elapsed().as_secs_f64();
+        anyhow::ensure!(!samples.is_empty(), "empty first audio chunk");
+        for chunk in rest {
+            let (mut more, rate) = generate(chunk)?;
+            anyhow::ensure!(
+                !more.is_empty() && rate == sr,
+                "empty or incompatible audio chunk"
+            );
+            samples.append(&mut more);
+        }
         let elapsed = start.elapsed().as_secs_f64();
         // A short frame limit can end inside the initial silence.
         anyhow::ensure!(
-            sr > 0 && !samples.is_empty() && samples.iter().all(|s| s.is_finite()),
-            "expected a non-empty waveform with finite samples and a positive sample rate"
+            sr > 0 && samples.iter().all(|s| s.is_finite()),
+            "expected finite samples and a positive sample rate"
         );
         let duration = samples.len() as f64 / sr as f64;
         println!(
-            "Run {run}: {elapsed:.3}s for {duration:.3}s audio, RTF {:.3}",
-            elapsed / duration
+            "Run {run}: {elapsed:.3}s for {duration:.3}s audio, RTF {:.3}, TTFA {ttfa:.3}s (chunks: {})",
+            elapsed / duration, chunks.len(),
         );
         total_time += elapsed;
         total_audio += duration;
+        total_ttfa += ttfa;
         last = Some((samples, sr));
+    }
+    if args.profile {
+        print_profile(&profiles, chunks.len(), total_time, total_ttfa);
     }
     let (samples, sr) = last.context("expected at least one benchmark run")?;
     Ok(Measurement {
-        precision,
+        precision: model.precision(),
         mean: total_time / f64::from(args.runs),
+        mean_audio: total_audio / f64::from(args.runs),
+        ttfa: total_ttfa / f64::from(args.runs),
         rtf: total_time / total_audio,
         samples,
         sr,
     })
+}
+
+fn first_frame_time(profiles: &[InferenceProfile], chunks: usize) -> Duration {
+    // Each run starts with a fresh first chunk. Subsequent chunks only add
+    // to the stage totals, never to the first-frame or first-audio latency.
+    profiles
+        .iter()
+        .step_by(chunks)
+        .filter_map(|p| p.first_frame)
+        .sum()
+}
+
+fn print_profile(profiles: &[InferenceProfile], chunks: usize, total: f64, ttfa: f64) {
+    let runs = profiles.len() / chunks;
+    let first_frame = first_frame_time(profiles, chunks).as_secs_f64();
+    let frames: usize = profiles.iter().map(|p| p.frames).sum();
+    let steps: usize = profiles.iter().map(|p| p.decode_steps).sum();
+    let predictions: usize = profiles.iter().map(|p| p.predictor_steps).sum();
+    let per_run = 1000.0 / runs as f64;
+    println!(
+        "\nRuns: {runs}   Chunks: {}   Frames: {frames}   Talker decode steps: {steps}   CodePredictor steps: {predictions}",
+        profiles.len()
+    );
+    println!(
+        "Mean first codec frame {:.2} ms, first PCM (TTFA) {:.2} ms",
+        first_frame * per_run,
+        ttfa * per_run
+    );
+    println!("Stage                     ms/run     Share");
+    let sum = |get: fn(&InferenceProfile) -> Duration| {
+        profiles.iter().map(get).sum::<Duration>().as_secs_f64()
+    };
+    let rows = [
+        ("Tokenization", sum(|p| p.tokenization)),
+        ("Embeddings", sum(|p| p.embedding)),
+        ("Talker prefill", sum(|p| p.prefill)),
+        ("Talker decode", sum(|p| p.talker_decode)),
+        ("CodePredictor", sum(|p| p.code_predictor)),
+        ("Sampling", sum(|p| p.sampling)),
+        ("Repetition penalty", sum(|p| p.repetition_penalty)),
+        ("Vocoder", sum(|p| p.vocoder)),
+    ];
+    let other = total - rows.iter().map(|(_, t)| t).sum::<f64>();
+    for (stage, seconds) in rows.into_iter().chain([("Other", other), ("Total", total)]) {
+        println!(
+            "{stage:21} {:10.3} {:8.2}%",
+            seconds * per_run,
+            100.0 * seconds / total
+        );
+    }
+    if steps > 0 {
+        println!(
+            "Talker decode: {:.3} ms/step",
+            1000.0 * sum(|p| p.talker_decode) / steps as f64
+        );
+    }
+    println!(
+        "CodePredictor: {:.3} ms/frame",
+        1000.0 * sum(|p| p.code_predictor) / frames as f64
+    );
 }
 
 fn levels(samples: &[f32]) -> (f64, usize) {
@@ -182,9 +365,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn profiling_and_thread_counts_are_opt_in() {
+        let args = Args::try_parse_from(["benchmark", "model"]).unwrap();
+        assert!(args.threads.is_empty());
+        assert!(!args.profile && !args.stream_chunks && !args.sample);
+        let args = Args::try_parse_from([
+            "benchmark",
+            "model",
+            "--threads",
+            "1,2,4,8",
+            "--stream-chunks",
+            "--profile",
+        ])
+        .unwrap();
+        assert_eq!(args.threads, [1, 2, 4, 8]);
+        assert!(args.profile && args.stream_chunks);
+        assert!(args.validate(Device::Cpu).is_ok());
+        assert!(args.validate(Device::gpu()).is_err());
+        for invalid in ["0", "-1", "1,0", "1,,2"] {
+            assert!(Args::try_parse_from(["benchmark", "model", "--threads", invalid]).is_err());
+        }
+    }
+
+    #[test]
+    fn thread_sweeps_cannot_overwrite_audio() {
+        for flag in ["--output", "--compare-dir"] {
+            let args = ["benchmark", "model", flag, "clips", "--threads"];
+            let parse = |n| Args::try_parse_from(args.into_iter().chain([n])).unwrap();
+            assert!(parse("1").validate(Device::Cpu).is_ok());
+            assert!(parse("1,2").validate(Device::Cpu).is_err());
+        }
+    }
+
+    #[test]
+    fn only_first_chunk_counts_towards_first_frame_latency() {
+        let profiles = [1, 10, 2, 20].map(|ms| InferenceProfile {
+            first_frame: Some(Duration::from_millis(ms)),
+            ..Default::default()
+        });
+        assert_eq!(first_frame_time(&profiles, 2).as_millis(), 3);
+        assert_eq!(first_frame_time(&profiles, 1).as_millis(), 33);
+    }
+
+    #[test]
     fn comparison_selects_its_own_precision_and_output() {
         let args = ["benchmark", "model", "--compare-dir", "clips"];
         assert!(Args::try_parse_from(args).is_ok());
+        assert!(Args::try_parse_from(args.into_iter().chain(["--sample"])).is_err());
         for extra in [["--precision", "bf16"], ["--output", "a.wav"]] {
             assert!(Args::try_parse_from(args.into_iter().chain(extra)).is_err());
         }

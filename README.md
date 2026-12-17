@@ -447,6 +447,17 @@ prompt it processes one position per audio frame. The CodePredictor uses a
 separate cache that resets at every frame. Independent sentences and API
 requests start with fresh caches.
 
+On GPU, the loader combines Q/K/V and gate/up projections when their weights
+already need a device or dtype conversion. Each fully packed transformer block
+then uses four linear projections instead of seven. CPU inference and weights
+that can share checkpoint storage keep separate projections.
+
+The Talker reads one token per step to check for EOS. Residual codes stay on
+the decoder device through vocoder input assembly. GPU repetition penalties use
+one mask per occurrence of the most frequent token, up to eight. If a token
+occurs a ninth time, the remaining steps use the CPU penalty calculation to
+bound GPU work and keep counting every occurrence.
+
 Use the benchmark example to compare devices on a fixed Chinese prompt with
 Vivian and greedy decoding. Each run includes tokenization and waveform decoding.
 The benchmark excludes WAV writing and reports libtorch load time separately.
@@ -463,6 +474,92 @@ before the `--` separator and use `--device metal`. At 12.5 frames per second of
 24 frames cap the output at 1.92 seconds. Compare runs at the same duration, device
 and thread count. RTF is inference time divided by audio duration. Values
 below 1 mean faster than real time.
+
+To check greedy synthesis and profiling with real weights on an accelerator,
+run the integration test for the selected backend.
+
+```bash
+QWEN3_TTS_TEST_DEVICE=cuda:0 cargo test --release --test profile -- --ignored
+QWEN3_TTS_TEST_DEVICE=metal cargo test --release --no-default-features --features mlx --test profile -- --ignored
+```
+
+### Profile synthesis and compare CPU thread counts
+
+Use `--profile` to see the mean milliseconds per run and the percentage of
+wall time spent in each stage. The following command runs the same 24-frame
+FP32 workload at four libtorch CPU thread counts.
+
+```bash
+OMP_WAIT_POLICY=PASSIVE cargo run --release --example benchmark -- \
+  models/Qwen3-TTS-12Hz-1.7B-CustomVoice --device cpu \
+  --threads 1,2,4,8 --frames 24 --runs 3 --profile
+```
+
+The benchmark loads the model once and warms up each thread count before
+the timed runs. `--threads 4` sets a single intra-op thread count and supports
+`--output` and `--compare-dir`. Omitting `--threads` keeps the backend default.
+Thread settings apply only to the benchmark process. For throughput comparisons
+on CUDA or MLX, repeat without `--profile`. Stage timing synchronizes device
+work and materializes lazy MLX results, which can slow generation.
+
+| Measurement | Included work |
+|-------------|---------------|
+| Tokenization and embeddings | Build the token sequence, then prepare the prompt and padding tensors |
+| Talker prefill | First forward pass over the entire prompt and prediction head |
+| Talker decode | Single-position cached passes and prediction head, including the final EOS decision if present |
+| CodePredictor | Residual codebook predictions, embedding lookups, frame packing and assembly of the next input |
+| Sampling | Token selection in both decoders, including the Talker ID readback |
+| Repetition penalty | Adjust previous token scores, including any fallback logits transfers |
+| Vocoder | Pack codes, decode them and copy the waveform to the host |
+| Other | Remaining wall time, including setup, logging between stages and cleanup |
+
+Each chunk has one prefill. The reported counts cover all timed runs and
+exclude warmups. A 24-frame run that hits its cap has 23 Talker decode steps
+and 360 CodePredictor steps for a model with 15 residual codebooks.
+Rust callers can use `TTSInference::generate_profiled` with the same arguments
+as `generate_with_params` to get the waveform, sample rate and `InferenceProfile`.
+
+The table below shows a single thread-count sweep on an Intel Core i7-10700
+with libtorch 2.7.1 CPU, 1.7B CustomVoice, Vivian and the default Chinese
+prompt. Each row averages three timed runs after warmup. Each run produced
+1.92 s of audio. Compare rows within this sweep, since system load can vary
+between benchmark sessions. For byte-for-byte audio checks, keep the same
+thread count. Parallel floating-point reductions can change low-order bits.
+
+| Threads | First codec frame | First PCM / total | RTF | Talker decode | CodePredictor |
+|--------:|------------------:|------------------:|----:|--------------:|--------------:|
+| 1 | 2.139 s | 14.558 s | 7.582 | 5.717 s | 5.688 s |
+| 2 | 1.263 s | 10.679 s | 5.562 | 4.380 s | 4.467 s |
+| 4 | 0.791 s | 9.211 s | 4.797 | 4.049 s | 4.030 s |
+| 8 | 0.701 s | 9.637 s | 5.019 | 4.293 s | 4.352 s |
+
+Four threads gave the lowest total latency here. Talker decode and
+CodePredictor accounted for 87.7% of that time. In a separate four-thread
+test at the same frame limit, `--sample` increased mean token selection time
+from 3.4 ms to 50.1 ms, still under 1% of the total.
+
+### Measure time to first audio
+
+The **first codec frame** becomes available before the vocoder runs. **TTFA**
+measures time from the first synthesis call to the first returned PCM buffer.
+It excludes model loading, splitting text, HTTP transport and playback. With
+one chunk, TTFA is effectively the full synthesis time. With `--stream-chunks`,
+the benchmark uses the API's default streaming text splitter and times the
+first chunk separately. The frame limit applies to each chunk, so allow
+enough frames for complete speech. The default prompt fits in a single chunk.
+
+```bash
+OMP_WAIT_POLICY=PASSIVE cargo run --release --example benchmark -- \
+  models/Qwen3-TTS-12Hz-1.7B-CustomVoice --device cpu --threads 4 \
+  --profile --stream-chunks --sample --frames 256 \
+  --text "真的嗎？今天我們要用同一段文字，比較不同的執行緒數量，看看從輸入第一個字開始，到真正能播放第一段聲音為止，究竟需要等待多久。"
+```
+
+`--sample` uses the preset speech defaults of temperature 0.9 and top-k 50.
+This can change the number of frames across runs. Keep greedy decoding for
+reproducible precision comparisons.
+
+### Compare precision and audio
 
 To compare precisions, run the following command on a device with enough
 memory for FP32. It loads one model at a time and saves the last run as
