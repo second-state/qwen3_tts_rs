@@ -211,7 +211,8 @@ reference WAV is optional. No transcript is needed.
 Each non-empty line gets its own synthesis call when using narration
 controls. Give one `--emotion` for the whole passage or repeat it once per
 line in order. Repeat `--emphasis` for exact, case-sensitive phrases within
-an utterance. Phrases must start and end at Unicode word boundaries in
+an utterance. Spaces in the phrase count, including leading and trailing
+spaces. Phrases must start and end at Unicode word boundaries in
 the original text. Punctuation added during synthesis does not count.
 For example, `he` matches `he left` but skips `the house`. Chinese phrases
 such as `三分鐘` match within `只要三分鐘` without spaces.
@@ -223,7 +224,8 @@ Use a clear mono or stereo speech WAV lasting 0.5–30 seconds at 8–96 kHz.
 The CLI checks the duration in the header before loading samples. Incomplete
 recordings and non-finite samples are rejected. Float recordings with peaks
 above full scale are scaled down for analysis.
-The analyzer removes DC offset before resampling. It uses pitch variation,
+The analyzer leaves digital silence at either end untouched when estimating
+and removing DC offset before resampling. It uses pitch variation,
 the longest internal pause and the proportion of time spent in pauses to
 guide delivery. The pause ratio excludes silence before and after speech.
 The selected voice stays in use. Exact pitch contours, timing and word

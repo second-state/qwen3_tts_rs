@@ -117,11 +117,7 @@ impl Narration {
         }
 
         let boundaries = (!self.emphasis.is_empty()).then(|| word_boundaries(text));
-        let mut emphasis: Vec<_> = self
-            .emphasis
-            .iter()
-            .map(|s| Emphasis::new(s.trim(), zh))
-            .collect();
+        let mut emphasis: Vec<_> = self.emphasis.iter().map(|s| Emphasis::new(s, zh)).collect();
         let mut chunks = Vec::new();
         for (i, line) in paragraphs.into_iter().enumerate() {
             let mut style = common.clone();
@@ -272,10 +268,19 @@ fn reference_metrics(wav: impl Read) -> anyhow::Result<SpeechMetrics> {
         }
         samples.truncate(duration as usize);
     }
-    // Remove DC before zero-padding the FFT input. Otherwise a constant
-    // level can hide pauses and cause ringing at the recording boundaries.
-    let mean = samples.iter().map(|&x| f64::from(x)).sum::<f64>() / samples.len() as f64;
-    for sample in &mut samples {
+    // Digital padding has no recording offset. Exclude only the outer runs
+    // of zeros from both the DC estimate and the correction before the FFT.
+    let mut nonzero = samples
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &x)| (x != 0.).then_some(i));
+    let first = nonzero
+        .next()
+        .context("Reference speech is silent or invalid")?;
+    let last = nonzero.next_back().unwrap_or(first);
+    let recording = &mut samples[first..=last];
+    let mean = recording.iter().map(|&x| f64::from(x)).sum::<f64>() / recording.len() as f64;
+    for sample in recording {
         *sample -= mean as f32;
     }
     if spec.sample_rate != 24000 {
@@ -382,6 +387,24 @@ mod tests {
     }
 
     #[test]
+    fn emphasis_preserves_whitespace_within_one_utterance() {
+        let plan = |text: &str, phrase: &str| {
+            Narration {
+                emphasis: vec![phrase.into()],
+                ..Default::default()
+            }
+            .plan(Prosody::default(), text, "english", "", false, None)
+        };
+        for (text, phrase) in [("he left\nhe!", "he "), ("then he\nhe!", " he")] {
+            let chunks = plan(text, phrase).unwrap();
+            assert!(chunks[0].instruction.contains("Stress"));
+            assert!(chunks[1].instruction.is_empty());
+        }
+        assert!(plan("he\nleft", "he\n").is_err());
+        assert!(plan("he left", " ").is_err());
+    }
+
+    #[test]
     fn emphasis_ignores_inserted_punctuation() {
         let n = Narration {
             emphasis: vec!["Hello,".into()],
@@ -482,9 +505,28 @@ mod tests {
     }
 
     #[test]
+    fn digital_padding_does_not_bias_dc_correction() {
+        for (gap, cue) in [(9600, "distinct"), (2400, "Pause briefly")] {
+            let audio = [tone(200.), vec![0.; gap], tone(200.)].concat();
+            let expected = delivery(&audio).unwrap();
+            assert!(expected.contains(cue));
+            for offset in [0.01, -0.01] {
+                let shifted: Vec<_> = audio.iter().map(|x| x + offset).collect();
+                let padded = [vec![0.; 32000], shifted, vec![0.; 32000]].concat();
+                assert_eq!(delivery(&padded).unwrap(), expected);
+            }
+        }
+    }
+
+    #[test]
     fn rejects_dc_only_recordings() {
         let err = delivery(&[0.75; 16000]).unwrap_err();
         assert!(err.to_string().contains("silent"));
+        let padded = [vec![0.; 8000], vec![0.75; 16000], vec![0.; 8000]].concat();
+        assert!(delivery(&padded)
+            .unwrap_err()
+            .to_string()
+            .contains("silent"));
     }
 
     #[test]
