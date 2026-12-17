@@ -82,11 +82,7 @@ impl Narration {
             return Ok(prosody.plan(text, language, instruction, streaming));
         }
 
-        let paragraphs: Vec<_> = text
-            .lines()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
+        let paragraphs: Vec<_> = text.lines().filter(|s| !s.trim().is_empty()).collect();
         ensure!(
             self.emotions.len() <= 1 || self.emotions.len() == paragraphs.len(),
             "Provide one emotion for the whole text or one for each non-empty line"
@@ -116,7 +112,6 @@ impl Narration {
             });
         }
 
-        let boundaries = (!self.emphasis.is_empty()).then(|| word_boundaries(text));
         let mut emphasis: Vec<_> = self.emphasis.iter().map(|s| Emphasis::new(s, zh)).collect();
         let mut chunks = Vec::new();
         for (i, line) in paragraphs.into_iter().enumerate() {
@@ -129,17 +124,22 @@ impl Narration {
                     style.push_str(&format!(" Convey {mood}."));
                 }
             }
+            let boundaries = (!emphasis.is_empty()).then(|| word_boundaries(line));
             let plan =
                 prosody.plan_with_sources(line, language, &style, streaming && chunks.is_empty());
             for (source, mut chunk) in plan {
                 if let Some(boundaries) = &boundaries {
-                    let span = text
+                    let span = line
                         .substr_range(source)
                         .context("Invalid utterance source")?;
+                    // The splitter trims spoken text. Match against the adjacent
+                    // whitespace too, without crossing words or line breaks.
+                    let start = line[..span.start].trim_end().len();
+                    let end = line.len() - line[span.end..].trim_start().len();
                     for mark in &mut emphasis {
                         mark.apply(
-                            source,
-                            &boundaries[span.start..=span.end],
+                            &line[start..end],
+                            &boundaries[start..=end],
                             &mut chunk.instruction,
                         );
                     }
@@ -225,6 +225,30 @@ fn resample_reference(samples: &[f32], sr: u32) -> anyhow::Result<Vec<f32>> {
     Ok(output)
 }
 
+// A frame (10 ms) of exact zeros can separate recordings with different
+// offsets. Leave these gaps and outer padding untouched. Short zero
+// crossings within speech still contribute to the recording's mean.
+fn remove_dc_offset(mut samples: &mut [f32], sample_rate: u32) {
+    let gap = sample_rate.div_ceil(100) as usize;
+    while let Some(first) = samples.iter().position(|&x| x != 0.) {
+        samples = &mut samples[first..];
+        let mut end = 1;
+        for (i, &x) in samples.iter().enumerate().skip(1) {
+            if x != 0. {
+                end = i + 1;
+            } else if i + 1 - end >= gap {
+                break;
+            }
+        }
+        let (recording, rest) = samples.split_at_mut(end);
+        let mean = recording.iter().map(|&x| f64::from(x)).sum::<f64>() / recording.len() as f64;
+        for sample in recording {
+            *sample -= mean as f32;
+        }
+        samples = rest;
+    }
+}
+
 fn reference_metrics(wav: impl Read) -> anyhow::Result<SpeechMetrics> {
     let reader = hound::WavReader::new(wav).context("Invalid prosody_reference WAV")?;
     let spec = reader.spec();
@@ -268,21 +292,7 @@ fn reference_metrics(wav: impl Read) -> anyhow::Result<SpeechMetrics> {
         }
         samples.truncate(duration as usize);
     }
-    // Digital padding has no recording offset. Exclude only the outer runs
-    // of zeros from both the DC estimate and the correction before the FFT.
-    let mut nonzero = samples
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &x)| (x != 0.).then_some(i));
-    let first = nonzero
-        .next()
-        .context("Reference speech is silent or invalid")?;
-    let last = nonzero.next_back().unwrap_or(first);
-    let recording = &mut samples[first..=last];
-    let mean = recording.iter().map(|&x| f64::from(x)).sum::<f64>() / recording.len() as f64;
-    for sample in recording {
-        *sample -= mean as f32;
-    }
+    remove_dc_offset(&mut samples, spec.sample_rate);
     if spec.sample_rate != 24000 {
         samples = resample_reference(&samples, spec.sample_rate)?;
     }
@@ -405,6 +415,26 @@ mod tests {
     }
 
     #[test]
+    fn line_edge_whitespace_guides_emphasis_but_is_not_spoken() {
+        let n = Narration {
+            emphasis: vec![" he".into(), "left ".into()],
+            emotions: vec!["calm".into(), "happy".into(), "warm".into()],
+            ..Default::default()
+        };
+        let text = " he left\r\n \t\r\nhe left \nhe left";
+        for streaming in [false, true] {
+            let chunks = n
+                .plan(Prosody::default(), text, "english", "", streaming, None)
+                .unwrap();
+            assert_eq!(chunks.len(), 3);
+            assert!(chunks.iter().all(|c| c.text == "he left,"));
+            assert_eq!(chunks[0].instruction, "Convey calm. Stress “ he”.");
+            assert_eq!(chunks[1].instruction, "Convey happy. Stress “left ”.");
+            assert_eq!(chunks[2].instruction, "Convey warm.");
+        }
+    }
+
+    #[test]
     fn emphasis_ignores_inserted_punctuation() {
         let n = Narration {
             emphasis: vec!["Hello,".into()],
@@ -514,6 +544,36 @@ mod tests {
                 let shifted: Vec<_> = audio.iter().map(|x| x + offset).collect();
                 let padded = [vec![0.; 32000], shifted, vec![0.; 32000]].concat();
                 assert_eq!(delivery(&padded).unwrap(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn dc_correction_splits_at_one_silent_frame_but_keeps_zero_crossings() {
+        let mut audio = [0.; 87];
+        audio[1..4].copy_from_slice(&[0.25, 0., 0.5]);
+        audio[84..86].copy_from_slice(&[-0.75, -0.25]);
+        remove_dc_offset(&mut audio, 8000);
+        assert_eq!(&audio[..4], &[0., 0., -0.25, 0.25]);
+        assert_eq!(&audio[4..84], &[0.; 80]);
+        assert_eq!(&audio[84..], &[-0.25, 0.25, 0.]);
+    }
+
+    #[test]
+    fn dc_correction_preserves_silence_between_recordings() {
+        let recording = |offset: f32| {
+            tone(200.)
+                .into_iter()
+                .map(|x| x + offset)
+                .collect::<Vec<_>>()
+        };
+        for (gap, cue) in [(9600, "distinct"), (2400, "Pause briefly")] {
+            let clean = [tone(200.), vec![0.; gap], tone(200.)].concat();
+            let expected = delivery(&clean).unwrap();
+            assert!(expected.contains(cue));
+            for offset in [0.01, -0.01] {
+                let joined = [recording(0.01), vec![0.; gap], recording(offset)].concat();
+                assert_eq!(delivery(&joined).unwrap(), expected);
             }
         }
     }
