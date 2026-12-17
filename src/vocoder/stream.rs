@@ -28,6 +28,26 @@ impl AttentionHistory {
 struct History(Option<Tensor>);
 
 impl History {
+    // A narrow view (even a contiguous one) keeps the full activation alive.
+    // Copy only the context that will be consumed by the next batch.
+    fn tail(x: &Tensor, left: i64) -> Tensor {
+        let n = x.size()[2];
+        if n <= left {
+            return x.shallow_clone();
+        }
+        #[cfg(feature = "tch-backend")]
+        {
+            Tensor::from_tch(x.as_tch().narrow(2, n - left, left).copy())
+        }
+        #[cfg(feature = "mlx")]
+        {
+            let tail = x.index_select(2, &Tensor::arange(n - left, n, x.device()));
+            // Materialize the gather so the lazy graph can release its input.
+            tail.as_mlx().eval();
+            tail
+        }
+    }
+
     fn apply(
         &mut self,
         input: Tensor,
@@ -40,10 +60,8 @@ impl History {
             Some(prev) => Tensor::cat(&[prev, input], 2),
             None => input,
         };
-        let n = x.size()[2];
         if left > 0 {
-            let keep = n.min(left);
-            self.0 = Some(x.narrow(2, n - keep, keep));
+            self.0 = Some(Self::tail(&x, left));
         }
         let y = run(&x);
         y.narrow(2, y.size()[2] - count, count)
@@ -137,6 +155,7 @@ impl<'a> VocoderStream<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tensor::Device;
     use crate::vocoder::{VocoderAttention, VocoderRotaryEmbedding};
 
     fn assert_close(a: Tensor, b: Tensor) {
@@ -152,7 +171,25 @@ mod tests {
     }
 
     #[test]
+    fn convolution_history_owns_just_the_retained_tail() {
+        Device::select("cpu").unwrap();
+        let mut history = History::default();
+        // A single-channel tail is already contiguous even when it aliases the batch.
+        let input = Tensor::from_slice_f32(&[1., 2., 3., 4., 5.]).view(&[1, 1, 5]);
+        history.apply(input.shallow_clone(), 2, 1, Tensor::shallow_clone);
+        let tail = history.0.unwrap();
+        assert_eq!(tail.size(), [1, 1, 2]);
+        assert_eq!(tail.to_vec_f32(), [4., 5.]);
+        #[cfg(feature = "tch-backend")]
+        assert_ne!(
+            tail.as_tch().data_ptr(),
+            input.narrow(2, 3, 2).as_tch().data_ptr()
+        );
+    }
+
+    #[test]
     fn causal_upsampling_with_dilation_preserves_chunk_boundaries() {
+        Device::select("cpu").unwrap();
         let w = Tensor::from_slice_f32(&[1., 2., 3., 1., 2., 3.]).view(&[1, 1, 6]);
         let up = CausalTransConv1d::from_weights(w, None, 3);
         let w = Tensor::from_slice_f32(&[0.5, 1., 0.5]).view(&[1, 1, 3]);
@@ -167,6 +204,7 @@ mod tests {
 
     #[test]
     fn cached_attention_matches_full_after_window_wraps() {
+        Device::select("cpu").unwrap();
         let w = Tensor::from_slice_f32(&[1., 0., 0., 1.]).view(&[2, 2]);
         let attn = VocoderAttention::from_weights(w.clone(), w.clone(), w.clone(), w, 1, 2, 3);
         let x = Tensor::from_slice_f32(&(0..18).map(|i| i as f32 / 10.).collect::<Vec<_>>())

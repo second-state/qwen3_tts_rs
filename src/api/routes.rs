@@ -309,10 +309,11 @@ impl Speech {
             let models = state
                 .lock()
                 .map_err(|e| ApiError::internal(e.to_string()))?;
-            if req.stream_frames.is_some() && !models.inference.has_vocoder() {
-                return Err(ApiError::bad_request(
-                    "stream_frames requires a speech tokenizer",
-                ));
+            if req.stream_frames.is_some() {
+                models
+                    .inference
+                    .validate_stream(map_voice(&req.voice))
+                    .map_err(|e| ApiError::bad_request(e.to_string()))?;
             }
             req.prosody
                 .validate(

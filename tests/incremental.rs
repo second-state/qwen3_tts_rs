@@ -20,6 +20,14 @@ fn first_audio_and_greedy_waveform_parity() {
     let text =
         "清晨，整座城市還在睡夢中，巷口的麵包店已經亮起了燈。小雨推開門，聞到一股熟悉的香味。";
     let style = "像在說故事，轉折前稍停。";
+    let invalid =
+        model.stream_with_instruct(text, "missing", "chinese", style, 0., 0, 1, 1, |_| {
+            panic!("unavailable speakers must not emit PCM")
+        });
+    assert!(matches!(
+        invalid,
+        Err(qwen3_tts_rs::Qwen3TTSError::InvalidInput(_))
+    ));
     let start = Instant::now();
     let mut first = None;
     let mut sizes = Vec::new();

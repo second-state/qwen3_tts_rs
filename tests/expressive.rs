@@ -48,6 +48,20 @@ async fn vivian_expressive_wav_and_stream() {
         speaker_encoder: None,
         audio_encoder: None,
     }));
+    // Validate before returning the SSE response, without polling its body.
+    for (voice, expected) in [("missing", 400), ("ViViAn", 200), ("Fable", 200)] {
+        let req = serde_json::from_value(json!({
+            "input": "Hello", "voice": voice, "stream": true,
+            "response_format": "pcm", "stream_frames": 1
+        }))
+        .unwrap();
+        let status = match speech(State(state.clone()), Json(req)).await {
+            Ok(response) => response.status(),
+            Err(error) => error.status,
+        };
+        assert_eq!(status, expected, "{voice}");
+    }
+
     let wav = synthesize(
         state.clone(),
         json!({

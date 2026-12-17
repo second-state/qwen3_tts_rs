@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{vocoder_input, DType, Qwen3TTSError, Result, Sampling, TTSInference, Tensor, Trace};
-use crate::vocoder::VocoderStream;
+use crate::config::TalkerConfig;
+use crate::vocoder::{Vocoder, VocoderStream};
 
 struct PcmSink<'a, F> {
     decoder: VocoderStream<'a>,
@@ -34,7 +35,29 @@ impl<F: FnMut(&[f32]) -> bool> Trace for PcmSink<'_, F> {
     }
 }
 
+fn require_preset(config: &TalkerConfig, speaker: &str) -> Result<()> {
+    if !config
+        .spk_id
+        .as_ref()
+        .is_some_and(|ids| ids.contains_key(&speaker.to_lowercase()))
+    {
+        return Err(Qwen3TTSError::InvalidInput(format!(
+            "Preset voice '{speaker}' is unavailable on the loaded model"
+        )));
+    }
+    Ok(())
+}
+
 impl TTSInference {
+    // Check the same prerequisites before sending SSE headers and before
+    // starting a stream directly from Rust.
+    pub(crate) fn validate_stream(&self, speaker: &str) -> Result<&Vocoder> {
+        require_preset(&self.config.talker_config, speaker)?;
+        self.vocoder
+            .as_ref()
+            .ok_or_else(|| Qwen3TTSError::Generation("PCM streaming requires a vocoder".into()))
+    }
+
     /// Generate a preset voice in batches of codec frames (80 ms per frame).
     /// The callback receives the next contiguous 24 kHz mono PCM samples
     /// during decoding, including any final partial batch. Return false to
@@ -57,10 +80,7 @@ impl TTSInference {
                 "batch_frames must be positive".into(),
             ));
         }
-        let vocoder = self
-            .vocoder
-            .as_ref()
-            .ok_or_else(|| Qwen3TTSError::Generation("PCM streaming requires a vocoder".into()))?;
+        let vocoder = self.validate_stream(speaker)?;
         let mut sink = PcmSink {
             decoder: VocoderStream::new(vocoder),
             callback,
@@ -84,4 +104,15 @@ impl TTSInference {
         }
         Ok(!sink.cancelled && sink.flush(&frames))
     }
+}
+
+#[test]
+fn frame_streaming_requires_a_named_preset_even_with_speaker_zero() {
+    let mut config = TalkerConfig::default();
+    assert!(require_preset(&config, "vivian").is_err());
+    config.spk_id = Some(Default::default());
+    assert!(require_preset(&config, "vivian").is_err());
+    config.spk_id = Some([("vivian".into(), 0)].into());
+    assert!(require_preset(&config, "Vivian").is_ok());
+    assert!(require_preset(&config, "missing").is_err());
 }

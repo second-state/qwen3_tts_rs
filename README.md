@@ -332,7 +332,9 @@ throughput for earlier delivery. Actual latency depends on inference speed
 and the first few frames can be quiet.
 
 Frame streaming requires a vocoder, a preset voice, `speed: 1` and no
-pause trimming. Set `max_pause_ms: 0` with `expressive: true`. Instructions
+pause trimming. The server resolves voice aliases and returns HTTP 400
+before opening the stream if the loaded model lacks the requested preset.
+Set `max_pause_ms: 0` with `expressive: true`. Instructions
 are supported. Disconnecting stops generation at the next batch. If a
 stalled client fills the eight-batch queue, the stream ends with an error.
 Omit `stream_frames` to use cloning, speed changes or pause trimming.
