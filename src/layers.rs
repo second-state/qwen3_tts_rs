@@ -13,6 +13,9 @@ use tch::nn;
 #[cfg(feature = "mlx")]
 use crate::backend::mlx;
 
+#[cfg(feature = "tch-backend")]
+mod int8;
+
 /// Prepare each parameter directly from the checkpoint, without first
 /// building a full FP32 model on the accelerator.
 pub(crate) struct WeightLoader<'a> {
@@ -20,6 +23,8 @@ pub(crate) struct WeightLoader<'a> {
     pub(crate) device: Device,
     dtype: DType,
     pack_projections: bool,
+    #[cfg(feature = "tch-backend")]
+    quantizer: Option<int8::Quantizer>,
 }
 
 impl<'a> WeightLoader<'a> {
@@ -29,7 +34,25 @@ impl<'a> WeightLoader<'a> {
             device,
             dtype,
             pack_projections: matches!(device, Device::Gpu(_)),
+            #[cfg(feature = "tch-backend")]
+            quantizer: None,
         }
+    }
+
+    pub(crate) fn for_inference(
+        tensors: &'a HashMap<String, Tensor>,
+        device: Device,
+        precision: crate::tensor::Precision,
+    ) -> crate::error::Result<Self> {
+        Ok(Self {
+            #[cfg(feature = "tch-backend")]
+            quantizer: if precision == crate::tensor::Precision::Int8 {
+                Some(int8::Quantizer::new(tch::get_num_threads() as usize)?)
+            } else {
+                None
+            },
+            ..Self::new(tensors, device, precision.dtype())
+        })
     }
 
     fn get_as(&self, name: &str, dtype: DType) -> Option<Tensor> {
@@ -45,7 +68,30 @@ impl<'a> WeightLoader<'a> {
     }
 
     pub(crate) fn linear(&self, name: &str) -> Option<Linear> {
-        Some(Linear::from_prepared(self.get(name)?, None))
+        self.linear_with_bias(name, None)
+    }
+
+    pub(crate) fn linear_with_bias(&self, name: &str, bias: Option<Tensor>) -> Option<Linear> {
+        Some(self.prepare_linear(self.matrix(name)?, bias))
+    }
+
+    fn matrix(&self, name: &str) -> Option<&Tensor> {
+        let weight = self.tensors.get(name)?;
+        match weight.size().as_slice() {
+            [rows, cols] if *rows > 0 && *cols > 0 => Some(weight),
+            _ => None,
+        }
+    }
+
+    fn prepare_linear(&self, source: &Tensor, bias: Option<Tensor>) -> Linear {
+        #[cfg(feature = "tch-backend")]
+        if let Some(quantizer) = &self.quantizer {
+            return Linear {
+                weight: LinearWeight::Int8(Box::new(quantizer.quantize(source))),
+                bias,
+            };
+        }
+        Linear::from_prepared(source.to_device_dtype(self.device, self.dtype), bias)
     }
 
     fn projections<const N: usize>(
@@ -55,11 +101,10 @@ impl<'a> WeightLoader<'a> {
     ) -> Option<Projections<N>> {
         let mut sources = Vec::with_capacity(N);
         for name in names {
-            sources.push(self.tensors.get(&format!("{prefix}.{name}.weight"))?);
+            sources.push(self.matrix(&format!("{prefix}.{name}.weight"))?);
         }
         let sources: [&Tensor; N] = sources.try_into().ok()?;
-        let prepare =
-            |w: &Tensor| Linear::from_prepared(w.to_device_dtype(self.device, self.dtype), None);
+        let prepare = |w: &Tensor| self.prepare_linear(w, None);
         // Pack before transfer so CUDA only allocates the combined matrix.
         // Keep sharing checkpoint storage when no conversion is needed,
         // including BF16 checkpoints in MLX unified memory.
@@ -139,9 +184,15 @@ impl RMSNorm {
     }
 }
 
+enum LinearWeight {
+    Dense(Tensor),
+    #[cfg(feature = "tch-backend")]
+    Int8(Box<int8::Int8Weight>),
+}
+
 /// Linear layer with optional bias.
 pub struct Linear {
-    weight: Tensor,
+    weight: LinearWeight,
     bias: Option<Tensor>,
 }
 
@@ -156,37 +207,38 @@ impl Linear {
             &[out_features, in_features],
             nn::Init::Uniform { lo: -std, up: std },
         );
-        Self {
-            weight: Tensor::from_tch(weight),
-            bias: None,
-        }
+        Self::from_prepared(Tensor::from_tch(weight), None)
     }
 
     /// Load Linear from pre-loaded weight tensor (no bias).
     pub fn from_weights(weight: Tensor) -> Self {
         // Convert to float32 for stable computation
-        Self {
-            weight: weight.to_dtype(DType::Float32),
-            bias: None,
-        }
+        Self::from_prepared(weight.to_dtype(DType::Float32), None)
     }
 
     /// Load Linear from pre-loaded weight and bias tensors.
     pub fn from_weights_with_bias(weight: Tensor, bias: Tensor) -> Self {
-        Self {
-            weight: weight.to_dtype(DType::Float32),
-            bias: Some(bias.to_dtype(DType::Float32)),
-        }
+        Self::from_prepared(
+            weight.to_dtype(DType::Float32),
+            Some(bias.to_dtype(DType::Float32)),
+        )
     }
 
     // The loader has already selected the storage and compute dtype.
     pub(crate) fn from_prepared(weight: Tensor, bias: Option<Tensor>) -> Self {
-        Self { weight, bias }
+        Self {
+            weight: LinearWeight::Dense(weight),
+            bias,
+        }
     }
 
     /// Apply linear transformation: x @ W^T + bias.
     pub fn forward(&self, x: &Tensor) -> Tensor {
-        let out = x.matmul(&self.weight.tr());
+        let out = match &self.weight {
+            LinearWeight::Dense(weight) => x.matmul(&weight.tr()),
+            #[cfg(feature = "tch-backend")]
+            LinearWeight::Int8(weight) => weight.forward(x),
+        };
         if let Some(ref bias) = self.bias {
             &out + bias
         } else {
@@ -1089,11 +1141,11 @@ mod tests {
                 matches!(layer.mlp.gate_up, Projections::Packed { .. }),
                 pack
             );
-            let qkv_kind = match &layer.self_attn.qkv {
-                Projections::Separate(layers) => layers[0].weight.kind(),
-                Projections::Packed { linear, .. } => linear.weight.kind(),
+            let qkv = match &layer.self_attn.qkv {
+                Projections::Separate(layers) => &layers[0],
+                Projections::Packed { linear, .. } => linear,
             };
-            assert_eq!(qkv_kind, dtype);
+            assert!(matches!(&qkv.weight, LinearWeight::Dense(w) if w.kind() == dtype));
             assert_eq!(
                 layer.self_attn.k_norm.as_ref().unwrap().kind(),
                 DType::Float32
@@ -1136,6 +1188,37 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    #[cfg(feature = "tch-backend")]
+    fn int8_loads_projection_groups_and_bias_without_changing_checkpoint() {
+        let weight = Tensor::from_slice_f32(&[127., 0., 0., -127.]).view(&[2, 2]);
+        let weights = ["gate_proj", "up_proj"]
+            .map(|name| (format!("test.{name}.weight"), weight.shallow_clone()))
+            .into_iter()
+            .collect();
+        let loader = WeightLoader::for_inference(&weights, Device::Cpu, Precision::Int8).unwrap();
+        let group = loader
+            .projections("test", ["gate_proj", "up_proj"])
+            .unwrap();
+        let Projections::Separate(linears) = &group else {
+            panic!("CPU projections must stay separate");
+        };
+        assert!(linears
+            .iter()
+            .all(|l| matches!(l.weight, LinearWeight::Int8(_))));
+        let x = Tensor::from_slice_f32(&[2., 1.]).view(&[1, 1, 2]);
+        for result in group.forward(&x) {
+            assert_eq!(result.to_vec_f32(), [254., -127.]);
+        }
+        let bias = Tensor::from_slice_f32(&[0.5, 1.5]);
+        let biased = loader
+            .linear_with_bias("test.gate_proj.weight", Some(bias))
+            .unwrap();
+        assert!(matches!(biased.weight, LinearWeight::Int8(_)));
+        assert_eq!(biased.forward(&x).to_vec_f32(), [254.5, -125.5]);
+        assert_eq!(weight.to_vec_f32(), [127., 0., 0., -127.]);
     }
 
     #[test]

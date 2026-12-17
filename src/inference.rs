@@ -262,16 +262,13 @@ impl CodePredictor {
         println!("  Loaded {} code_predictor LM heads", lm_heads.len());
 
         // Load optional small_to_mtp_projection (present in 1.7B+ models)
-        let small_to_mtp_projection = if let Some(proj_weight) =
-            weights.get("talker.code_predictor.small_to_mtp_projection.weight")
-        {
-            let proj_bias = weights.get("talker.code_predictor.small_to_mtp_projection.bias");
-            let proj = Linear::from_prepared(proj_weight, proj_bias);
+        let small_to_mtp_projection = weights.linear_with_bias(
+            "talker.code_predictor.small_to_mtp_projection.weight",
+            weights.get("talker.code_predictor.small_to_mtp_projection.bias"),
+        );
+        if small_to_mtp_projection.is_some() {
             println!("  Loaded small_to_mtp_projection");
-            Some(proj)
-        } else {
-            None
-        };
+        }
 
         // Create rotary embedding
         let rotary_emb = RotaryEmbedding::new(
@@ -417,21 +414,37 @@ impl TalkerModel {
             num_layers, hidden_size, num_heads, num_kv_heads, head_dim
         );
 
-        let weights = &WeightLoader::new(weights, device, precision.dtype());
+        let checkpoint = weights;
+        let weights = &WeightLoader::for_inference(checkpoint, device, precision)?;
         let required = |key: &str| {
             weights
                 .get(key)
                 .ok_or_else(|| Qwen3TTSError::ModelLoad(format!("Missing {key}")))
         };
-        let text_embedding = required("talker.model.text_embedding.weight")?;
-        let text_proj_fc1 = Linear::from_prepared(
-            required("talker.text_projection.linear_fc1.weight")?,
+        let required_linear = |key: &str, bias| {
+            weights
+                .linear_with_bias(key, bias)
+                .ok_or_else(|| Qwen3TTSError::ModelLoad(format!("Missing {key}")))
+        };
+        // Share the large text table with the CPU checkpoint in INT8 mode.
+        // Convert only the rows selected by the prompt to FP32.
+        let key = "talker.model.text_embedding.weight";
+        let text_embedding = if precision == Precision::Int8 {
+            checkpoint
+                .get(key)
+                .ok_or_else(|| Qwen3TTSError::ModelLoad(format!("Missing {key}")))?
+                .shallow_clone()
+        } else {
+            required(key)?
+        };
+        let text_proj_fc1 = required_linear(
+            "talker.text_projection.linear_fc1.weight",
             Some(required("talker.text_projection.linear_fc1.bias")?),
-        );
-        let text_proj_fc2 = Linear::from_prepared(
-            required("talker.text_projection.linear_fc2.weight")?,
+        )?;
+        let text_proj_fc2 = required_linear(
+            "talker.text_projection.linear_fc2.weight",
             Some(required("talker.text_projection.linear_fc2.bias")?),
-        );
+        )?;
         let codec_embedding = required("talker.model.codec_embedding.weight")?;
 
         // Load transformer layers
@@ -458,7 +471,7 @@ impl TalkerModel {
             .norm("talker.model.norm.weight")
             .ok_or_else(|| Qwen3TTSError::ModelLoad("Missing norm.weight".into()))?;
         let norm = RMSNorm::from_weights(norm_weight, rms_norm_eps);
-        let codec_head = Linear::from_prepared(required("talker.codec_head.weight")?, None);
+        let codec_head = required_linear("talker.codec_head.weight", None)?;
         let code_predictor = CodePredictor::load_prepared(weights, &config.code_predictor_config)?;
         println!("  Loaded code_predictor");
 
@@ -488,7 +501,10 @@ impl TalkerModel {
     /// Embed text token IDs through text_embedding → text_projection (2048 → 1024).
     fn embed_text(&self, token_ids: &[i64]) -> Tensor {
         let ids = Tensor::from_slice_i64(token_ids).to_device(self.device);
-        let embedded = self.text_embedding.index_select(0, &ids); // [N, 2048]
+        let embedded = self
+            .text_embedding
+            .index_select(0, &ids)
+            .to_dtype(self.codec_embedding.kind());
 
         // Text projection: FC1(2048→2048) with GELU, then FC2(2048→1024)
         let h = self
@@ -574,7 +590,7 @@ impl TalkerModel {
         } else {
             Tensor::zeros(
                 &[1, 0, self.hidden_size],
-                self.text_embedding.kind(),
+                self.codec_embedding.kind(),
                 self.device,
             )
         };
@@ -682,7 +698,7 @@ impl TalkerModel {
         } else {
             Tensor::zeros(
                 &[1, 0, self.hidden_size],
-                self.text_embedding.kind(),
+                self.codec_embedding.kind(),
                 self.device,
             )
         };

@@ -13,7 +13,7 @@ use std::path::Path;
 // Precision and tensor element types
 // ---------------------------------------------------------------------------
 
-/// Precision for Talker and CodePredictor matrix operations, embeddings and KV caches.
+/// Inference precision for the Talker and CodePredictor.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum Precision {
     /// Full precision, compatible with the original inference engine.
@@ -23,12 +23,15 @@ pub enum Precision {
     Fp16,
     /// Brain floating point, matching Qwen3's BF16 checkpoints.
     Bf16,
+    /// Per-output-channel INT8 linear weights with FP32 activations (libtorch CPU).
+    Int8,
 }
 
 impl Precision {
+    /// Activation and cache dtype. INT8 only changes linear weight storage.
     pub(crate) fn dtype(self) -> DType {
         match self {
-            Self::Fp32 => DType::Float32,
+            Self::Fp32 | Self::Int8 => DType::Float32,
             Self::Fp16 => DType::Float16,
             Self::Bf16 => DType::BFloat16,
         }
@@ -37,6 +40,14 @@ impl Precision {
     /// Probe the selected device before allocating the model. A device can
     /// support storing half tensors without supporting half matrix products.
     pub(crate) fn check(self, device: Device) -> crate::error::Result<()> {
+        if self == Self::Int8 {
+            if cfg!(feature = "tch-backend") && device == Device::Cpu {
+                return Ok(());
+            }
+            return Err(crate::error::Qwen3TTSError::Unsupported(
+                "INT8 requires the libtorch backend and --device cpu. Use --precision fp32 on other devices.".into(),
+            ));
+        }
         #[cfg(feature = "mlx")]
         device
             .init_mlx()
@@ -96,6 +107,7 @@ impl std::fmt::Display for Precision {
             Self::Fp32 => "fp32",
             Self::Fp16 => "fp16",
             Self::Bf16 => "bf16",
+            Self::Int8 => "int8",
         })
     }
 }
@@ -1784,9 +1796,17 @@ impl std::ops::AddAssign<Tensor> for Tensor {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "tch-backend")]
-    use super::Device;
-    use super::Tensor;
+    use super::{Device, Precision, Tensor};
+
+    #[test]
+    fn int8_is_only_available_on_libtorch_cpu() {
+        assert!(Precision::Int8.check(Device::gpu()).is_err());
+        assert_eq!(
+            Precision::Int8.check(Device::Cpu).is_ok(),
+            cfg!(feature = "tch-backend")
+        );
+        assert_eq!(Precision::Int8.dtype(), super::DType::Float32);
+    }
 
     #[test]
     fn integer_extraction_preserves_logical_order_for_views() {
