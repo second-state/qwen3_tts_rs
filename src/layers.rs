@@ -19,6 +19,7 @@ pub(crate) struct WeightLoader<'a> {
     tensors: &'a HashMap<String, Tensor>,
     pub(crate) device: Device,
     dtype: DType,
+    pack_projections: bool,
 }
 
 impl<'a> WeightLoader<'a> {
@@ -27,6 +28,7 @@ impl<'a> WeightLoader<'a> {
             tensors,
             device,
             dtype,
+            pack_projections: matches!(device, Device::Gpu(_)),
         }
     }
 
@@ -44,6 +46,38 @@ impl<'a> WeightLoader<'a> {
 
     pub(crate) fn linear(&self, name: &str) -> Option<Linear> {
         Some(Linear::from_prepared(self.get(name)?, None))
+    }
+
+    fn projections<const N: usize>(
+        &self,
+        prefix: &str,
+        names: [&str; N],
+    ) -> Option<Projections<N>> {
+        let mut sources = Vec::with_capacity(N);
+        for name in names {
+            sources.push(self.tensors.get(&format!("{prefix}.{name}.weight"))?);
+        }
+        let sources: [&Tensor; N] = sources.try_into().ok()?;
+        let prepare =
+            |w: &Tensor| Linear::from_prepared(w.to_device_dtype(self.device, self.dtype), None);
+        // Pack before transfer so CUDA only allocates the combined matrix.
+        // Keep sharing checkpoint storage when no conversion is needed,
+        // including BF16 checkpoints in MLX unified memory.
+        let first = sources.first()?;
+        if self.pack_projections
+            && (first.device() != self.device || first.kind() != self.dtype)
+            && sources
+                .iter()
+                .all(|w| w.device() == first.device() && w.kind() == first.kind())
+        {
+            let packed = Tensor::cat(&sources.map(Tensor::shallow_clone), 0);
+            Some(Projections::Packed {
+                widths: sources.map(|w| w.size()[0]),
+                linear: prepare(&packed),
+            })
+        } else {
+            Some(Projections::Separate(sources.map(prepare)))
+        }
     }
 }
 
@@ -157,6 +191,30 @@ impl Linear {
             &out + bias
         } else {
             out
+        }
+    }
+}
+
+/// Bias-free projections with a common input. The packed form issues one
+/// matrix product and splits the result into views, even for unequal GQA widths.
+enum Projections<const N: usize> {
+    Separate([Linear; N]),
+    Packed { linear: Linear, widths: [i64; N] },
+}
+
+impl<const N: usize> Projections<N> {
+    fn forward(&self, input: &Tensor) -> [Tensor; N] {
+        match self {
+            Self::Separate(layers) => layers.each_ref().map(|layer| layer.forward(input)),
+            Self::Packed { linear, widths } => {
+                let output = linear.forward(input);
+                let mut offset = 0;
+                widths.map(|width| {
+                    let part = output.narrow(-1, offset, width);
+                    offset += width;
+                    part
+                })
+            }
         }
     }
 }
@@ -339,9 +397,7 @@ impl KvCache {
 
 /// Multi-Head Attention with Grouped Query Attention (GQA) support.
 pub struct Attention {
-    q_proj: Linear,
-    k_proj: Linear,
-    v_proj: Linear,
+    qkv: Projections<3>,
     o_proj: Linear,
     q_norm: Option<Tensor>,
     k_norm: Option<Tensor>,
@@ -361,9 +417,11 @@ impl Attention {
         head_dim: i64,
     ) -> Self {
         Self {
-            q_proj: Linear::new(&vs.sub("q_proj"), hidden_size, num_heads * head_dim),
-            k_proj: Linear::new(&vs.sub("k_proj"), hidden_size, num_kv_heads * head_dim),
-            v_proj: Linear::new(&vs.sub("v_proj"), hidden_size, num_kv_heads * head_dim),
+            qkv: Projections::Separate([
+                Linear::new(&vs.sub("q_proj"), hidden_size, num_heads * head_dim),
+                Linear::new(&vs.sub("k_proj"), hidden_size, num_kv_heads * head_dim),
+                Linear::new(&vs.sub("v_proj"), hidden_size, num_kv_heads * head_dim),
+            ]),
             o_proj: Linear::new(&vs.sub("o_proj"), num_heads * head_dim, hidden_size),
             q_norm: None,
             k_norm: None,
@@ -400,9 +458,7 @@ impl Attention {
         head_dim: i64,
     ) -> Option<Self> {
         Some(Self {
-            q_proj: weights.linear(&format!("{prefix}.q_proj.weight"))?,
-            k_proj: weights.linear(&format!("{prefix}.k_proj.weight"))?,
-            v_proj: weights.linear(&format!("{prefix}.v_proj.weight"))?,
+            qkv: weights.projections(prefix, ["q_proj", "k_proj", "v_proj"])?,
             o_proj: weights.linear(&format!("{prefix}.o_proj.weight"))?,
             q_norm: weights.norm(&format!("{prefix}.q_norm.weight")),
             k_norm: weights.norm(&format!("{prefix}.k_norm.weight")),
@@ -435,9 +491,9 @@ impl Attention {
 
         // Project Q, K, V
         // Square and rotate in FP32. FP16 can overflow before the RMS reduction.
-        let query = self.q_proj.forward(hidden_states).to_dtype(DType::Float32);
-        let key = self.k_proj.forward(hidden_states).to_dtype(DType::Float32);
-        let value = self.v_proj.forward(hidden_states);
+        let [query, key, value] = self.qkv.forward(hidden_states);
+        let query = query.to_dtype(DType::Float32);
+        let key = key.to_dtype(DType::Float32);
 
         // Reshape to (batch, heads, seq, head_dim)
         let query = query
@@ -593,9 +649,9 @@ impl Attention {
 
         // Project Q, K, V
         // Square and rotate in FP32. FP16 can overflow before the RMS reduction.
-        let query = self.q_proj.forward(hidden_states).to_dtype(DType::Float32);
-        let key = self.k_proj.forward(hidden_states).to_dtype(DType::Float32);
-        let value = self.v_proj.forward(hidden_states);
+        let [query, key, value] = self.qkv.forward(hidden_states);
+        let query = query.to_dtype(DType::Float32);
+        let key = key.to_dtype(DType::Float32);
         check_nan("q_proj", &query);
         check_nan("k_proj", &key);
         check_nan("v_proj", &value);
@@ -721,8 +777,7 @@ impl Attention {
 
 /// SwiGLU MLP layer.
 pub struct MLP {
-    gate_proj: Linear,
-    up_proj: Linear,
+    gate_up: Projections<2>,
     down_proj: Linear,
 }
 
@@ -731,8 +786,10 @@ impl MLP {
     #[cfg(feature = "tch-backend")]
     pub fn new(vs: &nn::Path, hidden_size: i64, intermediate_size: i64) -> Self {
         Self {
-            gate_proj: Linear::new(&vs.sub("gate_proj"), hidden_size, intermediate_size),
-            up_proj: Linear::new(&vs.sub("up_proj"), hidden_size, intermediate_size),
+            gate_up: Projections::Separate([
+                Linear::new(&vs.sub("gate_proj"), hidden_size, intermediate_size),
+                Linear::new(&vs.sub("up_proj"), hidden_size, intermediate_size),
+            ]),
             down_proj: Linear::new(&vs.sub("down_proj"), intermediate_size, hidden_size),
         }
     }
@@ -748,8 +805,7 @@ impl MLP {
 
     fn load(weights: &WeightLoader<'_>, prefix: &str) -> Option<Self> {
         Some(Self {
-            gate_proj: weights.linear(&format!("{prefix}.gate_proj.weight"))?,
-            up_proj: weights.linear(&format!("{prefix}.up_proj.weight"))?,
+            gate_up: weights.projections(prefix, ["gate_proj", "up_proj"])?,
             down_proj: weights.linear(&format!("{prefix}.down_proj.weight"))?,
         })
     }
@@ -757,9 +813,8 @@ impl MLP {
     /// Apply SwiGLU MLP: down(silu(gate(x)) * up(x)).
     pub fn forward(&self, x: &Tensor) -> Tensor {
         // SwiGLU: down(silu(gate(x)) * up(x))
-        let gate = self.gate_proj.forward(x).silu();
-        let up = self.up_proj.forward(x);
-        let hidden = gate * up;
+        let [gate, up] = self.gate_up.forward(x);
+        let hidden = gate.silu() * up;
         self.down_proj.forward(&hidden)
     }
 }
@@ -973,7 +1028,7 @@ mod tests {
             Tensor::from_slice_f32(&data).view(&[rows, cols])
         };
         let mut weights = HashMap::new();
-        for (name, rows, cols) in [
+        for (index, (name, rows, cols)) in [
             ("self_attn.q_proj", 16, 16),
             ("self_attn.k_proj", 8, 16),
             ("self_attn.v_proj", 8, 16),
@@ -981,8 +1036,14 @@ mod tests {
             ("mlp.gate_proj", 32, 16),
             ("mlp.up_proj", 32, 16),
             ("mlp.down_proj", 16, 32),
-        ] {
-            weights.insert(format!("test.{name}.weight"), matrix(rows, cols));
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            weights.insert(
+                format!("test.{name}.weight"),
+                matrix(rows, cols) * (1.0 - 0.1 * index as f64),
+            );
         }
         for (name, width) in [
             ("input_layernorm", 16),
@@ -1003,12 +1064,36 @@ mod tests {
                 f64::NEG_INFINITY,
             )
             .view(&[1, 1, 16, 16]);
-        let run = |precision: Precision| {
+        let run = |precision: Precision, pack: bool| {
             precision.check(device).unwrap();
             let dtype = precision.dtype();
-            let loader = WeightLoader::new(&weights, device, dtype);
+            // Exercise the GPU loader policy on the CPU. Force a conversion so
+            // each precision can use the packed path without duplicating weights.
+            let source = if dtype == DType::Float32 {
+                DType::Float16
+            } else {
+                DType::Float32
+            };
+            let checkpoint = weights
+                .iter()
+                .map(|(name, w)| (name.clone(), w.to_dtype(source)))
+                .collect();
+            let mut loader = WeightLoader::new(&checkpoint, device, dtype);
+            loader.pack_projections = pack;
             let layer = TransformerLayer::load(&loader, "test", 4, 2, 4, 1e-6).unwrap();
-            assert_eq!(layer.self_attn.q_proj.weight.kind(), dtype);
+            assert_eq!(
+                matches!(layer.self_attn.qkv, Projections::Packed { .. }),
+                pack
+            );
+            assert_eq!(
+                matches!(layer.mlp.gate_up, Projections::Packed { .. }),
+                pack
+            );
+            let qkv_kind = match &layer.self_attn.qkv {
+                Projections::Separate(layers) => layers[0].weight.kind(),
+                Projections::Packed { linear, .. } => linear.weight.kind(),
+            };
+            assert_eq!(qkv_kind, dtype);
             assert_eq!(
                 layer.self_attn.k_norm.as_ref().unwrap().kind(),
                 DType::Float32
@@ -1032,15 +1117,45 @@ mod tests {
             }
             Tensor::cat(&[prompt, next], 1).to_vec_f32()
         };
-        let reference = run(Precision::Fp32);
-        for (precision, atol) in [(Precision::Fp16, 0.002), (Precision::Bf16, 0.015)] {
-            for (actual, expected) in run(precision).iter().zip(&reference) {
+        let reference = run(Precision::Fp32, false);
+        for (precision, atol) in [
+            (Precision::Fp32, 1e-5),
+            (Precision::Fp16, 0.002),
+            (Precision::Bf16, 0.015),
+        ] {
+            let separate = run(precision, false);
+            let packed = run(precision, true);
+            for ((actual, original), expected) in packed.iter().zip(&separate).zip(&reference) {
+                assert!(
+                    (actual - original).abs() < 1e-5,
+                    "{precision}: {actual} vs {original}"
+                );
                 assert!(
                     (actual - expected).abs() < atol,
                     "{precision}: {actual} vs {expected}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn matching_checkpoint_storage_stays_shared() {
+        let device = Device::select("cpu").unwrap();
+        let weights = ["gate_proj", "up_proj"]
+            .map(|name| {
+                (
+                    format!("test.{name}.weight"),
+                    Tensor::ones(&[4, 2], DType::BFloat16, device),
+                )
+            })
+            .into_iter()
+            .collect();
+        let mut loader = WeightLoader::new(&weights, device, DType::BFloat16);
+        loader.pack_projections = true;
+        let projections = loader
+            .projections("test", ["gate_proj", "up_proj"])
+            .unwrap();
+        assert!(matches!(projections, Projections::Separate(_)));
     }
 
     #[test]

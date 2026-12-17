@@ -17,11 +17,11 @@ pub struct InferenceProfile {
     pub prefill: Duration,
     /// Subsequent single-position Talker passes, including any EOS decision.
     pub talker_decode: Duration,
-    /// CodePredictor passes, codebook lookups, ID transfer and next-frame input.
+    /// CodePredictor passes, codebook lookups, frame packing and next-frame input.
     pub code_predictor: Duration,
     /// Greedy or stochastic selection across both decoders.
     pub sampling: Duration,
-    /// Talker repetition penalty including logits transfers.
+    /// Talker repetition penalty, including any fallback logits transfers.
     pub repetition_penalty: Duration,
     /// Code packing, vocoder and waveform extraction.
     pub vocoder: Duration,

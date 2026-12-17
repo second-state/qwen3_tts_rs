@@ -447,6 +447,17 @@ prompt it processes one position per audio frame. The CodePredictor uses a
 separate cache that resets at every frame. Independent sentences and API
 requests start with fresh caches.
 
+On GPU, the loader combines Q/K/V and gate/up projections when their weights
+already need a device or dtype conversion. Each fully packed transformer block
+then uses four linear projections instead of seven. CPU inference and weights
+that can share checkpoint storage keep separate projections.
+
+The Talker reads one token per step to check for EOS. Residual codes stay on
+the decoder device through vocoder input assembly. GPU repetition penalties use
+one mask per occurrence of the most frequent token, up to eight. If a token
+occurs a ninth time, the remaining steps use the CPU penalty calculation to
+bound GPU work and keep counting every occurrence.
+
 Use the benchmark example to compare devices on a fixed Chinese prompt with
 Vivian and greedy decoding. Each run includes tokenization and waveform decoding.
 The benchmark excludes WAV writing and reports libtorch load time separately.
@@ -463,6 +474,14 @@ before the `--` separator and use `--device metal`. At 12.5 frames per second of
 24 frames cap the output at 1.92 seconds. Compare runs at the same duration, device
 and thread count. RTF is inference time divided by audio duration. Values
 below 1 mean faster than real time.
+
+To check greedy synthesis and profiling with real weights on an accelerator,
+run the integration test for the selected backend.
+
+```bash
+QWEN3_TTS_TEST_DEVICE=cuda:0 cargo test --release --test profile -- --ignored
+QWEN3_TTS_TEST_DEVICE=metal cargo test --release --no-default-features --features mlx --test profile -- --ignored
+```
 
 ### Profile synthesis and compare CPU thread counts
 
@@ -488,9 +507,9 @@ work and materializes lazy MLX results, which can slow generation.
 | Tokenization and embeddings | Build the token sequence, then prepare the prompt and padding tensors |
 | Talker prefill | First forward pass over the entire prompt and prediction head |
 | Talker decode | Single-position cached passes and prediction head, including the final EOS decision if present |
-| CodePredictor | Residual codebook predictions, embedding lookups, ID transfer and assembly of the next input |
+| CodePredictor | Residual codebook predictions, embedding lookups, frame packing and assembly of the next input |
 | Sampling | Token selection in both decoders, including the Talker ID readback |
-| Repetition penalty | Adjust previous token scores, including logits transfers |
+| Repetition penalty | Adjust previous token scores, including any fallback logits transfers |
 | Vocoder | Pack codes, decode them and copy the waveform to the host |
 | Other | Remaining wall time, including setup, logging between stages and cleanup |
 

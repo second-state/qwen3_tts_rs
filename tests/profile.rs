@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Opt-in integration test with real weights and the CPU vocoder.
-#![cfg(feature = "tch-backend")]
+//! Opt-in integration test with real weights. Set QWEN3_TTS_TEST_DEVICE to
+//! cuda:0 or metal to include accelerator-specific decoder paths.
 
 use qwen3_tts_rs::{inference::TTSInference, tensor::Device};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 #[test]
-#[ignore = "requires models/Qwen3-TTS-12Hz-1.7B-CustomVoice and CPU inference"]
+#[ignore = "requires models/Qwen3-TTS-12Hz-1.7B-CustomVoice"]
 fn profiling_preserves_greedy_audio_and_counts_actual_steps() {
     let path = Path::new("models/Qwen3-TTS-12Hz-1.7B-CustomVoice");
-    let model = TTSInference::new(path, Device::Cpu).unwrap();
+    let name = std::env::var("QWEN3_TTS_TEST_DEVICE").unwrap_or_else(|_| "cpu".into());
+    let model = TTSInference::new(path, Device::select(&name).unwrap()).unwrap();
+    assert!(model.has_vocoder());
     let text = "你有沒有想過，聲音也有表情？";
     let expected = model
         .generate_with_params(text, "Vivian", "chinese", 0., 0, 2)
