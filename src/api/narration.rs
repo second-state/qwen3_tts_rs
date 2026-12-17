@@ -249,6 +249,72 @@ fn remove_dc_offset(mut samples: &mut [f32], sample_rate: u32) {
     }
 }
 
+// WavReader::spec exposes valid bits only. The Sample hook also receives
+// the container width, so it can distinguish packed PCM24 from 24-in-32.
+struct ReferencePcm(i32);
+
+impl hound::Sample for ReferencePcm {
+    fn read<R: Read>(
+        reader: &mut R,
+        format: hound::SampleFormat,
+        bytes: u16,
+        bits: u16,
+    ) -> hound::Result<Self> {
+        // WAVEFORMATEXTENSIBLE left-aligns valid bits. Hound 3.5.1's
+        // (4, 24) decoder keeps the low 24 bits instead.
+        let value = match (bytes, bits) {
+            (4, 24) => i32::read(reader, format, 4, 32)? >> 8,
+            _ => i32::read(reader, format, bytes, bits)?,
+        };
+        Ok(Self(value))
+    }
+
+    fn as_i16(self) -> i16 {
+        self.0.as_i16()
+    }
+
+    fn write<W: std::io::Write>(self, _: &mut W, _: u16) -> hound::Result<()> {
+        Err(hound::Error::Unsupported)
+    }
+
+    fn write_padded<W: std::io::Write>(self, _: &mut W, _: u16, _: u16) -> hound::Result<()> {
+        Err(hound::Error::Unsupported)
+    }
+}
+
+fn downmix_reference(samples: &mut Vec<f32>, sample_rate: u32) {
+    let (stereo, _) = samples.as_chunks::<2>();
+    let len = stereo.len();
+    let (mut left, mut right, mut mix) = (0., 0., 0.);
+    // Measure AC energy in short blocks so microphone offsets and padding
+    // don't mask cancellation. Use one channel choice for the whole clip.
+    for block in stereo.chunks(sample_rate.div_ceil(100) as usize) {
+        let mean =
+            |ch: usize| block.iter().map(|p| f64::from(p[ch])).sum::<f64>() / block.len() as f64;
+        let (l_mean, r_mean) = (mean(0), mean(1));
+        for &[l, r] in block {
+            let l = f64::from(l) - l_mean;
+            let r = f64::from(r) - r_mean;
+            left += l * l;
+            right += r * r;
+            mix += ((l + r) * 0.5).powi(2);
+        }
+    }
+
+    // Fall back only if averaging loses more than 10 dB relative to
+    // the mean channel power, as with opposite-polarity microphone pairs.
+    let cancelled = mix < 0.1 * (left + right) * 0.5;
+    let stronger = usize::from(right > left);
+    for i in 0..len {
+        samples[i] = if cancelled {
+            samples[2 * i + stronger]
+        } else {
+            (samples[2 * i] + samples[2 * i + 1]) * 0.5
+        };
+    }
+    samples.truncate(len);
+}
+
 fn reference_metrics(wav: impl Read) -> anyhow::Result<SpeechMetrics> {
     let reader = hound::WavReader::new(wav).context("Invalid prosody_reference WAV")?;
     let spec = reader.spec();
@@ -269,8 +335,8 @@ fn reference_metrics(wav: impl Read) -> anyhow::Result<SpeechMetrics> {
         hound::SampleFormat::Int => {
             let scale = 2f32.powi(1 - i32::from(spec.bits_per_sample));
             reader
-                .into_samples::<i32>()
-                .map(|s| s.map(|x| x as f32 * scale))
+                .into_samples::<ReferencePcm>()
+                .map(|s| s.map(|x| x.0 as f32 * scale))
                 .collect()
         }
     }
@@ -287,10 +353,7 @@ fn reference_metrics(wav: impl Read) -> anyhow::Result<SpeechMetrics> {
         }
     }
     if spec.channels == 2 {
-        for i in 0..duration as usize {
-            samples[i] = (samples[2 * i] + samples[2 * i + 1]) * 0.5;
-        }
-        samples.truncate(duration as usize);
+        downmix_reference(&mut samples, spec.sample_rate);
     }
     remove_dc_offset(&mut samples, spec.sample_rate);
     if spec.sample_rate != 24000 {
@@ -619,6 +682,72 @@ mod tests {
             assert_eq!((metrics.seconds * 24000.).round(), expected, "{sr} Hz");
             assert_eq!(metrics.pitch_hz, Some(200.), "{sr} Hz");
             assert!(metrics.pitch_span.is_some(), "{sr} Hz");
+        }
+    }
+
+    fn pcm24_reference(channels: u16, width: u16, samples: impl Iterator<Item = i32>) -> Vec<u8> {
+        let spec = hound::WavSpec {
+            channels,
+            sample_rate: 24000,
+            bits_per_sample: width,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut wav = std::io::Cursor::new(Vec::new());
+        let mut writer = hound::WavWriter::new(&mut wav, spec).unwrap();
+        for sample in samples {
+            writer.write_sample(sample << (width - 24)).unwrap();
+        }
+        writer.finalize().unwrap();
+        let mut bytes = wav.into_inner();
+        // Write full-width samples above so the valid bits are left-aligned.
+        // In hound's WAVEFORMATEXTENSIBLE header wValidBitsPerSample is at 38.
+        assert_eq!(&bytes[20..22], &0xfffeu16.to_le_bytes());
+        bytes[38..40].copy_from_slice(&24u16.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn left_aligned_pcm24_matches_packed_pcm24() {
+        let measure = |width| {
+            let samples = (0..38400).map(|i| {
+                // A quiet background during the 600 ms pause.
+                let level = if (12000..26400).contains(&i) {
+                    4096.
+                } else {
+                    4_000_000.
+                };
+                (level * (std::f32::consts::TAU * i as f32 / 120.).sin()) as i32
+            });
+            let wav = pcm24_reference(1, width, samples);
+            reference_metrics(wav.as_slice()).unwrap()
+        };
+        let packed = measure(24);
+        assert_eq!(packed.longest_pause_ms, 600);
+        assert_eq!(packed.pitch_hz, Some(200.));
+        let padded = measure(32);
+        assert_eq!(padded.longest_pause_ms, packed.longest_pause_ms);
+        assert_eq!(padded.pitch_hz, packed.pitch_hz);
+        assert_eq!(padded.rms_dbfs, packed.rms_dbfs);
+        assert_eq!(
+            reference_prompt(&padded, false).unwrap(),
+            reference_prompt(&packed, false).unwrap()
+        );
+    }
+
+    #[test]
+    fn stereo_cancellation_uses_the_stronger_channel() {
+        let tone = (0..12000)
+            .map(|i| (1_000_000. * (std::f32::consts::TAU * i as f32 / 120.).sin()) as i32);
+        let mono = pcm24_reference(1, 24, tone.clone().map(|x| x * 4));
+        let expected = reference_metrics(mono.as_slice()).unwrap();
+        // The third pair has a large DC offset on the weaker channel.
+        // The last pair should still be averaged, giving the same mono level.
+        for (left, right, dc) in [(4, -4, 0), (4, -3, 0), (-3, 4, 4_000_000), (3, 5, 0)] {
+            let stereo = tone.clone().flat_map(|x| [left * x + dc, right * x]);
+            let wav = pcm24_reference(2, 24, stereo);
+            let actual = reference_metrics(wav.as_slice()).unwrap();
+            assert_eq!(actual.pitch_hz, expected.pitch_hz);
+            assert_eq!(actual.rms_dbfs, expected.rms_dbfs);
         }
     }
 
