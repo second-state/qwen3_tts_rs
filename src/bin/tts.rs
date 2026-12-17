@@ -16,7 +16,7 @@ struct Args {
     /// Compute device (auto, cpu, cuda, cuda:N or metal, depending on backend).
     #[arg(long, default_value = "auto")]
     device: String,
-    /// Precision for the Talker, CodePredictor and KV caches.
+    /// Decoder precision. INT8 quantizes linear weights on libtorch CPU only.
     #[arg(long, value_enum, default_value_t)]
     precision: Precision,
     model_path: PathBuf,
@@ -120,13 +120,13 @@ mod tests {
     fn precision_defaults_to_fp32_and_rejects_unknown_values() {
         let args = Args::try_parse_from(["tts", "model"]).unwrap();
         assert_eq!(args.precision, Precision::Fp32);
-        for precision in [Precision::Fp16, Precision::Bf16] {
+        for precision in [Precision::Fp16, Precision::Bf16, Precision::Int8] {
             let args =
                 Args::try_parse_from(["tts", "model", "--precision", &precision.to_string()])
                     .unwrap();
             assert_eq!(args.precision, precision);
         }
-        assert!(Args::try_parse_from(["tts", "model", "--precision", "int8"]).is_err());
+        assert!(Args::try_parse_from(["tts", "model", "--precision", "int4"]).is_err());
     }
 
     #[test]

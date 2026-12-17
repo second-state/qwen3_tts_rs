@@ -16,6 +16,8 @@ exclude = ["models/", "*.wav", ".DS_Store"]
 tch = { version = "0.20", optional = true }
 # Exposes libtorch's resolved library directory to build.rs.
 torch-sys = { version = "0.20", optional = true }
+# Split CPU INT8 matrix-vector products over output channels.
+rayon = { version = "1.11", optional = true }
 
 # Tokenization
 tokenizers = "0.21"
@@ -60,7 +62,7 @@ libloading = { version = "0.8", optional = true }
 [features]
 default = ["tch-backend"]
 # Use libtorch/PyTorch as the computation backend (default)
-tch-backend = ["dep:tch", "dep:torch-sys", "dep:libloading"]
+tch-backend = ["dep:tch", "dep:torch-sys", "dep:libloading", "dep:rayon"]
 # Use Apple MLX as the computation backend (macOS Apple Silicon only).
 # Requires the mlx-c git submodule: `git submodule update --init --recursive`
 mlx = []

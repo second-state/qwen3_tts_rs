@@ -1544,6 +1544,7 @@ dependencies = [
  "libloading",
  "mp3lame-encoder",
  "ogg",
+ "rayon",
  "rubato",
  "serde",
  "serde_json",

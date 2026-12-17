@@ -18,7 +18,7 @@ struct Args {
     /// Compute device (auto, cpu, cuda, cuda:N or metal, depending on backend).
     #[arg(long, default_value = "auto")]
     device: String,
-    /// Precision for the Talker, CodePredictor and KV caches.
+    /// Decoder precision. INT8 quantizes linear weights on libtorch CPU only.
     #[arg(long, value_enum, default_value_t)]
     precision: Precision,
     /// CustomVoice directory with a speech_tokenizer.
@@ -47,9 +47,12 @@ struct Args {
     /// Save the last waveform for comparison.
     #[arg(long)]
     output: Option<String>,
-    /// Compare all three precisions and save one WAV per precision in this directory.
+    /// Compare floating-point precisions and save one WAV per precision in this directory.
     #[arg(long, conflicts_with_all = ["precision", "output"])]
     compare_dir: Option<PathBuf>,
+    /// Compare FP32 and INT8 on libtorch CPU with --compare-dir.
+    #[arg(long, requires = "compare_dir")]
+    compare_int8: bool,
 }
 
 impl Args {
@@ -57,6 +60,10 @@ impl Args {
         anyhow::ensure!(
             !self.text.as_ref().is_some_and(|s| s.trim().is_empty()),
             "Input text is empty"
+        );
+        anyhow::ensure!(
+            !self.compare_int8 || (cfg!(feature = "tch-backend") && device == Device::Cpu),
+            "--compare-int8 requires the libtorch backend and --device cpu"
         );
         anyhow::ensure!(
             self.threads.is_empty() || device == Device::Cpu,
@@ -78,11 +85,17 @@ fn main() -> anyhow::Result<()> {
         set_threads(threads)?;
     }
     if args.threads.len() > 1 {
-        let model = load_model(&args, device, args.precision)?;
+        // INT8 creates a fixed-size CPU pool when the model is loaded.
+        let shared_model = (args.precision != Precision::Int8)
+            .then(|| load_model(&args, device, args.precision))
+            .transpose()?;
         let mut results = Vec::new();
         for &threads in &args.threads {
             set_threads(threads)?;
-            let result = measure(&args, &model)?;
+            let result = match &shared_model {
+                Some(model) => measure(&args, model)?,
+                None => measure(&args, &load_model(&args, device, args.precision)?)?,
+            };
             results.push((
                 threads,
                 result.mean,
@@ -98,7 +111,12 @@ fn main() -> anyhow::Result<()> {
     } else if let Some(dir) = &args.compare_dir {
         std::fs::create_dir_all(dir)?;
         let mut results = Vec::new();
-        for precision in [Precision::Fp32, Precision::Fp16, Precision::Bf16] {
+        let precisions: &[Precision] = if args.compare_int8 {
+            &[Precision::Fp32, Precision::Int8]
+        } else {
+            &[Precision::Fp32, Precision::Fp16, Precision::Bf16]
+        };
+        for &precision in precisions {
             // Drop each model before loading the next. Keep only the last waveform.
             let result = load_model(&args, device, precision)
                 .and_then(|model| measure(&args, &model))
@@ -415,6 +433,24 @@ mod tests {
         for extra in [["--precision", "bf16"], ["--output", "a.wav"]] {
             assert!(Args::try_parse_from(args.into_iter().chain(extra)).is_err());
         }
+    }
+
+    #[test]
+    fn int8_comparison_requires_cpu_and_output_directory() {
+        assert!(Args::try_parse_from(["benchmark", "model", "--compare-int8"]).is_err());
+        let args = Args::try_parse_from([
+            "benchmark",
+            "model",
+            "--compare-int8",
+            "--compare-dir",
+            "samples",
+        ])
+        .unwrap();
+        assert_eq!(
+            args.validate(Device::Cpu).is_ok(),
+            cfg!(feature = "tch-backend")
+        );
+        assert!(args.validate(Device::gpu()).is_err());
     }
 
     #[test]

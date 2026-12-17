@@ -28,7 +28,7 @@ struct Args {
     /// Compute device (auto, cpu, cuda, cuda:N or metal, depending on backend).
     #[arg(long, default_value = "auto")]
     device: String,
-    /// Precision for the Talker, CodePredictor and KV caches.
+    /// Decoder precision. INT8 quantizes linear weights on libtorch CPU only.
     #[arg(long, value_enum, default_value_t)]
     precision: Precision,
     /// Path to the model directory

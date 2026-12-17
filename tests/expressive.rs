@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Opt-in end-to-end smoke test for preset speech, using the local CPU model.
-//! Set QWEN3_TTS_TEST_PRECISION to fp16 or bf16 to exercise reduced precision.
+//! Set QWEN3_TTS_TEST_PRECISION to fp16, bf16 or int8 to exercise reduced precision.
 #![cfg(feature = "tch-backend")]
 
 use axum::{body::to_bytes, extract::State, Json};

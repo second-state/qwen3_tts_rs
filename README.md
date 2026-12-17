@@ -101,7 +101,7 @@ Device selection does not check free GPU memory.
 ### Inference precision
 
 `tts`, `voice_clone`, `api_server` and the benchmark accept `--precision fp32`
-(default), `--precision fp16` or `--precision bf16`. The server sets precision
+(default), `fp16`, `bf16` or `int8` (libtorch CPU). The server sets precision
 at startup for all requests. Selecting a GPU with `--device auto` keeps the
 same FP32 default.
 
@@ -117,11 +117,34 @@ prepared decoder weights take about 7.1 GiB in FP32 or 3.6 GiB in either
 activations, caches and runtime. Normalization and rotary embeddings use FP32.
 The vocoder and voice encoders keep their original precision.
 
-The loader checks a small matrix product before loading a reduced-precision
+The loader checks a small matrix product before loading an FP16 or BF16
 model. Support and performance depend on the device and backend. FP32 can be
 faster on CPUs without native half-precision matrix instructions. Compare
 [inference time and audio](#benchmark-inference) on your hardware before
 switching. Small changes in logits can change later codec tokens and pauses.
+
+#### INT8 on CPU
+
+Use the existing model directory with a release build. Select CPU explicitly
+on CUDA hosts. INT8 requests on CUDA or MLX fail before loading the model.
+
+```bash
+OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OMP_WAIT_POLICY=PASSIVE \
+  ./tts models/Qwen3-TTS-12Hz-1.7B-CustomVoice "真的嗎？原來這麼簡單！" Vivian chinese \
+  --device cpu --precision int8 --expressive
+```
+
+`Precision::Int8` quantizes Talker and CodePredictor linear weights at load
+time using a symmetric scale per output channel. It leaves the checkpoint
+unchanged. The text embedding table shares checkpoint storage. Activations,
+biases, accumulation and KV caches use FP32. The vocoder and voice encoders
+keep their usual precision.
+
+Single-token decoding and the two-token predictor prompt read INT8 weights
+directly. Longer prompts convert small blocks of weights to FP32 for matrix
+multiplication. The CPU decoder uses AVX2 and FMA when available on x86-64
+and a portable implementation elsewhere. It takes its worker count from
+libtorch when loading the model. Compare audio and speed on your own CPU.
 
 ### `tts` — Text-to-Speech
 
@@ -495,8 +518,9 @@ OMP_WAIT_POLICY=PASSIVE cargo run --release --example benchmark -- \
   --threads 1,2,4,8 --frames 24 --runs 3 --profile
 ```
 
-The benchmark loads the model once and warms up each thread count before
-the timed runs. `--threads 4` sets a single intra-op thread count and supports
+For a thread sweep the benchmark warms up each count before the timed runs.
+It loads floating-point models once and reloads INT8 for each thread count
+to resize the decoder pool. `--threads 4` sets a single intra-op thread count and supports
 `--output` and `--compare-dir`. Omitting `--threads` keeps the backend default.
 Thread settings apply only to the benchmark process. For throughput comparisons
 on CUDA or MLX, repeat without `--profile`. Stage timing synchronizes device
@@ -561,7 +585,7 @@ reproducible precision comparisons.
 
 ### Compare precision and audio
 
-To compare precisions, run the following command on a device with enough
+To compare floating-point precisions, run the following command on a device with enough
 memory for FP32. It loads one model at a time and saves the last run as
 `fp32.wav`, `fp16.wav` and `bf16.wav` in the specified directory.
 
@@ -569,6 +593,15 @@ memory for FP32. It loads one model at a time and saves the last run as
 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 cargo run --release --example benchmark -- \
   models/Qwen3-TTS-12Hz-1.7B-CustomVoice --device cpu --runs 3 --frames 64 \
   --text "真的嗎？原來這麼簡單！" --compare-dir target/precision-comparison
+```
+
+To compare FP32 and INT8 on CPU, add `--compare-int8`. This writes
+`fp32.wav` and `int8.wav` to the comparison directory.
+
+```bash
+OMP_WAIT_POLICY=PASSIVE cargo run --release --example benchmark -- \
+  models/Qwen3-TTS-12Hz-1.7B-CustomVoice --device cpu --threads 4 --frames 96 \
+  --text "真的嗎？原來這麼簡單！" --compare-dir target/int8-comparison/sentence --compare-int8
 ```
 
 The summary reports mean synthesis time and total inference time divided by
@@ -583,8 +616,20 @@ a separate process with `--precision` and `/usr/bin/time -v` on Linux.
 
 ### CPU precision measurements
 
-On an Intel Core i7-10700 with libtorch 2.7.1 CPU, FP32 gave the shortest
-synthesis time and BF16 used the least memory. The table shows three runs per
+On an Intel Core i7-10700 with libtorch 2.7.1 CPU, INT8 reduced mean synthesis
+time by 56% and peak RSS by 40% in a four-thread test. Loading and the first
+codec frame took longer. Both runs used 1.7B CustomVoice, Vivian, greedy
+decoding, the default Chinese prompt and `--threads 4 --profile --frames 24
+--runs 3` with `OMP_WAIT_POLICY=PASSIVE`. Each precision ran in a separate
+process. Each timed synthesis produced 1.92 s of audio.
+
+| Precision | Load | First codec frame | Mean synthesis | RTF | Peak RSS |
+|-----------|-----:|------------------:|---------------:|----:|---------:|
+| FP32 | 3.216 s | 794 ms | 9.219 s | 4.801 | 12.19 GiB |
+| INT8 | 3.600 s | 858 ms | 4.097 s | 2.134 | 7.31 GiB |
+
+An earlier single-thread test on the same CPU compared only floating-point
+precisions. The following table shows three runs per
 precision with 1.7B CustomVoice, the default prompt and 24 frames per run.
 Both OMP and MKL used one thread with `OMP_WAIT_POLICY=PASSIVE`. Peak RSS
 includes model loading. GPU results may differ.
