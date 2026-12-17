@@ -4,9 +4,10 @@
 //! CustomVoice style instructions. Speaker conditioning stays unchanged.
 
 use super::prosody::{Prosody, Utterance};
-use crate::audio::{analysis::SpeechMetrics, load_wav_bytes};
+use crate::audio::{analysis::SpeechMetrics, normalize_audio};
 use anyhow::{ensure, Context};
 use rubato::{FftFixedInOut, Resampler};
+use std::io::Read;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// Speaking pace requested from the model before synthesis.
@@ -56,6 +57,27 @@ impl Narration {
         streaming: bool,
         reference_wav: Option<&[u8]>,
     ) -> anyhow::Result<Vec<Utterance>> {
+        self.plan_with_reader(
+            prosody,
+            text,
+            language,
+            instruction,
+            streaming,
+            reference_wav,
+        )
+    }
+
+    /// Like [`Self::plan`], with a WAV reader so a file can be validated
+    /// before loading its samples.
+    pub fn plan_with_reader(
+        &self,
+        prosody: Prosody,
+        text: &str,
+        language: &str,
+        instruction: &str,
+        streaming: bool,
+        reference_wav: Option<impl Read>,
+    ) -> anyhow::Result<Vec<Utterance>> {
         if !self.has_directions(reference_wav.is_some()) {
             return Ok(prosody.plan(text, language, instruction, streaming));
         }
@@ -79,8 +101,8 @@ impl Narration {
         ensure!(self.emphasis.len() <= 16, "Use at most 16 emphasis phrases");
         let zh = language.eq_ignore_ascii_case("chinese");
         let mut common = instruction.trim().to_owned();
-        if let Some(bytes) = reference_wav {
-            let metrics = reference_metrics(bytes)?;
+        if let Some(wav) = reference_wav {
+            let metrics = reference_metrics(wav)?;
             common.push_str(&reference_prompt(&metrics, zh)?);
         }
         if let Some(pace) = self.pace {
@@ -94,6 +116,12 @@ impl Narration {
             });
         }
 
+        let boundaries = (!self.emphasis.is_empty()).then(|| word_boundaries(text));
+        let mut emphasis: Vec<_> = self
+            .emphasis
+            .iter()
+            .map(|s| Emphasis::new(s.trim(), zh))
+            .collect();
         let mut chunks = Vec::new();
         for (i, line) in paragraphs.into_iter().enumerate() {
             let mut style = common.clone();
@@ -105,46 +133,77 @@ impl Narration {
                     style.push_str(&format!(" Convey {mood}."));
                 }
             }
-            chunks.extend(prosody.plan(line, language, &style, streaming && chunks.is_empty()));
-        }
-        for phrase in &self.emphasis {
-            let phrase = phrase.trim();
-            let mut found = false;
-            for chunk in &mut chunks {
-                if contains_phrase(&chunk.text, phrase) {
-                    found = true;
-                    let cue = if zh {
-                        format!("重讀「{phrase}」。")
-                    } else {
-                        format!("Stress “{phrase}”.")
-                    };
-                    if !chunk.instruction.is_empty() {
-                        chunk.instruction.push(' ');
+            let plan =
+                prosody.plan_with_sources(line, language, &style, streaming && chunks.is_empty());
+            for (source, mut chunk) in plan {
+                if let Some(boundaries) = &boundaries {
+                    let span = text
+                        .substr_range(source)
+                        .context("Invalid utterance source")?;
+                    for mark in &mut emphasis {
+                        mark.apply(
+                            source,
+                            &boundaries[span.start..=span.end],
+                            &mut chunk.instruction,
+                        );
                     }
-                    chunk.instruction.push_str(&cue);
                 }
+                chunks.push(chunk);
             }
+        }
+        for mark in emphasis {
             ensure!(
-                found,
-                "Emphasis phrase must occur within one utterance: {phrase}"
+                mark.matched,
+                "Emphasis phrase must occur within one utterance: {}",
+                mark.phrase
             );
         }
         Ok(chunks)
     }
 }
 
-// Unicode word boundaries keep contractions together and allow matches
-// between adjacent Han characters without requiring whitespace.
-fn contains_phrase(text: &str, phrase: &str) -> bool {
-    let boundaries: Vec<_> = text
-        .split_word_bound_indices()
-        .map(|(i, _)| i)
-        .chain(std::iter::once(text.len()))
-        .collect();
-    boundaries.iter().any(|&start| {
-        text[start..].starts_with(phrase)
-            && boundaries.binary_search(&(start + phrase.len())).is_ok()
-    })
+// Mark byte offsets in the original text so a chunk boundary inside a
+// word or number cannot turn a substring into a standalone phrase.
+fn word_boundaries(text: &str) -> Vec<bool> {
+    let mut bounds = vec![false; text.len() + 1];
+    for (i, _) in text.split_word_bound_indices() {
+        bounds[i] = true;
+    }
+    bounds[text.len()] = true;
+    bounds
+}
+
+struct Emphasis<'a> {
+    phrase: &'a str,
+    cue: String,
+    matched: bool,
+}
+
+impl<'a> Emphasis<'a> {
+    fn new(phrase: &'a str, zh: bool) -> Self {
+        let cue = if zh {
+            format!("重讀「{phrase}」。")
+        } else {
+            format!("Stress “{phrase}”.")
+        };
+        Self {
+            phrase,
+            cue,
+            matched: false,
+        }
+    }
+
+    fn apply(&mut self, source: &str, bounds: &[bool], instruction: &mut String) {
+        if source.char_indices().any(|(i, _)| {
+            bounds[i] && source[i..].starts_with(self.phrase) && bounds[i + self.phrase.len()]
+        }) {
+            self.matched = true;
+            if !instruction.is_empty() {
+                instruction.push(' ');
+            }
+            instruction.push_str(&self.cue);
+        }
+    }
 }
 
 // Use complete FFT blocks so even a short recording at an unusual sample
@@ -170,9 +229,8 @@ fn resample_reference(samples: &[f32], sr: u32) -> anyhow::Result<Vec<f32>> {
     Ok(output)
 }
 
-fn reference_metrics(bytes: &[u8]) -> anyhow::Result<SpeechMetrics> {
-    let reader = hound::WavReader::new(std::io::Cursor::new(bytes))
-        .context("Invalid prosody_reference WAV")?;
+fn reference_metrics(wav: impl Read) -> anyhow::Result<SpeechMetrics> {
+    let reader = hound::WavReader::new(wav).context("Invalid prosody_reference WAV")?;
     let spec = reader.spec();
     ensure!(
         (1..=2).contains(&spec.channels) && (8000..=96000).contains(&spec.sample_rate),
@@ -180,16 +238,42 @@ fn reference_metrics(bytes: &[u8]) -> anyhow::Result<SpeechMetrics> {
     );
     let duration = reader.duration();
     ensure!(
-        (spec.sample_rate / 2..=30 * spec.sample_rate).contains(&duration),
+        (spec.sample_rate.div_ceil(2)..=30 * spec.sample_rate).contains(&duration),
         "Use 0.5 to 30 seconds of reference speech"
     );
-    let (mut samples, sr) = load_wav_bytes(bytes)?;
-    ensure!(
-        samples.len() == duration as usize,
-        "Incomplete prosody_reference WAV"
-    );
-    if sr != 24000 {
-        samples = resample_reference(&samples, sr)?;
+
+    // Hound yields one Result per declared interleaved sample. Propagate
+    // decoding errors before reducing stereo pairs to a mono waveform.
+    let mut samples = match spec.sample_format {
+        hound::SampleFormat::Float => reader.into_samples::<f32>().collect::<Result<Vec<_>, _>>(),
+        hound::SampleFormat::Int => {
+            let scale = 2f32.powi(1 - i32::from(spec.bits_per_sample));
+            reader
+                .into_samples::<i32>()
+                .map(|s| s.map(|x| x as f32 * scale))
+                .collect()
+        }
+    }
+    .context("Incomplete or invalid prosody_reference WAV")?;
+    if spec.sample_format == hound::SampleFormat::Float {
+        ensure!(
+            samples.iter().all(|v| v.is_finite()),
+            "Non-finite prosody_reference sample"
+        );
+        // Even finite float WAVs can overflow the FFT. Preserve relative
+        // levels without amplifying quiet material.
+        if samples.iter().any(|v| v.abs() > 1.) {
+            normalize_audio(&mut samples);
+        }
+    }
+    if spec.channels == 2 {
+        for i in 0..duration as usize {
+            samples[i] = (samples[2 * i] + samples[2 * i + 1]) * 0.5;
+        }
+        samples.truncate(duration as usize);
+    }
+    if spec.sample_rate != 24000 {
+        samples = resample_reference(&samples, spec.sample_rate)?;
     }
     SpeechMetrics::measure(&samples).context("Reference speech is silent or invalid")
 }
@@ -293,6 +377,42 @@ mod tests {
     }
 
     #[test]
+    fn emphasis_ignores_inserted_punctuation() {
+        let n = Narration {
+            emphasis: vec!["Hello,".into()],
+            ..Default::default()
+        };
+        let plan = |text| n.plan(Prosody::default(), text, "english", "", false, None);
+        assert!(plan("Hello").is_err());
+        let chunks = plan("Hello\nHello,").unwrap();
+        assert_eq!(chunks[0].text, chunks[1].text);
+        assert!(chunks[0].instruction.is_empty());
+        assert!(chunks[1].instruction.contains("Stress"));
+    }
+
+    #[test]
+    fn emphasis_uses_original_word_boundaries_across_chunks() {
+        let text = format!("1,000 dollars {}", "more ".repeat(100));
+        for streaming in [false, true] {
+            let plan = |text: &str, phrase: &str| {
+                Narration {
+                    emphasis: vec![phrase.into()],
+                    ..Default::default()
+                }
+                .plan(Prosody::default(), text, "english", "", streaming, None)
+            };
+            // The first chunk ends at the comma inside the number.
+            assert!(plan(&text, "000").is_err());
+            assert!(plan(&text, "1,000").is_err());
+            let chunks = plan(&format!("{text}\n000"), "000").unwrap();
+            assert_eq!(chunks[0].text, "1,");
+            let (last, other) = chunks.split_last().unwrap();
+            assert!(other.iter().all(|c| c.instruction.is_empty()));
+            assert!(last.instruction.contains("Stress"));
+        }
+    }
+
+    #[test]
     fn checks_missing_phrases_and_late_directions() {
         let p = Prosody::default();
         let mut n = Narration {
@@ -356,12 +476,65 @@ mod tests {
                 })
                 .collect();
             let wav = write_wav_bytes(&audio, sr).unwrap();
-            let metrics = reference_metrics(&wav).unwrap_or_else(|e| panic!("{sr} Hz: {e}"));
+            let metrics =
+                reference_metrics(wav.as_slice()).unwrap_or_else(|e| panic!("{sr} Hz: {e}"));
             let expected = (f64::from(len) * 24000. / f64::from(sr)).round();
             assert_eq!((metrics.seconds * 24000.).round(), expected, "{sr} Hz");
             assert_eq!(metrics.pitch_hz, Some(200.), "{sr} Hz");
             assert!(metrics.pitch_span.is_some(), "{sr} Hz");
         }
+    }
+
+    fn float_reference(channels: u16, first: f32, amplitude: f32) -> Vec<u8> {
+        let mut wav = std::io::Cursor::new(Vec::new());
+        let spec = hound::WavSpec {
+            channels,
+            sample_rate: 16000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut writer = hound::WavWriter::new(&mut wav, spec).unwrap();
+        for i in 0..8000 {
+            let tone = (std::f32::consts::TAU * 200. * i as f32 / 16000.).sin() * amplitude;
+            for ch in 0..channels {
+                let value = if i == 0 && ch == 0 { first } else { tone };
+                writer.write_sample(value).unwrap();
+            }
+        }
+        writer.finalize().unwrap();
+        wav.into_inner()
+    }
+
+    #[test]
+    fn rejects_nonfinite_samples_before_resampling() {
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(reference_metrics(float_reference(1, value, 0.5).as_slice()).is_err());
+        }
+        let loud = float_reference(1, 0., f32::MAX);
+        assert_eq!(
+            reference_metrics(loud.as_slice()).unwrap().pitch_hz,
+            Some(200.)
+        );
+    }
+
+    #[test]
+    fn rejects_long_recordings_after_reading_only_the_header() {
+        let wav = write_wav_bytes(&vec![0.; 31 * 8000], 8000).unwrap();
+        let mut reader = std::io::Cursor::new(wav);
+        let err = reference_metrics(&mut reader).unwrap_err();
+        assert!(err.to_string().contains("30 seconds"));
+        assert_eq!(reader.position(), 44);
+    }
+
+    #[test]
+    fn rejects_missing_final_stereo_channel() {
+        let mut wav = float_reference(2, 0., 0.5);
+        assert_eq!(
+            reference_metrics(wav.as_slice()).unwrap().pitch_hz,
+            Some(200.)
+        );
+        wav.truncate(wav.len() - 4);
+        assert!(reference_metrics(wav.as_slice()).is_err());
     }
 
     #[test]

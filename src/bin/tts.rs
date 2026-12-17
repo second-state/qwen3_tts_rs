@@ -9,6 +9,8 @@ use qwen3_tts_rs::api::prosody::Prosody;
 use qwen3_tts_rs::audio::write_wav_file;
 use qwen3_tts_rs::inference::TTSInference;
 use qwen3_tts_rs::tensor::{Device, Precision};
+use std::fs::File;
+use std::io::BufReader;
 use std::path::PathBuf;
 
 /// Generate speech with a Qwen3 CustomVoice model.
@@ -53,15 +55,12 @@ fn main() -> anyhow::Result<()> {
         prosody_reference,
     } = Args::parse();
     anyhow::ensure!(!text.trim().is_empty(), "Input text is empty");
-    let reference = prosody_reference.map(std::fs::read).transpose()?;
-    let chunks = narration.plan(
-        prosody,
-        &text,
-        &language,
-        &instruction,
-        false,
-        reference.as_deref(),
-    )?;
+    let reference = prosody_reference
+        .map(File::open)
+        .transpose()?
+        .map(BufReader::new);
+    let chunks =
+        narration.plan_with_reader(prosody, &text, &language, &instruction, false, reference)?;
 
     let device = Device::select(&device)?;
     println!("Device: {device}, precision: {precision}");
