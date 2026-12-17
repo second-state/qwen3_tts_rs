@@ -7,7 +7,7 @@ use clap::Parser;
 use qwen3_tts_rs::api::prosody::Prosody;
 use qwen3_tts_rs::audio::write_wav_file;
 use qwen3_tts_rs::inference::TTSInference;
-use qwen3_tts_rs::tensor::Device;
+use qwen3_tts_rs::tensor::{Device, Precision};
 use std::path::PathBuf;
 
 /// Generate speech with a Qwen3 CustomVoice model.
@@ -16,6 +16,9 @@ struct Args {
     /// Compute device (auto, cpu, cuda, cuda:N or metal, depending on backend).
     #[arg(long, default_value = "auto")]
     device: String,
+    /// Precision for the Talker, CodePredictor and KV caches.
+    #[arg(long, value_enum, default_value_t)]
+    precision: Precision,
     model_path: PathBuf,
     #[arg(default_value = "Hello! This is a test of the Qwen3 TTS system.")]
     text: String,
@@ -33,6 +36,7 @@ struct Args {
 fn main() -> anyhow::Result<()> {
     let Args {
         device,
+        precision,
         model_path,
         text,
         speaker,
@@ -43,11 +47,11 @@ fn main() -> anyhow::Result<()> {
     anyhow::ensure!(!text.trim().is_empty(), "Input text is empty");
 
     let device = Device::select(&device)?;
-    println!("Device: {device}");
+    println!("Device: {device}, precision: {precision}");
 
     println!("Loading model from: {}", model_path.display());
 
-    let inference = TTSInference::new(&model_path, device)?;
+    let inference = TTSInference::new_with_precision(&model_path, device, precision)?;
 
     println!();
     println!("Generating speech...");
@@ -111,6 +115,19 @@ fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn precision_defaults_to_fp32_and_rejects_unknown_values() {
+        let args = Args::try_parse_from(["tts", "model"]).unwrap();
+        assert_eq!(args.precision, Precision::Fp32);
+        for precision in [Precision::Fp16, Precision::Bf16] {
+            let args =
+                Args::try_parse_from(["tts", "model", "--precision", &precision.to_string()])
+                    .unwrap();
+            assert_eq!(args.precision, precision);
+        }
+        assert!(Args::try_parse_from(["tts", "model", "--precision", "int8"]).is_err());
+    }
 
     #[test]
     fn positional_instruction_and_style_flags_are_independent() {

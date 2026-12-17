@@ -95,15 +95,38 @@ Explicit requests for an unavailable device fail before model loading.
 ./api_server models/Qwen3-TTS-12Hz-1.7B-CustomVoice --device cuda:0 --port 8080
 ```
 
-The server uses the same device for all requests. For repeated synthesis it
-also keeps the model loaded. Allow roughly 7 GB for 1.7B FP32 weights plus
-space for the vocoder, attention cache, activations and runtime. Device
-selection does not check free GPU memory. Use `--device cpu` if memory is tight.
+The server keeps the model loaded on the selected device across requests.
+Device selection does not check free GPU memory.
+
+### Inference precision
+
+`tts`, `voice_clone`, `api_server` and the benchmark accept `--precision fp32`
+(default), `--precision fp16` or `--precision bf16`. The server sets precision
+at startup for all requests. Selecting a GPU with `--device auto` keeps the
+same FP32 default.
+
+```bash
+./tts models/Qwen3-TTS-12Hz-1.7B-CustomVoice "真的嗎？原來這麼簡單！" Vivian chinese \
+  --device cuda:0 --precision bf16 --expressive
+```
+
+FP16 and BF16 use half the storage per value for the Talker and CodePredictor
+embeddings, linear layers and attention caches. For 1.7B CustomVoice, the
+prepared decoder weights take about 7.1 GiB in FP32 or 3.6 GiB in either
+16-bit mode. Budget additional memory for the original checkpoint, vocoder,
+activations, caches and runtime. Normalization and rotary embeddings use FP32.
+The vocoder and voice encoders keep their original precision.
+
+The loader checks a small matrix product before loading a reduced-precision
+model. Support and performance depend on the device and backend. FP32 can be
+faster on CPUs without native half-precision matrix instructions. Compare
+[inference time and audio](#benchmark-inference) on your hardware before
+switching. Small changes in logits can change later codec tokens and pauses.
 
 ### `tts` — Text-to-Speech
 
 ```
-tts [--device DEVICE] [--expressive] [--max-pause-ms MS] <model_path> [text] [speaker] [language] [instruction]
+tts [--device DEVICE] [--precision PRECISION] [--expressive] [--max-pause-ms MS] <model_path> [text] [speaker] [language] [instruction]
 ```
 
 | Argument | Default | Description |
@@ -151,7 +174,7 @@ long pauses or very quiet speech.
 ### `voice_clone` — Voice Cloning
 
 ```
-voice_clone [--device DEVICE] <model_path> <ref_audio> [text] [language] [ref_text]
+voice_clone [--device DEVICE] [--precision PRECISION] <model_path> <ref_audio> [text] [language] [ref_text]
 ```
 
 | Argument | Default | Description |
@@ -181,7 +204,7 @@ ffmpeg -i input.m4a -ac 1 -ar 24000 -sample_fmt s16 reference.wav
 ### `api_server` — OpenAI-Compatible API
 
 ```
-api_server [--device DEVICE] <model_path> [--host 127.0.0.1] [--port 8080]
+api_server [--device DEVICE] [--precision PRECISION] <model_path> [--host 127.0.0.1] [--port 8080]
 ```
 
 | Option | Default | Description |
@@ -405,6 +428,18 @@ this loads `libtorch_cuda.so` even if the application's linker dropped it
 under `--as-needed`. Keep the matching libtorch directory on the runtime
 library search path as shown in the [Linux build instructions](#linux-libtorch-backend).
 
+With the current source, `TTSInference::new` defaults to FP32. To choose another
+precision when loading the model, use `new_with_precision`.
+
+```rust
+use qwen3_tts_rs::{inference::TTSInference, tensor::{Device, Precision}};
+use std::path::Path;
+
+let path = Path::new("models/Qwen3-TTS-12Hz-1.7B-CustomVoice");
+let model = TTSInference::new_with_precision(path, Device::select("auto")?, Precision::Bf16)?;
+assert_eq!(model.precision(), Precision::Bf16);
+```
+
 ## Benchmark inference
 
 The Talker caches attention keys and values for one synthesis call. After the
@@ -428,6 +463,40 @@ before the `--` separator and use `--device metal`. At 12.5 frames per second of
 24 frames cap the output at 1.92 seconds. Compare runs at the same duration, device
 and thread count. RTF is inference time divided by audio duration. Values
 below 1 mean faster than real time.
+
+To compare precisions, run the following command on a device with enough
+memory for FP32. It loads one model at a time and saves the last run as
+`fp32.wav`, `fp16.wav` and `bf16.wav` in the specified directory.
+
+```bash
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 cargo run --release --example benchmark -- \
+  models/Qwen3-TTS-12Hz-1.7B-CustomVoice --device cpu --runs 3 --frames 64 \
+  --text "真的嗎？原來這麼簡單！" --compare-dir target/precision-comparison
+```
+
+The summary reports mean synthesis time and total inference time divided by
+total audio duration (RTF). For the last waveform it reports duration, RMS
+level in dBFS, samples outside the WAV range and log-magnitude spectrum RMSE
+against FP32 over the shared duration. Timing differences affect this error.
+Listen to the files to compare pronunciation, pacing and timbre.
+
+For equal-length performance measurements, omit `--text` and use `--frames 24`
+with the default long prompt. For peak process memory, run each precision in
+a separate process with `--precision` and `/usr/bin/time -v` on Linux.
+
+### CPU precision measurements
+
+On an Intel Core i7-10700 with libtorch 2.7.1 CPU, FP32 gave the shortest
+synthesis time and BF16 used the least memory. The table shows three runs per
+precision with 1.7B CustomVoice, the default prompt and 24 frames per run.
+Both OMP and MKL used one thread with `OMP_WAIT_POLICY=PASSIVE`. Peak RSS
+includes model loading. GPU results may differ.
+
+| Precision | Mean synthesis | RTF | Peak RSS |
+|-----------|---------------:|----:|---------:|
+| FP32 | 19.32 s | 10.06 | 12.19 GiB |
+| FP16 | 25.59 s | 13.33 | 8.62 GiB |
+| BF16 | 25.87 s | 13.47 | 7.31 GiB |
 
 ## Earlier performance measurements (Apple M4 Mac, MLX backend)
 

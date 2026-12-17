@@ -13,6 +13,40 @@ use tch::nn;
 #[cfg(feature = "mlx")]
 use crate::backend::mlx;
 
+/// Prepare each parameter directly from the checkpoint, without first
+/// building a full FP32 model on the accelerator.
+pub(crate) struct WeightLoader<'a> {
+    tensors: &'a HashMap<String, Tensor>,
+    pub(crate) device: Device,
+    dtype: DType,
+}
+
+impl<'a> WeightLoader<'a> {
+    pub(crate) fn new(tensors: &'a HashMap<String, Tensor>, device: Device, dtype: DType) -> Self {
+        Self {
+            tensors,
+            device,
+            dtype,
+        }
+    }
+
+    fn get_as(&self, name: &str, dtype: DType) -> Option<Tensor> {
+        Some(self.tensors.get(name)?.to_device_dtype(self.device, dtype))
+    }
+
+    pub(crate) fn get(&self, name: &str) -> Option<Tensor> {
+        self.get_as(name, self.dtype)
+    }
+
+    pub(crate) fn norm(&self, name: &str) -> Option<Tensor> {
+        self.get_as(name, DType::Float32)
+    }
+
+    pub(crate) fn linear(&self, name: &str) -> Option<Linear> {
+        Some(Linear::from_prepared(self.get(name)?, None))
+    }
+}
+
 /// RMS Normalization layer.
 pub struct RMSNorm {
     weight: Tensor,
@@ -45,7 +79,7 @@ impl RMSNorm {
         #[cfg(feature = "mlx")]
         {
             return Tensor::from_mlx(mlx::ops::fast_rms_norm(
-                x.as_mlx(),
+                x.to_dtype(DType::Float32).as_mlx(),
                 self.weight.as_mlx(),
                 self.eps as f32,
             ))
@@ -109,6 +143,11 @@ impl Linear {
             weight: weight.to_dtype(DType::Float32),
             bias: Some(bias.to_dtype(DType::Float32)),
         }
+    }
+
+    // The loader has already selected the storage and compute dtype.
+    pub(crate) fn from_prepared(weight: Tensor, bias: Option<Tensor>) -> Self {
+        Self { weight, bias }
     }
 
     /// Apply linear transformation: x @ W^T + bias.
@@ -344,38 +383,29 @@ impl Attention {
         head_dim: i64,
         device: Device,
     ) -> Option<Self> {
-        let q_proj = weights
-            .get(&format!("{}.q_proj.weight", prefix))?
-            .to_device(device)
-            .to_dtype(DType::Float32);
-        let k_proj = weights
-            .get(&format!("{}.k_proj.weight", prefix))?
-            .to_device(device)
-            .to_dtype(DType::Float32);
-        let v_proj = weights
-            .get(&format!("{}.v_proj.weight", prefix))?
-            .to_device(device)
-            .to_dtype(DType::Float32);
-        let o_proj = weights
-            .get(&format!("{}.o_proj.weight", prefix))?
-            .to_device(device)
-            .to_dtype(DType::Float32);
+        Self::load(
+            &WeightLoader::new(weights, device, DType::Float32),
+            prefix,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+        )
+    }
 
-        // Load Q/K norm if present
-        let q_norm = weights
-            .get(&format!("{}.q_norm.weight", prefix))
-            .map(|t| t.to_device(device).to_dtype(DType::Float32));
-        let k_norm = weights
-            .get(&format!("{}.k_norm.weight", prefix))
-            .map(|t| t.to_device(device).to_dtype(DType::Float32));
-
+    fn load(
+        weights: &WeightLoader<'_>,
+        prefix: &str,
+        num_heads: i64,
+        num_kv_heads: i64,
+        head_dim: i64,
+    ) -> Option<Self> {
         Some(Self {
-            q_proj: Linear::from_weights(q_proj),
-            k_proj: Linear::from_weights(k_proj),
-            v_proj: Linear::from_weights(v_proj),
-            o_proj: Linear::from_weights(o_proj),
-            q_norm,
-            k_norm,
+            q_proj: weights.linear(&format!("{prefix}.q_proj.weight"))?,
+            k_proj: weights.linear(&format!("{prefix}.k_proj.weight"))?,
+            v_proj: weights.linear(&format!("{prefix}.v_proj.weight"))?,
+            o_proj: weights.linear(&format!("{prefix}.o_proj.weight"))?,
+            q_norm: weights.norm(&format!("{prefix}.q_norm.weight")),
+            k_norm: weights.norm(&format!("{prefix}.k_norm.weight")),
             num_heads,
             num_kv_heads,
             head_dim,
@@ -404,8 +434,9 @@ impl Attention {
         let seq_len = size[1];
 
         // Project Q, K, V
-        let query = self.q_proj.forward(hidden_states);
-        let key = self.k_proj.forward(hidden_states);
+        // Square and rotate in FP32. FP16 can overflow before the RMS reduction.
+        let query = self.q_proj.forward(hidden_states).to_dtype(DType::Float32);
+        let key = self.k_proj.forward(hidden_states).to_dtype(DType::Float32);
         let value = self.v_proj.forward(hidden_states);
 
         // Reshape to (batch, heads, seq, head_dim)
@@ -468,6 +499,10 @@ impl Attention {
 
         let offset = cache.as_ref().map_or(0, |c| c.len);
         let (query, key) = rotary_emb.forward_at(&query, &key, seq_len, offset);
+        // Cache K and V in the projection dtype. Only convert new positions.
+        let dtype = value.kind();
+        let query = query.to_dtype(dtype);
+        let key = key.to_dtype(dtype);
         let (key, value) = match cache {
             Some(cache) => cache.append(key, value),
             None => (key, value),
@@ -478,12 +513,13 @@ impl Attention {
         let attn_output = {
             // Use MLX fused scaled dot-product attention kernel
             let scale = 1.0 / (self.head_dim as f64).sqrt();
+            let mask = attention_mask.map(|m| m.to_dtype(dtype));
             Tensor::from_mlx(mlx::ops::fast_scaled_dot_product_attention(
                 query.as_mlx(),
                 key.as_mlx(),
                 value.as_mlx(),
                 scale as f32,
-                attention_mask.map(|m| m.as_mlx()),
+                mask.as_ref().map(|m| m.as_mlx()),
             ))
         };
         #[cfg(not(feature = "mlx"))]
@@ -494,12 +530,11 @@ impl Attention {
             let kv_len = key.size()[2];
             let grouped_len = (self.num_heads / self.num_kv_heads) * seq_len;
             let query = query.reshape(&[batch_size, self.num_kv_heads, grouped_len, self.head_dim]);
-            let attn_weights = query.matmul(&key.transpose(-2, -1)).view(&[
-                batch_size,
-                self.num_heads,
-                seq_len,
-                kv_len,
-            ]) / scale;
+            let attn_weights = query
+                .matmul(&key.transpose(-2, -1))
+                .to_dtype(DType::Float32)
+                .view(&[batch_size, self.num_heads, seq_len, kv_len])
+                / scale;
 
             // Clamp attention weights to prevent overflow in softmax
             let attn_weights = attn_weights.clamp(-100.0, 100.0);
@@ -512,7 +547,7 @@ impl Attention {
             };
 
             // Softmax with numerical stability
-            let attn_weights = attn_weights.softmax(-1);
+            let attn_weights = attn_weights.softmax(-1).to_dtype(dtype);
 
             // Apply attention to values
             attn_weights
@@ -557,8 +592,9 @@ impl Attention {
         let seq_len = size[1];
 
         // Project Q, K, V
-        let query = self.q_proj.forward(hidden_states);
-        let key = self.k_proj.forward(hidden_states);
+        // Square and rotate in FP32. FP16 can overflow before the RMS reduction.
+        let query = self.q_proj.forward(hidden_states).to_dtype(DType::Float32);
+        let key = self.k_proj.forward(hidden_states).to_dtype(DType::Float32);
         let value = self.v_proj.forward(hidden_states);
         check_nan("q_proj", &query);
         check_nan("k_proj", &key);
@@ -662,7 +698,7 @@ impl Attention {
         check_nan("attn_masked", &attn_weights);
 
         // Softmax
-        let attn_weights = attn_weights.softmax(-1);
+        let attn_weights = attn_weights.softmax(-1).to_dtype(value.kind());
         check_nan("attn_softmax", &attn_weights);
 
         // Apply attention to values
@@ -707,23 +743,14 @@ impl MLP {
         prefix: &str,
         device: Device,
     ) -> Option<Self> {
-        let gate_proj = weights
-            .get(&format!("{}.gate_proj.weight", prefix))?
-            .to_device(device)
-            .to_dtype(DType::Float32);
-        let up_proj = weights
-            .get(&format!("{}.up_proj.weight", prefix))?
-            .to_device(device)
-            .to_dtype(DType::Float32);
-        let down_proj = weights
-            .get(&format!("{}.down_proj.weight", prefix))?
-            .to_device(device)
-            .to_dtype(DType::Float32);
+        Self::load(&WeightLoader::new(weights, device, DType::Float32), prefix)
+    }
 
+    fn load(weights: &WeightLoader<'_>, prefix: &str) -> Option<Self> {
         Some(Self {
-            gate_proj: Linear::from_weights(gate_proj),
-            up_proj: Linear::from_weights(up_proj),
-            down_proj: Linear::from_weights(down_proj),
+            gate_proj: weights.linear(&format!("{prefix}.gate_proj.weight"))?,
+            up_proj: weights.linear(&format!("{prefix}.up_proj.weight"))?,
+            down_proj: weights.linear(&format!("{prefix}.down_proj.weight"))?,
         })
     }
 
@@ -780,7 +807,7 @@ impl TransformerLayer {
     pub fn from_weights(
         weights: &HashMap<String, Tensor>,
         prefix: &str,
-        hidden_size: i64,
+        _hidden_size: i64,
         _intermediate_size: i64,
         num_heads: i64,
         num_kv_heads: i64,
@@ -788,26 +815,35 @@ impl TransformerLayer {
         rms_norm_eps: f64,
         device: Device,
     ) -> Option<Self> {
-        let self_attn = Attention::from_weights(
-            weights,
-            &format!("{}.self_attn", prefix),
-            hidden_size,
+        Self::load(
+            &WeightLoader::new(weights, device, DType::Float32),
+            prefix,
             num_heads,
             num_kv_heads,
             head_dim,
-            device,
+            rms_norm_eps,
+        )
+    }
+
+    pub(crate) fn load(
+        weights: &WeightLoader<'_>,
+        prefix: &str,
+        num_heads: i64,
+        num_kv_heads: i64,
+        head_dim: i64,
+        rms_norm_eps: f64,
+    ) -> Option<Self> {
+        let self_attn = Attention::load(
+            weights,
+            &format!("{prefix}.self_attn"),
+            num_heads,
+            num_kv_heads,
+            head_dim,
         )?;
-
-        let mlp = MLP::from_weights(weights, &format!("{}.mlp", prefix), device)?;
-
-        let input_layernorm_weight = weights
-            .get(&format!("{}.input_layernorm.weight", prefix))?
-            .to_device(device)
-            .to_dtype(DType::Float32);
-        let post_attention_layernorm_weight = weights
-            .get(&format!("{}.post_attention_layernorm.weight", prefix))?
-            .to_device(device)
-            .to_dtype(DType::Float32);
+        let mlp = MLP::load(weights, &format!("{prefix}.mlp"))?;
+        let input_layernorm_weight = weights.norm(&format!("{prefix}.input_layernorm.weight"))?;
+        let post_attention_layernorm_weight =
+            weights.norm(&format!("{prefix}.post_attention_layernorm.weight"))?;
 
         Some(Self {
             self_attn,
@@ -925,6 +961,87 @@ pub fn conv1d(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tensor::Precision;
+
+    #[test]
+    fn reduced_precision_preserves_cache_dtype_and_normalizes_in_fp32() {
+        let device = Device::select("cpu").unwrap();
+        let matrix = |rows, cols| {
+            let data: Vec<f32> = (0..rows * cols)
+                .map(|i| (i as f32 * 0.37).sin() * 0.1)
+                .collect();
+            Tensor::from_slice_f32(&data).view(&[rows, cols])
+        };
+        let mut weights = HashMap::new();
+        for (name, rows, cols) in [
+            ("self_attn.q_proj", 16, 16),
+            ("self_attn.k_proj", 8, 16),
+            ("self_attn.v_proj", 8, 16),
+            ("self_attn.o_proj", 16, 16),
+            ("mlp.gate_proj", 32, 16),
+            ("mlp.up_proj", 32, 16),
+            ("mlp.down_proj", 16, 32),
+        ] {
+            weights.insert(format!("test.{name}.weight"), matrix(rows, cols));
+        }
+        for (name, width) in [
+            ("input_layernorm", 16),
+            ("post_attention_layernorm", 16),
+            ("self_attn.q_norm", 4),
+            ("self_attn.k_norm", 4),
+        ] {
+            weights.insert(
+                format!("test.{name}.weight"),
+                Tensor::ones(&[width], DType::Float32, device),
+            );
+        }
+        let rope = RotaryEmbedding::new(4, 32, 10000., device);
+        let input = matrix(17, 16).unsqueeze(0);
+        let mask = Tensor::zeros(&[16, 16], DType::Float32, device)
+            .masked_fill(
+                &Tensor::ones(&[16, 16], DType::Bool, device).triu(1),
+                f64::NEG_INFINITY,
+            )
+            .view(&[1, 1, 16, 16]);
+        let run = |precision: Precision| {
+            precision.check(device).unwrap();
+            let dtype = precision.dtype();
+            let loader = WeightLoader::new(&weights, device, dtype);
+            let layer = TransformerLayer::load(&loader, "test", 4, 2, 4, 1e-6).unwrap();
+            assert_eq!(layer.self_attn.q_proj.weight.kind(), dtype);
+            assert_eq!(
+                layer.self_attn.k_norm.as_ref().unwrap().kind(),
+                DType::Float32
+            );
+            assert_eq!(layer.input_layernorm.weight.kind(), DType::Float32);
+            // Squaring 512 in FP16 would overflow and collapse the result to zero.
+            let large = (Tensor::ones(&[1, 1, 16], DType::Float32, device) * 512.).to_dtype(dtype);
+            let normed = layer.input_layernorm.forward(&large);
+            assert_eq!(normed.kind(), dtype);
+            assert_eq!(normed.to_vec_f32(), vec![1.; 16]);
+
+            let x = input.to_dtype(dtype);
+            let mut cache = KvCache::default();
+            let prompt =
+                layer.forward_with_cache(&x.narrow(1, 0, 16), &rope, Some(&mask), Some(&mut cache));
+            let next = layer.forward_with_cache(&x.narrow(1, 16, 1), &rope, None, Some(&mut cache));
+            assert_eq!(cache.len, 17);
+            let (k, v) = cache.buffers.unwrap();
+            for tensor in [&prompt, &next, &k, &v] {
+                assert_eq!(tensor.kind(), dtype);
+            }
+            Tensor::cat(&[prompt, next], 1).to_vec_f32()
+        };
+        let reference = run(Precision::Fp32);
+        for (precision, atol) in [(Precision::Fp16, 0.002), (Precision::Bf16, 0.015)] {
+            for (actual, expected) in run(precision).iter().zip(&reference) {
+                assert!(
+                    (actual - expected).abs() < atol,
+                    "{precision}: {actual} vs {expected}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn test_snake_activation() {

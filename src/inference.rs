@@ -11,11 +11,11 @@
 
 use crate::config::{Qwen3TTSConfig, TalkerCodePredictorConfig, TalkerConfig};
 use crate::error::{Qwen3TTSError, Result};
-use crate::layers::{KvCache, Linear, RMSNorm, RotaryEmbedding, TransformerLayer};
+use crate::layers::{KvCache, Linear, RMSNorm, RotaryEmbedding, TransformerLayer, WeightLoader};
+use crate::tensor::{DType, Device, Precision, Tensor};
 use crate::vocoder::{load_vocoder_weights, Vocoder, VocoderConfig};
 use std::collections::HashMap;
 use std::path::Path;
-use crate::tensor::{Tensor, Device, DType};
 use tokenizers::Tokenizer;
 
 /// A decoder lives for one generation, never on a shared model. Both transformers
@@ -67,7 +67,7 @@ fn sample(logits: Tensor, temperature: f64, top_k: i64) -> Tensor {
     if temperature <= 0.0 {
         return logits.argmax(-1, false);
     }
-    let mut logits = &logits / temperature;
+    let mut logits = logits.to_dtype(DType::Float32) / temperature;
     if top_k > 0 {
         let k = top_k.min(logits.size()[logits.dim() - 1]);
         let (values, _) = logits.topk(k, -1, true, true);
@@ -83,7 +83,7 @@ fn sample(logits: Tensor, temperature: f64, top_k: i64) -> Tensor {
 fn reference_embeddings(frames: &[Vec<i64>], first: &Tensor, others: &[Tensor]) -> Tensor {
     let n = frames.len() as i64;
     let device = first.device();
-    let mut sum = Tensor::zeros(&[n, first.size()[1]], DType::Float32, device);
+    let mut sum = Tensor::zeros(&[n, first.size()[1]], first.kind(), device);
     for (group, table) in std::iter::once(first).chain(others).enumerate() {
         let ids: Vec<_> = frames
             .iter()
@@ -98,6 +98,7 @@ fn reference_embeddings(frames: &[Vec<i64>], first: &Tensor, others: &[Tensor]) 
                 .collect();
             let mask = Tensor::from_slice_f32(&present)
                 .to_device(device)
+                .to_dtype(first.kind())
                 .unsqueeze(1);
             rows = rows * mask;
         }
@@ -134,12 +135,19 @@ impl CodePredictor {
         config: &TalkerCodePredictorConfig,
         device: Device,
     ) -> Result<Self> {
+        Self::load_prepared(&WeightLoader::new(weights, device, DType::Float32), config)
+    }
+
+    fn load_prepared(
+        weights: &WeightLoader<'_>,
+        config: &TalkerCodePredictorConfig,
+    ) -> Result<Self> {
+        let device = weights.device;
         let hidden_size = config.hidden_size as i64;
         let num_layers = config.num_hidden_layers;
         let num_heads = config.num_attention_heads as i64;
         let num_kv_heads = config.num_key_value_heads as i64;
         let head_dim = config.head_dim as i64;
-        let intermediate_size = config.intermediate_size as i64;
         let rms_norm_eps = config.rms_norm_eps;
         let num_code_groups = config.num_code_groups as i64;
 
@@ -155,7 +163,7 @@ impl CodePredictor {
             let tensor = weights
                 .get(&key)
                 .ok_or_else(|| Qwen3TTSError::ModelLoad(format!("Missing {key}")))?;
-            code_embeddings.push(tensor.to_device(device).to_dtype(DType::Float32));
+            code_embeddings.push(tensor);
         }
         println!(
             "  Loaded {} code_predictor embeddings",
@@ -166,16 +174,13 @@ impl CodePredictor {
         let mut layers = Vec::new();
         for i in 0..num_layers {
             let prefix = format!("talker.code_predictor.model.layers.{}", i);
-            let layer = TransformerLayer::from_weights(
+            let layer = TransformerLayer::load(
                 weights,
                 &prefix,
-                hidden_size,
-                intermediate_size,
                 num_heads,
                 num_kv_heads,
                 head_dim,
                 rms_norm_eps,
-                device,
             )
             .ok_or_else(|| {
                 Qwen3TTSError::ModelLoad(format!("Failed to load code_predictor layer {}", i))
@@ -186,22 +191,18 @@ impl CodePredictor {
 
         // Load final norm
         let norm_weight = weights
-            .get("talker.code_predictor.model.norm.weight")
-            .ok_or_else(|| Qwen3TTSError::ModelLoad("Missing code_predictor norm.weight".into()))?
-            .to_device(device)
-            .to_dtype(DType::Float32);
+            .norm("talker.code_predictor.model.norm.weight")
+            .ok_or_else(|| Qwen3TTSError::ModelLoad("Missing code_predictor norm.weight".into()))?;
         let norm = RMSNorm::from_weights(norm_weight, rms_norm_eps);
 
         // Load LM heads (15 for codes 1-15)
         let mut lm_heads = Vec::new();
         for i in 0..(num_code_groups - 1) {
             let key = format!("talker.code_predictor.lm_head.{}.weight", i);
-            let tensor = weights
-                .get(&key)
+            let head = weights
+                .linear(&key)
                 .ok_or_else(|| Qwen3TTSError::ModelLoad(format!("Missing {key}")))?;
-            lm_heads.push(Linear::from_weights(
-                tensor.to_device(device).to_dtype(DType::Float32),
-            ));
+            lm_heads.push(head);
         }
         println!("  Loaded {} code_predictor LM heads", lm_heads.len());
 
@@ -210,14 +211,7 @@ impl CodePredictor {
             weights.get("talker.code_predictor.small_to_mtp_projection.weight")
         {
             let proj_bias = weights.get("talker.code_predictor.small_to_mtp_projection.bias");
-            let proj = if let Some(bias) = proj_bias {
-                Linear::from_weights_with_bias(
-                    proj_weight.to_device(device).to_dtype(DType::Float32),
-                    bias.to_device(device).to_dtype(DType::Float32),
-                )
-            } else {
-                Linear::from_weights(proj_weight.to_device(device).to_dtype(DType::Float32))
-            };
+            let proj = Linear::from_prepared(proj_weight, proj_bias);
             println!("  Loaded small_to_mtp_projection");
             Some(proj)
         } else {
@@ -311,12 +305,8 @@ impl CodePredictor {
 pub struct TalkerModel {
     /// Text embedding layer [151936, 2048]
     text_embedding: Tensor,
-    /// Text projection FC1 (2048 -> 2048)
-    text_proj_fc1_weight: Tensor,
-    text_proj_fc1_bias: Tensor,
-    /// Text projection FC2 (2048 -> 1024)
-    text_proj_fc2_weight: Tensor,
-    text_proj_fc2_bias: Tensor,
+    text_proj_fc1: Linear,
+    text_proj_fc2: Linear,
     /// Main codec embedding [3072, 1024]
     codec_embedding: Tensor,
     /// Transformer layers (28 layers)
@@ -342,11 +332,19 @@ impl TalkerModel {
         config: &TalkerConfig,
         device: Device,
     ) -> Result<Self> {
+        Self::load_with_precision(weights, config, device, Precision::Fp32)
+    }
+
+    fn load_with_precision(
+        weights: &HashMap<String, Tensor>,
+        config: &TalkerConfig,
+        device: Device,
+        precision: Precision,
+    ) -> Result<Self> {
         let hidden_size = config.hidden_size as i64;
         let num_layers = config.num_hidden_layers;
         let num_heads = config.num_attention_heads as i64;
         let num_kv_heads = config.num_key_value_heads as i64;
-        let intermediate_size = config.intermediate_size as i64;
         let rms_norm_eps = config.rms_norm_eps;
 
         // Calculate head_dim from q_proj weight shape
@@ -363,69 +361,34 @@ impl TalkerModel {
             num_layers, hidden_size, num_heads, num_kv_heads, head_dim
         );
 
-        // Load text embedding [151936, 2048]
-        let text_embedding = weights
-            .get("talker.model.text_embedding.weight")
-            .ok_or_else(|| Qwen3TTSError::ModelLoad("Missing text_embedding.weight".into()))?
-            .to_device(device)
-            .to_dtype(DType::Float32);
-        println!("  Loaded text_embedding: {:?}", text_embedding.size());
-
-        // Load text projection layers (2048 -> 1024)
-        let text_proj_fc1_weight = weights
-            .get("talker.text_projection.linear_fc1.weight")
-            .ok_or_else(|| {
-                Qwen3TTSError::ModelLoad("Missing text_projection.linear_fc1.weight".into())
-            })?
-            .to_device(device)
-            .to_dtype(DType::Float32);
-        let text_proj_fc1_bias = weights
-            .get("talker.text_projection.linear_fc1.bias")
-            .ok_or_else(|| {
-                Qwen3TTSError::ModelLoad("Missing text_projection.linear_fc1.bias".into())
-            })?
-            .to_device(device)
-            .to_dtype(DType::Float32);
-        let text_proj_fc2_weight = weights
-            .get("talker.text_projection.linear_fc2.weight")
-            .ok_or_else(|| {
-                Qwen3TTSError::ModelLoad("Missing text_projection.linear_fc2.weight".into())
-            })?
-            .to_device(device)
-            .to_dtype(DType::Float32);
-        let text_proj_fc2_bias = weights
-            .get("talker.text_projection.linear_fc2.bias")
-            .ok_or_else(|| {
-                Qwen3TTSError::ModelLoad("Missing text_projection.linear_fc2.bias".into())
-            })?
-            .to_device(device)
-            .to_dtype(DType::Float32);
-        println!("  Loaded text_projection layers");
-
-        // Load main codec embedding [3072, 1024]
-        let codec_embedding = weights
-            .get("talker.model.codec_embedding.weight")
-            .ok_or_else(|| {
-                Qwen3TTSError::ModelLoad("Missing talker.model.codec_embedding.weight".into())
-            })?
-            .to_device(device)
-            .to_dtype(DType::Float32);
-        println!("  Loaded codec_embedding: {:?}", codec_embedding.size());
+        let weights = &WeightLoader::new(weights, device, precision.dtype());
+        let required = |key: &str| {
+            weights
+                .get(key)
+                .ok_or_else(|| Qwen3TTSError::ModelLoad(format!("Missing {key}")))
+        };
+        let text_embedding = required("talker.model.text_embedding.weight")?;
+        let text_proj_fc1 = Linear::from_prepared(
+            required("talker.text_projection.linear_fc1.weight")?,
+            Some(required("talker.text_projection.linear_fc1.bias")?),
+        );
+        let text_proj_fc2 = Linear::from_prepared(
+            required("talker.text_projection.linear_fc2.weight")?,
+            Some(required("talker.text_projection.linear_fc2.bias")?),
+        );
+        let codec_embedding = required("talker.model.codec_embedding.weight")?;
 
         // Load transformer layers
         let mut layers = Vec::new();
         for i in 0..num_layers {
             let prefix = format!("talker.model.layers.{}", i);
-            let layer = TransformerLayer::from_weights(
+            let layer = TransformerLayer::load(
                 weights,
                 &prefix,
-                hidden_size,
-                intermediate_size,
                 num_heads,
                 num_kv_heads,
                 head_dim,
                 rms_norm_eps,
-                device,
             )
             .ok_or_else(|| {
                 Qwen3TTSError::ModelLoad(format!("Failed to load transformer layer {}", i))
@@ -436,24 +399,11 @@ impl TalkerModel {
 
         // Load final layer norm
         let norm_weight = weights
-            .get("talker.model.norm.weight")
-            .ok_or_else(|| Qwen3TTSError::ModelLoad("Missing norm.weight".into()))?
-            .to_device(device)
-            .to_dtype(DType::Float32);
+            .norm("talker.model.norm.weight")
+            .ok_or_else(|| Qwen3TTSError::ModelLoad("Missing norm.weight".into()))?;
         let norm = RMSNorm::from_weights(norm_weight, rms_norm_eps);
-        println!("  Loaded final norm");
-
-        // Load codec_head for predicting code 0
-        let codec_head_weight = weights
-            .get("talker.codec_head.weight")
-            .ok_or_else(|| Qwen3TTSError::ModelLoad("Missing talker.codec_head.weight".into()))?
-            .to_device(device)
-            .to_dtype(DType::Float32);
-        let codec_head = Linear::from_weights(codec_head_weight);
-        println!("  Loaded codec_head");
-
-        // Load code predictor sub-transformer
-        let code_predictor = CodePredictor::load(weights, &config.code_predictor_config, device)?;
+        let codec_head = Linear::from_prepared(required("talker.codec_head.weight")?, None);
+        let code_predictor = CodePredictor::load_prepared(weights, &config.code_predictor_config)?;
         println!("  Loaded code_predictor");
 
         // Create rotary embedding
@@ -466,10 +416,8 @@ impl TalkerModel {
 
         Ok(Self {
             text_embedding,
-            text_proj_fc1_weight,
-            text_proj_fc1_bias,
-            text_proj_fc2_weight,
-            text_proj_fc2_bias,
+            text_proj_fc1,
+            text_proj_fc2,
             codec_embedding,
             layers,
             norm,
@@ -487,9 +435,12 @@ impl TalkerModel {
         let embedded = self.text_embedding.index_select(0, &ids); // [N, 2048]
 
         // Text projection: FC1(2048→2048) with GELU, then FC2(2048→1024)
-        let h = embedded.matmul(&self.text_proj_fc1_weight.tr()) + &self.text_proj_fc1_bias;
-        let h = h.gelu();
-        let projected = h.matmul(&self.text_proj_fc2_weight.tr()) + &self.text_proj_fc2_bias;
+        let h = self
+            .text_proj_fc1
+            .forward(&embedded)
+            .gelu()
+            .to_dtype(embedded.kind());
+        let projected = self.text_proj_fc2.forward(&h);
 
         projected.unsqueeze(0) // [1, N, 1024]
     }
@@ -565,7 +516,11 @@ impl TalkerModel {
         let text_content_embed = if num_text_tokens > 0 {
             self.embed_text(text_content_ids) // [1, N, 1024]
         } else {
-            Tensor::zeros(&[1, 0, self.hidden_size], DType::Float32, self.device)
+            Tensor::zeros(
+                &[1, 0, self.hidden_size],
+                self.text_embedding.kind(),
+                self.device,
+            )
         };
 
         // Concatenate text content + tts_eos
@@ -630,7 +585,7 @@ impl TalkerModel {
 
         // Speaker embedding: use provided x-vector directly (reshape to [1, 1, 1024])
         let spk_embed = speaker_embedding
-            .to_dtype(DType::Float32)
+            .to_dtype(self.codec_embedding.kind())
             .to_device(self.device);
         let spk_embed = if spk_embed.dim() == 1 {
             spk_embed.unsqueeze(0).unsqueeze(0) // [1024] → [1, 1, 1024]
@@ -669,7 +624,11 @@ impl TalkerModel {
         let text_content_embed = if num_text_tokens > 0 {
             self.embed_text(text_content_ids)
         } else {
-            Tensor::zeros(&[1, 0, self.hidden_size], DType::Float32, self.device)
+            Tensor::zeros(
+                &[1, 0, self.hidden_size],
+                self.text_embedding.kind(),
+                self.device,
+            )
         };
 
         let text_with_eos = Tensor::cat(&[text_content_embed, tts_eos_embed.shallow_clone()], 1);
@@ -745,7 +704,7 @@ impl TalkerModel {
 
         // Speaker embedding
         let spk_embed = speaker_embedding
-            .to_dtype(DType::Float32)
+            .to_dtype(self.codec_embedding.kind())
             .to_device(self.device);
         let spk_embed = if spk_embed.dim() == 1 {
             spk_embed.unsqueeze(0).unsqueeze(0)
@@ -955,11 +914,23 @@ pub struct TTSInference {
     config: Qwen3TTSConfig,
     /// Device
     device: Device,
+    precision: Precision,
 }
 
 impl TTSInference {
-    /// Create a new TTS inference engine.
+    /// Create an inference engine with the original FP32 computation.
     pub fn new(model_path: &Path, device: Device) -> Result<Self> {
+        Self::new_with_precision(model_path, device, Precision::Fp32)
+    }
+
+    /// Set the Talker and CodePredictor precision. The vocoder and voice
+    /// encoders keep their original precision.
+    pub fn new_with_precision(
+        model_path: &Path,
+        device: Device,
+        precision: Precision,
+    ) -> Result<Self> {
+        precision.check(device)?;
         // Load tokenizer
         let tokenizer_path = model_path.join("tokenizer.json");
         let tokenizer = if tokenizer_path.exists() {
@@ -999,7 +970,8 @@ impl TTSInference {
         println!("Loaded {} weight tensors", weights.len());
 
         // Load the Talker model
-        let talker = TalkerModel::load(&weights, &config.talker_config, device)?;
+        let talker =
+            TalkerModel::load_with_precision(&weights, &config.talker_config, device, precision)?;
 
         // Try to load vocoder
         let vocoder = {
@@ -1043,7 +1015,13 @@ impl TTSInference {
             vocoder,
             config,
             device,
+            precision,
         })
+    }
+
+    /// Precision used for the autoregressive models and their KV caches.
+    pub fn precision(&self) -> Precision {
+        self.precision
     }
 
     /// Whether a real vocoder is available for decoding audio.
@@ -1864,18 +1842,24 @@ mod tests {
         let first = Tensor::from_slice_f32(&[1., 2., 3., 4.]).view(&[2, 2]);
         let second = Tensor::from_slice_f32(&[10., 20., 30., 40.]).view(&[2, 2]);
         let frames = [vec![1, 0], vec![0, 1], vec![1], vec![]];
-        let reference = reference_embeddings(&frames, &first, &[second]);
-        assert_eq!(reference.size(), [1, 4, 2]);
-        assert_eq!(reference.to_vec_f32(), [13., 24., 31., 42., 3., 4., 0., 0.]);
+        for dtype in [DType::Float32, DType::Float16, DType::BFloat16] {
+            let reference =
+                reference_embeddings(&frames, &first.to_dtype(dtype), &[second.to_dtype(dtype)]);
+            assert_eq!(reference.kind(), dtype);
+            assert_eq!(reference.size(), [1, 4, 2]);
+            assert_eq!(reference.to_vec_f32(), [13., 24., 31., 42., 3., 4., 0., 0.]);
+        }
     }
 
     #[test]
     fn sampling_keeps_one_id_per_row() {
         let logits = Tensor::from_slice_f32(&[2., 1., 0., 3.]).view(&[2, 2]);
-        for (temperature, top_k) in [(0., 0), (0.9, 1)] {
-            let ids = sample(logits.shallow_clone(), temperature, top_k);
-            assert_eq!(ids.size(), [2]);
-            assert_eq!(ids.to_vec_i64(), [0, 1]);
+        for dtype in [DType::Float32, DType::Float16, DType::BFloat16] {
+            for (temperature, top_k) in [(0., 0), (0.9, 1)] {
+                let ids = sample(logits.to_dtype(dtype), temperature, top_k);
+                assert_eq!(ids.size(), [2]);
+                assert_eq!(ids.to_vec_i64(), [0, 1]);
+            }
         }
     }
 }

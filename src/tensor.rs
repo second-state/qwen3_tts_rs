@@ -3,15 +3,102 @@
 
 //! Unified tensor abstraction over tch (libtorch) and MLX backends.
 //!
-//! This module provides `Tensor`, `Device`, and `DType` types that work
+//! This module provides `Tensor`, `Device`, `Precision` and `DType` types that work
 //! identically regardless of which backend feature is enabled. All neural
 //! network modules use these types instead of importing `tch` directly.
 
 use std::path::Path;
 
 // ---------------------------------------------------------------------------
-// DType — data type abstraction
+// Precision and tensor element types
 // ---------------------------------------------------------------------------
+
+/// Precision for Talker and CodePredictor matrix operations, embeddings and KV caches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum Precision {
+    /// Full precision, compatible with the original inference engine.
+    #[default]
+    Fp32,
+    /// IEEE half precision.
+    Fp16,
+    /// Brain floating point, matching Qwen3's BF16 checkpoints.
+    Bf16,
+}
+
+impl Precision {
+    pub(crate) fn dtype(self) -> DType {
+        match self {
+            Self::Fp32 => DType::Float32,
+            Self::Fp16 => DType::Float16,
+            Self::Bf16 => DType::BFloat16,
+        }
+    }
+
+    /// Probe the selected device before allocating the model. A device can
+    /// support storing half tensors without supporting half matrix products.
+    pub(crate) fn check(self, device: Device) -> crate::error::Result<()> {
+        #[cfg(feature = "mlx")]
+        device
+            .init_mlx()
+            .map_err(|e| crate::error::Qwen3TTSError::Unsupported(e.to_string()))?;
+        if self == Self::Fp32 {
+            return Ok(());
+        }
+        let dtype = self.dtype();
+        let unsupported = |detail: &str| {
+            crate::error::Qwen3TTSError::Unsupported(format!(
+                "Cannot run {self} matrix multiplication on {device}: {detail}. Try --precision fp32."
+            ))
+        };
+        #[cfg(feature = "tch-backend")]
+        {
+            let probe = || -> tch::Result<f64> {
+                let x = tch::Tensor::f_ones([2, 16, 16], (dtype.into(), device.into()))?;
+                let y = x.f_bmm(&x)?;
+                y.f_double_value(&[0, 0, 0])
+            };
+            let value = probe().map_err(|e| unsupported(&e.to_string()))?;
+            if value != 16.0 {
+                return Err(unsupported("unexpected result"));
+            }
+        }
+        #[cfg(feature = "mlx")]
+        {
+            use crate::backend::mlx::{array::MlxArray, ffi, stream};
+            let shape = [2, 16, 16];
+            let mut x = MlxArray::empty();
+            let mut y = MlxArray::empty();
+            let stream = stream::default_stream();
+            // SAFETY: Both arrays, shape and stream stay alive through evaluation.
+            // Short-circuit on errors before using each output handle.
+            let ok = unsafe {
+                ffi::mlx_ones(
+                    &mut x.ptr,
+                    shape.as_ptr(),
+                    shape.len(),
+                    dtype.into(),
+                    stream,
+                ) == 0
+                    && ffi::mlx_matmul(&mut y.ptr, x.ptr, x.ptr, stream) == 0
+                    && ffi::mlx_array_eval(y.ptr) == 0
+            };
+            if !ok || y.dtype() != dtype.into() {
+                return Err(unsupported("MLX rejected the requested dtype"));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Display for Precision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Fp32 => "fp32",
+            Self::Fp16 => "fp16",
+            Self::Bf16 => "bf16",
+        })
+    }
+}
 
 /// Tensor element data type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,22 +250,33 @@ impl Device {
     /// Resolve a CLI device and initialize the process-wide MLX stream.
     #[cfg(feature = "mlx")]
     pub fn select(name: &str) -> anyhow::Result<Self> {
+        let device = match name {
+            "cpu" => Self::Cpu,
+            "auto" if !crate::backend::mlx::stream::metal_available() => Self::Cpu,
+            "auto" | "metal" | "gpu" => Self::gpu(),
+            _ => anyhow::bail!("Expected auto, cpu or metal, got {name}"),
+        };
+        device.init_mlx()?;
+        Ok(device)
+    }
+
+    #[cfg(feature = "mlx")]
+    fn init_mlx(self) -> anyhow::Result<()> {
         use crate::backend::mlx::stream;
-        let gpu = match name {
-            "cpu" => false,
-            "auto" => stream::metal_available(),
-            "metal" | "gpu" => {
+        let gpu = match self {
+            Self::Cpu => false,
+            Self::Gpu(0) => {
                 anyhow::ensure!(stream::metal_available(), "Metal GPU unavailable");
                 true
             }
-            _ => anyhow::bail!("Expected auto, cpu or metal, got {name}"),
+            Self::Gpu(index) => anyhow::bail!("Metal GPU {index} unavailable"),
         };
         stream::init_mlx(gpu);
         anyhow::ensure!(
             stream::using_gpu() == gpu,
             "MLX already initialized on another device"
         );
-        Ok(if gpu { Self::gpu() } else { Self::Cpu })
+        Ok(())
     }
 }
 
@@ -675,6 +773,14 @@ impl Tensor {
 
     pub fn to_device(&self, device: Device) -> Self {
         Tensor::from_tch(self.inner.to_device(tch::Device::from(device)))
+    }
+
+    /// Convert directly to the target dtype during transfer.
+    pub(crate) fn to_device_dtype(&self, device: Device, dtype: DType) -> Self {
+        Tensor::from_tch(
+            self.inner
+                .to_device_(device.into(), dtype.into(), false, false),
+        )
     }
 
     pub fn kind(&self) -> DType {
@@ -1368,6 +1474,10 @@ impl Tensor {
     pub fn to_device(&self, _device: Device) -> Self {
         // MLX unified memory: arrays are accessible from any device.
         self.clone()
+    }
+
+    pub(crate) fn to_device_dtype(&self, _device: Device, dtype: DType) -> Self {
+        self.to_dtype(dtype)
     }
 
     pub fn kind(&self) -> DType {
