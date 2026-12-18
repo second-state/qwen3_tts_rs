@@ -13,6 +13,8 @@ use rubato::{FftFixedIn, Resampler};
 use std::io::Cursor;
 use url::Url;
 
+pub mod analysis;
+
 /// Supported audio input types.
 #[derive(Debug, Clone)]
 pub enum AudioInput {

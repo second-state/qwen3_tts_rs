@@ -614,6 +614,37 @@ For equal-length performance measurements, omit `--text` and use `--frames 24`
 with the default long prompt. For peak process memory, run each precision in
 a separate process with `--precision` and `/usr/bin/time -v` on Linux.
 
+### INT8 speech regression checks
+
+[Generate `tokenizer.json`](#download-models-and-generate-tokenizer) for the
+model first. The fallback using only `vocab.json` and `merges.txt` can silently
+discard Mandarin. Before each synthesis pass, the example checks that every
+prompt and nonempty instruction produces tokens. A failed check leaves the
+previous report intact, even without `--strict`.
+
+```bash
+OMP_WAIT_POLICY=PASSIVE cargo run --release --example quality -- \
+  models/Qwen3-TTS-12Hz-1.7B-CustomVoice --threads 4
+```
+
+Open `target/audio-quality/index.html` to compare greedy FP32 and INT8 WAVs
+side by side. Check Vivian's question and longer story for missing or repeated
+words, the pronunciation of 櫃檯 (guì tái), the pause before the turn
+and the final question. Check Serena's time
+and floor numbers and Ryan's shift from quiet to excited speech.
+Use `--output-dir` to retain separate runs.
+
+`metrics.json` includes the prompts, sample count, duration, RMS, internal
+silence and approximate pitch statistics. The vocoder clamps audio to
+[-1, 1], so `clipped` counts samples at either endpoint as possible clipping.
+Pitch estimates can miss unvoiced speech or jump an octave. Listen to both
+clips to assess pronunciation and delivery.
+
+The previous report and its WAVs stay intact if synthesis fails, including
+silent, invalid or frame-limited output. With `--strict`, possible clipping
+or changes over 25% in sample count, 6 dB in level or 400 ms in longest
+pause fail the run after the complete new report is written.
+
 ### CPU precision measurements
 
 On an Intel Core i7-10700 with libtorch 2.7.1 CPU, INT8 reduced mean synthesis
