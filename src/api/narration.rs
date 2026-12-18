@@ -303,7 +303,16 @@ fn reference_reader(mut wav: impl Read) -> anyhow::Result<hound::WavReader<impl 
                 );
                 header.extend_from_slice(&chunk);
                 header.resize(20 + size as usize, 0);
-                wav.read_exact(&mut header[20..])?;
+                let fmt = &mut header[20..];
+                wav.read_exact(fmt)?;
+                // Hound truncates block_align / channels when computing the
+                // sample width, which can inflate the decoded duration.
+                let channels = u16::from_le_bytes([fmt[2], fmt[3]]);
+                let block_align = u16::from_le_bytes([fmt[12], fmt[13]]);
+                ensure!(
+                    channels > 0 && block_align > 0 && block_align.is_multiple_of(channels),
+                    "Invalid WAV block alignment"
+                );
             }
             b"data" => {
                 header.extend_from_slice(&chunk);
@@ -1003,6 +1012,39 @@ mod tests {
         let err = reference_metrics(&mut reader).unwrap_err();
         assert!(err.to_string().contains("30 seconds"));
         assert_eq!(reader.position(), 44);
+    }
+
+    #[test]
+    fn rejects_stereo_block_alignment_with_a_partial_channel() {
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 24000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        // 48,004 bytes leave a partial five-byte frame. Even 60,000 bytes
+        // (a multiple of both four and five) cannot make that layout valid.
+        for frames in [12001, 15000] {
+            let mut wav = io::Cursor::new(Vec::new());
+            let mut writer = hound::WavWriter::new(&mut wav, spec).unwrap();
+            for i in 0..frames {
+                let sample = (12000. * (std::f32::consts::TAU * i as f32 / 120.).sin()) as i16;
+                writer.write_sample(sample).unwrap();
+                writer.write_sample(sample).unwrap();
+            }
+            writer.finalize().unwrap();
+            let mut bytes = wav.into_inner();
+            let valid = reference_metrics(bytes.as_slice()).unwrap();
+            assert_eq!(valid.seconds, frames as f64 / 24000.);
+
+            // Keep the byte rate consistent with the malformed block size.
+            bytes[28..32].copy_from_slice(&120000u32.to_le_bytes());
+            bytes[32..34].copy_from_slice(&5u16.to_le_bytes());
+            let mut reader = io::Cursor::new(bytes);
+            let err = reference_metrics(&mut reader).unwrap_err();
+            assert!(err.to_string().contains("Invalid prosody_reference WAV"));
+            assert!(reader.position() <= 44);
+        }
     }
 
     #[test]
