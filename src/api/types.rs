@@ -37,6 +37,10 @@ pub struct SpeechRequest {
     #[serde(default)]
     pub stream: bool,
 
+    /// Emit PCM every N generated frames (1 to 64) for preset SSE speech.
+    #[serde(default)]
+    pub stream_frames: Option<usize>,
+
     /// Language (default: "english"). Supports: english, chinese, japanese, korean, auto.
     #[serde(default)]
     pub language: Option<String>,

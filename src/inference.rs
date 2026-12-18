@@ -20,6 +20,7 @@ use tokenizers::Tokenizer;
 
 mod penalty;
 mod profile;
+mod stream;
 use penalty::RepetitionPenalty;
 pub use profile::InferenceProfile;
 use profile::{Profiler, Stage, Trace};
@@ -967,6 +968,9 @@ impl TalkerModel {
             input = &sum + tts_pad_embed;
             trace.mark(Stage::FrameComplete, &[&input, &frame]);
             all_codes.push(frame);
+            if !trace.on_frame(&all_codes) {
+                break;
+            }
 
             if step % 10 == 0 {
                 println!("  Generated {} code frames", step + 1);
@@ -1400,6 +1404,43 @@ impl TTSInference {
         top_k: i64,
         max_codes: i64,
     ) -> Result<(Vec<f32>, u32)> {
+        let codes = self.instructed_codes(
+            text,
+            speaker,
+            language,
+            instruct,
+            Sampling { temperature, top_k },
+            max_codes,
+            &mut (),
+        )?;
+        println!("Generated {} code frames", codes.len());
+
+        // Decode with vocoder
+        let sample_rate = 24000u32;
+        let waveform = self
+            .decode_codes_to_audio(&codes, &[])
+            .unwrap_or_else(|| vec![0.0; sample_rate as usize * 2]);
+
+        println!(
+            "Generated {} samples ({:.2} seconds)",
+            waveform.len(),
+            waveform.len() as f64 / sample_rate as f64
+        );
+
+        Ok((waveform, sample_rate))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn instructed_codes(
+        &self,
+        text: &str,
+        speaker: &str,
+        language: &str,
+        instruct: &str,
+        sampling: Sampling,
+        max_codes: i64,
+        trace: &mut impl Trace,
+    ) -> Result<Vec<Tensor>> {
         // Get speaker ID
         let speaker_id = self
             .config
@@ -1511,34 +1552,14 @@ impl TTSInference {
         // Pre-compute tts_pad embedding
         let tts_pad_embed = self.talker.embed_text(&[tts_pad_id]);
 
-        // Generate codes
-        println!(
-            "Generating audio codes (temp={}, top_k={}, max={})...",
-            temperature, top_k, max_codes
-        );
-        let codes = self.talker.generate_codes_traced(
+        Ok(self.talker.generate_codes_traced(
             &input_embeddings,
             max_codes,
-            Sampling { temperature, top_k },
+            sampling,
             codec_eos_id,
             &tts_pad_embed,
-            &mut (),
-        );
-        println!("Generated {} code frames", codes.len());
-
-        // Decode with vocoder
-        let sample_rate = 24000u32;
-        let waveform = self
-            .decode_codes_to_audio(&codes, &[])
-            .unwrap_or_else(|| vec![0.0; sample_rate as usize * 2]);
-
-        println!(
-            "Generated {} samples ({:.2} seconds)",
-            waveform.len(),
-            waveform.len() as f64 / sample_rate as f64
-        );
-
-        Ok((waveform, sample_rate))
+            trace,
+        ))
     }
 
     /// Get a reference to the loaded model weights.

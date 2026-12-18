@@ -267,6 +267,7 @@ api_server [--device DEVICE] [--precision PRECISION] <model_path> [--host 127.0.
 | `response_format` | string | `"wav"` | `"wav"`, `"pcm"`, `"mp3"`, `"flac"`, `"ogg"`, or `"opus"` |
 | `speed` | float | 1.0 | Speed multiplier (0.25–4.0) |
 | `stream` | bool | false | Enable SSE streaming (requires `"pcm"`) |
+| `stream_frames` | integer | omitted | Emit PCM every 1–64 codec frames during preset speech generation |
 | `language` | string | `"english"` | `english`, `chinese`, `japanese`, `korean`, `auto` |
 | `instructions` | string | — | Overall style direction (1.7B CustomVoice only) |
 | `expressive` | bool | false | Add a delivery cue to each sentence (1.7B CustomVoice only) |
@@ -314,6 +315,34 @@ model or an `audio_sample` request. Voice cloning and 0.6B preset voices can use
 data: {"type":"speech.audio.delta","delta":"<base64 PCM>"}
 data: {"type":"speech.audio.done"}
 ```
+
+By default the server emits one event per text chunk. For earlier audio,
+set `stream_frames` to 4 to start with up to 320 ms of audio per event.
+
+```bash
+curl -N http://localhost:8080/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"input":"清晨，整座城市還在睡夢中，巷口的麵包店已經亮起了燈。","voice":"vivian","language":"chinese","stream":true,"response_format":"pcm","stream_frames":4}'
+```
+
+Decode each delta separately and append the signed 16-bit little-endian
+24 kHz mono samples in order. Each codec frame yields 1,920 samples.
+The last event of each utterance may be shorter. Smaller batches trade
+throughput for earlier delivery. Actual latency depends on inference speed
+and the first few frames can be quiet.
+
+Frame streaming requires a vocoder, a preset voice, `speed: 1` and no
+pause trimming. The server resolves voice aliases and returns HTTP 400
+before opening the stream if the loaded model lacks the requested preset.
+Set `max_pause_ms: 0` with `expressive: true`. Instructions
+are supported. Disconnecting stops generation at the next batch. If a
+stalled client fills the eight-batch queue, the stream ends with an error.
+Omit `stream_frames` to use cloning, speed changes or pause trimming.
+
+Rust callers can use `TTSInference::stream_with_instruct` with a callback
+that returns false to cancel. To compare greedy streamed and offline audio
+and print time to first PCM with the local 1.7B model, run
+`cargo test --release --test incremental -- --ignored --nocapture`.
 
 **Voice cloning via API:**
 

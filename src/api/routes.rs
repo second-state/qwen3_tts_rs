@@ -84,14 +84,16 @@ pub async fn speech(
             "Streaming requires response_format \"pcm\"",
         ));
     }
+    validate_incremental(&req)?;
     let streaming = req.stream;
+    let frames = req.stream_frames;
     let speed = req.speed;
     let (speech, chunks) = tokio::task::spawn_blocking(move || Speech::prepare(state, req))
         .await
         .map_err(|e| ApiError::internal(format!("Task join error: {e}")))??;
 
     if streaming {
-        speech_stream(speech, chunks, speed).await
+        speech_stream(speech, chunks, speed, frames).await
     } else {
         speech_full(speech, chunks, speed, &format).await
     }
@@ -123,47 +125,89 @@ async fn speech_full(
     Ok(([(header::CONTENT_TYPE, content_type)], encoded).into_response())
 }
 
+fn validate_incremental(req: &SpeechRequest) -> Result<(), ApiError> {
+    let Some(n) = req.stream_frames else {
+        return Ok(());
+    };
+    if !req.stream || !(1..=64).contains(&n) {
+        return Err(ApiError::bad_request(
+            "stream_frames requires stream=true and a batch size of 1 to 64",
+        ));
+    }
+    if req.audio_sample.is_some() || req.speed != 1.0 {
+        return Err(ApiError::bad_request(
+            "stream_frames requires a preset voice and speed=1",
+        ));
+    }
+    if req
+        .prosody
+        .max_pause_ms
+        .unwrap_or(if req.prosody.expressive { 350 } else { 0 })
+        != 0
+    {
+        return Err(ApiError::bad_request(
+            "Set max_pause_ms=0 when using stream_frames",
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn frame_streaming_rejects_incompatible_options() {
+    use serde_json::json;
+    let valid = json!({"input":"Hello", "stream":true, "response_format":"pcm", "stream_frames":4});
+    for (key, value) in [
+        ("stream", json!(false)),
+        ("stream_frames", json!(0)),
+        ("stream_frames", json!(65)),
+        ("speed", json!(1.5)),
+        ("audio_sample", json!("audio")),
+        ("max_pause_ms", json!(25)),
+        ("expressive", json!(true)),
+    ] {
+        let mut req = valid.clone();
+        req[key] = value;
+        assert!(validate_incremental(&serde_json::from_value(req).unwrap()).is_err());
+    }
+    let mut req: SpeechRequest = serde_json::from_value(valid).unwrap();
+    assert!(validate_incremental(&req).is_ok());
+    req.prosody.expressive = true;
+    req.prosody.max_pause_ms = Some(0);
+    assert!(validate_incremental(&req).is_ok());
+}
+
 /// Streaming speech generation — returns SSE with base64 PCM chunks.
 async fn speech_stream(
     speech: Speech,
     chunks: Vec<Utterance>,
     speed: f32,
+    frames: Option<usize>,
 ) -> Result<Response, ApiError> {
     let speech = Arc::new(speech);
     let stream = async_stream::stream! {
         for chunk in chunks {
             let speech = speech.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                let (waveform, _) = speech.generate(chunk)?;
-                Ok::<_, ApiError>(samples_to_pcm_bytes(&apply_speed(&waveform, speed)))
-            })
-            .await;
-
-            match result {
-                Ok(Ok(pcm_bytes)) => {
-                    let b64 = BASE64_STANDARD.encode(&pcm_bytes);
-                    let delta = SseAudioDelta {
-                        event_type: "speech.audio.delta",
-                        delta: b64,
-                    };
-                    let data = serde_json::to_string(&delta).unwrap_or_default();
-                    yield Ok::<_, Infallible>(Event::default().data(data));
-                }
-                Ok(Err(e)) => {
-                    let err_event = SseError {
-                        event_type: "error",
-                        error: e.message,
-                    };
-                    let data = serde_json::to_string(&err_event).unwrap_or_default();
-                    yield Ok(Event::default().data(data));
-                }
-                Err(e) => {
-                    let err_event = SseError {
-                        event_type: "error",
-                        error: format!("Task join error: {}", e),
-                    };
-                    let data = serde_json::to_string(&err_event).unwrap_or_default();
-                    yield Ok(Event::default().data(data));
+            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            let worker = tokio::task::spawn_blocking(move || {
+                speech.send_pcm(chunk, frames, speed, tx)
+            });
+            while let Some(pcm_bytes) = rx.recv().await {
+                let delta = SseAudioDelta {
+                    event_type: "speech.audio.delta",
+                    delta: BASE64_STANDARD.encode(pcm_bytes),
+                };
+                let data = serde_json::to_string(&delta).unwrap_or_default();
+                yield Ok::<_, Infallible>(Event::default().data(data));
+            }
+            let result = worker.await
+                .map_err(|e| ApiError::internal(format!("Task join error: {e}")))
+                .and_then(|result| result);
+            if let Err(e) = result {
+                let err_event = SseError { event_type: "error", error: e.message };
+                let data = serde_json::to_string(&err_event).unwrap_or_default();
+                yield Ok(Event::default().data(data));
+                if frames.is_some() {
+                    return;
                 }
             }
         }
@@ -265,6 +309,12 @@ impl Speech {
             let models = state
                 .lock()
                 .map_err(|e| ApiError::internal(e.to_string()))?;
+            if req.stream_frames.is_some() {
+                models
+                    .inference
+                    .validate_stream(map_voice(&req.voice))
+                    .map_err(|e| ApiError::bad_request(e.to_string()))?;
+            }
             req.prosody
                 .validate(
                     models.inference.config(),
@@ -290,6 +340,43 @@ impl Speech {
             clone_data,
         };
         Ok((speech, chunks))
+    }
+
+    fn send_pcm(
+        &self,
+        chunk: Utterance,
+        frames: Option<usize>,
+        speed: f32,
+        tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> Result<(), ApiError> {
+        let Some(batch) = frames else {
+            let (waveform, _) = self.generate(chunk)?;
+            let _ = tx.try_send(samples_to_pcm_bytes(&apply_speed(&waveform, speed)));
+            return Ok(());
+        };
+        let models = self
+            .state
+            .lock()
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        if tx.is_closed() {
+            return Ok(());
+        }
+        // Never wait on a stalled client while holding the model lock.
+        let finished = models.inference.stream_with_instruct(
+            &chunk.text,
+            &self.voice,
+            &self.language,
+            &chunk.instruction,
+            0.9,
+            50,
+            2048,
+            batch,
+            |pcm| tx.try_send(samples_to_pcm_bytes(pcm)).is_ok(),
+        )?;
+        if !finished && !tx.is_closed() {
+            return Err(ApiError::internal("PCM stream consumer fell behind"));
+        }
+        Ok(())
     }
 
     fn generate(&self, chunk: Utterance) -> Result<(Vec<f32>, u32), ApiError> {
