@@ -31,13 +31,41 @@ impl Quantizer {
     }
 
     pub(super) fn quantize(&self, source: &Tensor) -> Int8Weight {
-        let (rows, cols) = source
-            .as_tch()
-            .size2()
-            .expect("linear weights must be matrices");
-        let (rows, cols) = (rows as usize, cols as usize);
-        let mut values = vec![0i8; rows * cols];
-        let mut factors = vec![0f32; rows];
+        self.quantize_group(&[source])
+    }
+
+    // Fill one allocation in projection order, with no full-size FP32 or
+    // checkpoint-dtype concatenation during loading.
+    pub(super) fn quantize_group(&self, sources: &[&Tensor]) -> Int8Weight {
+        let cols = sources[0].size()[1] as usize;
+        let rows: usize = sources.iter().map(|w| w.size()[0] as usize).sum();
+        let mut packed = Int8Weight {
+            values: vec![0; rows * cols],
+            scales: vec![0.; rows],
+            cols,
+            workers: self.clone(),
+        };
+        let mut offset = 0;
+        for source in sources {
+            let (rows, width) = source
+                .as_tch()
+                .size2()
+                .expect("linear weights must be matrices");
+            assert_eq!(width as usize, cols);
+            let rows = rows as usize;
+            Self::quantize_into(
+                source,
+                cols,
+                &mut packed.values[offset * cols..],
+                &mut packed.scales[offset..offset + rows],
+            );
+            offset += rows;
+        }
+        packed
+    }
+
+    fn quantize_into(source: &Tensor, cols: usize, values: &mut [i8], factors: &mut [f32]) {
+        let rows = factors.len();
         let block = tile_rows(cols);
         for start in (0..rows).step_by(block) {
             let len = block.min(rows - start);
@@ -53,12 +81,6 @@ impl Quantizer {
                 .to_kind(Kind::Int8);
             q.copy_data(&mut values[start * cols..], len * cols);
             scales.copy_data(&mut factors[start..], len);
-        }
-        Int8Weight {
-            values,
-            scales: factors,
-            cols,
-            workers: self.clone(),
         }
     }
 }
@@ -78,15 +100,27 @@ impl Int8Weight {
         let rows = self.scales.len();
         *width = rows as i64;
         let tokens = input.numel() as usize / self.cols;
-        // For prompt prefill, reuse each FP32 tile across all input tokens.
+        // Reuse a 4 MiB FP32 tile across the prompt. Conversion at load
+        // time has several simultaneous temporaries and uses half this size.
         if tokens > 2 {
             let parts: Vec<_> = self
                 .values
-                .chunks(tile_rows(self.cols) * self.cols)
+                .chunks(2 * tile_rows(self.cols) * self.cols)
                 .map(|tile| {
-                    let w = Torch::from_slice(tile)
-                        .view([-1, self.cols as i64])
-                        .to_kind(Kind::Float);
+                    // SAFETY: tile is a whole number of contiguous INT8 rows.
+                    // CPU conversion reads synchronously, creates independent
+                    // FP32 storage and drops the borrowed view before returning.
+                    let shape = [(tile.len() / self.cols) as i64, self.cols as i64];
+                    let w = unsafe {
+                        Torch::from_blob(
+                            tile.as_ptr().cast(),
+                            &shape,
+                            &[],
+                            Kind::Int8,
+                            tch::Device::Cpu,
+                        )
+                    }
+                    .to_kind(Kind::Float);
                     input.as_tch().matmul(&w.tr())
                 })
                 .collect();
@@ -96,47 +130,75 @@ impl Int8Weight {
         // Decode normally has one token. The predictor starts with two.
         let x = input.contiguous().to_vec_f32();
         let mut output = vec![0.; tokens * rows];
-        for (x, y) in x.chunks_exact(self.cols).zip(output.chunks_mut(rows)) {
-            let project = |offset: usize, dst: &mut [f32]| {
-                let weights = &self.values[offset * self.cols..];
-                let scales = &self.scales[offset..];
-                for ((out, row), scale) in dst
-                    .iter_mut()
-                    .zip(weights.chunks_exact(self.cols))
-                    .zip(scales)
-                {
-                    *out = dot(row, x) * scale;
-                }
-            };
-            if let Some(pool) = &self.workers.0 {
-                const BLOCK: usize = 128;
-                pool.install(|| {
-                    y.par_chunks_mut(BLOCK)
-                        .enumerate()
-                        .for_each(|(i, chunk)| project(i * BLOCK, chunk));
-                });
-            } else {
-                project(0, y);
+        if tokens == 0 {
+            return Tensor::from_slice_f32(&output).view(&shape);
+        }
+        let (first, second) = output.split_at_mut(rows);
+        let (x0, x1) = x.split_at(self.cols);
+        let project = |offset: usize, dst: &mut [f32], other: &mut [f32]| {
+            let weights = &self.values[offset * self.cols..];
+            let scales = &self.scales[offset..];
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                // SAFETY: Both target features were checked on the current CPU.
+                return unsafe { project_avx2(weights, scales, x0, x1, dst, other) };
             }
+            project_rows::<false>(weights, scales, x0, x1, dst, other);
+        };
+        if let Some(pool) = &self.workers.0 {
+            const BLOCK: usize = 128;
+            pool.install(|| {
+                let chunks = first.par_chunks_mut(BLOCK).enumerate();
+                if second.is_empty() {
+                    chunks.for_each(|(i, chunk)| project(i * BLOCK, chunk, &mut []));
+                } else {
+                    chunks
+                        .zip(second.par_chunks_mut(BLOCK))
+                        .for_each(|((i, chunk), other)| project(i * BLOCK, chunk, other));
+                }
+            });
+        } else {
+            project(0, first, second);
         }
         Tensor::from_slice_f32(&output).view(&shape)
     }
 }
 
-#[inline]
-fn dot(w: &[i8], x: &[f32]) -> f32 {
-    #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-        // SAFETY: Both target features were checked on the current CPU.
-        return unsafe { dot_avx2(w, x) };
-    }
-    dot_blocks::<false>(w, x)
-}
-
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn dot_avx2(w: &[i8], x: &[f32]) -> f32 {
-    dot_blocks::<true>(w, x)
+unsafe fn project_avx2(
+    weights: &[i8],
+    scales: &[f32],
+    x0: &[f32],
+    x1: &[f32],
+    dst: &mut [f32],
+    other: &mut [f32],
+) {
+    project_rows::<true>(weights, scales, x0, x1, dst, other)
+}
+
+#[inline(always)]
+fn project_rows<const FMA: bool>(
+    weights: &[i8],
+    scales: &[f32],
+    x0: &[f32],
+    x1: &[f32],
+    dst: &mut [f32],
+    other: &mut [f32],
+) {
+    for (i, ((out, row), scale)) in dst
+        .iter_mut()
+        .zip(weights.chunks_exact(x0.len()))
+        .zip(scales)
+        .enumerate()
+    {
+        *out = dot_blocks::<FMA>(row, x0) * scale;
+        if !other.is_empty() {
+            other[i] = dot_blocks::<FMA>(row, x1) * scale;
+        }
+    }
 }
 
 // Independent accumulators let the compiler vectorize the conversion and
@@ -184,11 +246,29 @@ mod tests {
     }
 
     #[test]
+    fn packed_projections_preserve_unequal_widths_and_scales() {
+        let q = Quantizer::new(2).unwrap();
+        let a = Tensor::from_slice_f32(&[127., 0., 0., -254.]).view(&[2, 2]);
+        let b = Tensor::from_slice_f32(&[0., 63.5]).view(&[1, 2]);
+        let weights = q.quantize_group(&[&a, &b]);
+        assert_eq!(weights.scales, [1., 2., 0.5]);
+        for n in 1..=3 {
+            let x =
+                Tensor::from_slice_f32(&[1., 2., 3., 4., 5., 6.][..n * 2]).view(&[1, n as i64, 2]);
+            let expected = Tensor::cat(
+                &[q.quantize(&a).forward(&x), q.quantize(&b).forward(&x)],
+                -1,
+            );
+            assert_eq!(weights.forward(&x).to_vec_f32(), expected.to_vec_f32());
+        }
+    }
+
+    #[test]
     fn decode_and_prefill_match_dequantized_weights_including_partial_tiles() {
         // Cover non-vector-aligned widths, a partial parallel block, and a
         // final prefill tile containing a single channel.
         let cols = 1057;
-        let rows = tile_rows(cols) + 1;
+        let rows = 2 * tile_rows(cols) + 1;
         let values: Vec<_> = (0..rows * cols).map(|i| (i as f32 * 0.001).sin()).collect();
         let source = Tensor::from_slice_f32(&values)
             .view(&[rows as i64, cols as i64])
@@ -215,13 +295,13 @@ mod tests {
     }
 
     #[test]
-    fn portable_and_detected_dot_products_handle_tails() {
+    fn portable_and_fused_dot_products_handle_tails() {
         for len in [1, 31, 32, 33, 128, 3072] {
             let w: Vec<i8> = (0..len).map(|i| (i % 251 - 125) as i8).collect();
             let x: Vec<_> = (0..len).map(|i| (i % 17) as f32 / 16.).collect();
             let expected: f32 = w.iter().zip(&x).map(|(&w, &x)| w as f32 * x).sum();
             assert_eq!(dot_blocks::<false>(&w, &x), expected);
-            assert_eq!(dot(&w, &x), expected);
+            assert_eq!(dot_blocks::<true>(&w, &x), expected);
         }
     }
 }

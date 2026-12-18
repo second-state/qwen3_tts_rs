@@ -141,8 +141,9 @@ biases, accumulation and KV caches use FP32. The vocoder and voice encoders
 keep their usual precision.
 
 Single-token decoding and the two-token predictor prompt read INT8 weights
-directly. Longer prompts convert small blocks of weights to FP32 for matrix
-multiplication. The CPU decoder uses AVX2 and FMA when available on x86-64
+directly. Q/K/V and gate/up projections share a dispatch. Longer prompts
+convert borrowed INT8 rows directly into FP32 tiles of about 4 MiB each for
+matrix multiplication. The CPU decoder uses AVX2 and FMA when available on x86-64
 and a portable implementation elsewhere. It takes its worker count from
 libtorch when loading the model. Compare audio and speed on your own CPU.
 
@@ -658,6 +659,12 @@ process. Each timed synthesis produced 1.92 s of audio.
 |-----------|-----:|------------------:|---------------:|----:|---------:|
 | FP32 | 3.216 s | 794 ms | 9.219 s | 4.801 | 12.19 GiB |
 | INT8 | 3.600 s | 858 ms | 4.097 s | 2.134 | 7.31 GiB |
+
+A follow-up measurement on the same CPU with the same settings compared
+INT8 before and after projection packing and tiled prefill changes.
+Mean time to the first codec frame fell from 850 to 675 ms and mean synthesis
+from 4.049 to 3.839 s. Peak RSS stayed at 7.31 GiB. Load time rose from
+3.58 to 3.68 s. The two 24-frame WAVs were byte-identical.
 
 An earlier single-thread test on the same CPU compared only floating-point
 precisions. The following table shows three runs per

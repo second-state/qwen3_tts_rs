@@ -109,6 +109,19 @@ impl<'a> WeightLoader<'a> {
         // Keep sharing checkpoint storage when no conversion is needed,
         // including BF16 checkpoints in MLX unified memory.
         let first = sources.first()?;
+        #[cfg(feature = "tch-backend")]
+        if let Some(quantizer) = &self.quantizer {
+            if sources.iter().any(|w| w.size()[1] != first.size()[1]) {
+                return None;
+            }
+            return Some(Projections::Packed {
+                widths: sources.map(|w| w.size()[0]),
+                linear: Linear {
+                    weight: LinearWeight::Int8(Box::new(quantizer.quantize_group(&sources))),
+                    bias: None,
+                },
+            });
+        }
         if self.pack_projections
             && (first.device() != self.device || first.kind() != self.dtype)
             && sources
@@ -1202,12 +1215,11 @@ mod tests {
         let group = loader
             .projections("test", ["gate_proj", "up_proj"])
             .unwrap();
-        let Projections::Separate(linears) = &group else {
-            panic!("CPU projections must stay separate");
+        let Projections::Packed { linear, widths } = &group else {
+            panic!("INT8 projections must share a dispatch");
         };
-        assert!(linears
-            .iter()
-            .all(|l| matches!(l.weight, LinearWeight::Int8(_))));
+        assert_eq!(*widths, [2, 2]);
+        assert!(matches!(linear.weight, LinearWeight::Int8(_)));
         let x = Tensor::from_slice_f32(&[2., 1.]).view(&[1, 1, 2]);
         for result in group.forward(&x) {
             assert_eq!(result.to_vec_f32(), [254., -127.]);
