@@ -222,6 +222,8 @@ such as `三分鐘` match within `只要三分鐘` without spaces.
 Choose `--pace slow`, `natural` or `brisk` to request a speaking style.
 Add `--expressive` for sentence-specific directions within a paragraph.
 Omit it or use `--max-pause-ms 0` to preserve long pauses.
+Try the [Vivian listening test](#blind-listening-test-for-vivian) to hear
+how these directions affect longer Mandarin passages.
 
 Use a clear mono or stereo speech WAV lasting 0.5–30 seconds at 8–96 kHz.
 The analyzer skips RIFF metadata and its padding. It supports both packed
@@ -749,6 +751,45 @@ The previous report and its WAVs stay intact if synthesis fails, including
 silent, invalid or frame-limited output. With `--strict`, possible clipping
 or changes over 25% in sample count, 6 dB in level or 400 ms in longest
 pause fail the run after the complete new report is written.
+
+### Blind listening test for Vivian
+
+Does sentence-level direction make Vivian more engaging over a whole
+passage? [Generate `tokenizer.json`](#download-models-and-generate-tokenizer)
+for 1.7B CustomVoice, then run the test with the libtorch CPU backend.
+
+```bash
+OMP_WAIT_POLICY=PASSIVE cargo run --release --example narration_ab -- \
+  models/Qwen3-TTS-12Hz-1.7B-CustomVoice --threads 4
+```
+
+Open `target/narration-ab.html` in a browser. This offline page contains
+eight WAVs and the Traditional Chinese scripts for a story, a podcast,
+a tutorial and a news bulletin. Choose a new path with `--output` for
+another run. The example never overwrites an existing file.
+
+1. Listen to both versions of each passage at the same playback volume.
+   Click any sentence to seek both recordings to their respective starts
+   for that sentence.
+2. Choose A, B or a tie for willingness to keep listening, naturalness,
+   pause placement and clarity. Use the notes to flag mispronunciations,
+   missing words or an awkward shift in delivery.
+3. After rating all four passages, reveal the versions to lock the scores,
+   download individual WAVs and export `vivian-narration.json`. The export
+   includes the assignments, choices, notes, settings, scripts, prompts,
+   sentence boundaries in samples and audio metrics. Reloading clears
+   scores and reshuffles the assignments. Each condition occupies A twice.
+
+Both versions use the same sentence splits and 350 ms pause setting.
+The control passes an empty instruction for each sentence, so it differs
+from the CLI's default whole-passage synthesis. The other version uses
+the automatic directions from `--expressive`. Both use greedy decoding
+and INT8 by default. Use `--precision fp32` to test both versions in FP32.
+
+The louder track in each pair is attenuated to match whole-passage RMS,
+preserving relative emphasis between sentences. Perceived loudness may
+still differ. Pitch and pause estimates help locate differences, but only
+listening can establish a preference. Results may change with sampling.
 
 ### CPU precision measurements
 
