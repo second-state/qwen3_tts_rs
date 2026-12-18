@@ -51,12 +51,8 @@ pub async fn list_models() -> Json<ModelsResponse> {
     })
 }
 
-/// POST /v1/audio/speech — dispatch to full or streaming handler.
-pub async fn speech(
-    State(state): State<AppState>,
-    Json(req): Json<SpeechRequest>,
-) -> Result<Response, ApiError> {
-    // Validate input
+// Bound both dimensions before copying the instruction into each utterance.
+fn validate_text(req: &SpeechRequest) -> Result<(), ApiError> {
     if req.input.trim().is_empty() {
         return Err(ApiError::bad_request("Input text is empty"));
     }
@@ -66,6 +62,37 @@ pub async fn speech(
             MAX_INPUT_LENGTH
         )));
     }
+    if req
+        .instructions
+        .as_deref()
+        .is_some_and(|s| s.chars().nth(MAX_INSTRUCTION_LENGTH).is_some())
+    {
+        return Err(ApiError::bad_request(format!(
+            "Style instructions cannot exceed {MAX_INSTRUCTION_LENGTH} characters"
+        )));
+    }
+    Ok(())
+}
+
+#[test]
+fn limits_per_utterance_instructions_in_characters() {
+    let mut req: SpeechRequest = serde_json::from_value(serde_json::json!({
+        "input": "a\n".repeat(MAX_INPUT_LENGTH / 2),
+        "pace": "brisk",
+        "instructions": "語".repeat(MAX_INSTRUCTION_LENGTH),
+    }))
+    .unwrap();
+    assert!(validate_text(&req).is_ok());
+    req.instructions.as_mut().unwrap().push('音');
+    assert_eq!(validate_text(&req).unwrap_err().status, 400);
+}
+
+/// POST /v1/audio/speech — dispatch to full or streaming handler.
+pub async fn speech(
+    State(state): State<AppState>,
+    Json(req): Json<SpeechRequest>,
+) -> Result<Response, ApiError> {
+    validate_text(&req)?;
     if req.speed < 0.25 || req.speed > 4.0 {
         return Err(ApiError::bad_request("Speed must be between 0.25 and 4.0"));
     }
@@ -316,9 +343,12 @@ impl Speech {
                     .map_err(|e| ApiError::bad_request(e.to_string()))?;
             }
             req.prosody
-                .validate(
+                .validate_style(
                     models.inference.config(),
-                    instruction,
+                    !instruction.trim().is_empty()
+                        || req
+                            .narration
+                            .has_directions(req.prosody_reference.is_some()),
                     req.audio_sample.is_some(),
                 )
                 .map_err(ApiError::bad_request)?;
@@ -329,9 +359,24 @@ impl Speech {
             }
         };
         let language = req.language.unwrap_or_else(|| "english".into());
+        // Analyze the recording outside the model lock and before opening SSE.
+        let reference = req
+            .prosody_reference
+            .as_deref()
+            .map(|s| BASE64_STANDARD.decode(s))
+            .transpose()
+            .map_err(|_| ApiError::bad_request("Invalid base64 prosody_reference"))?;
         let chunks = req
-            .prosody
-            .plan(&req.input, &language, instruction, req.stream);
+            .narration
+            .plan(
+                req.prosody,
+                &req.input,
+                &language,
+                instruction,
+                req.stream,
+                reference.as_deref(),
+            )
+            .map_err(|e| ApiError::bad_request(e.to_string()))?;
         let speech = Self {
             state,
             voice: map_voice(&req.voice).to_owned(),

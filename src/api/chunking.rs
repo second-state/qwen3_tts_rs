@@ -16,21 +16,33 @@ pub(crate) const CLOSERS: &str = "」』”’）》】〉〕〗)]}\"'";
 /// Keep short passages together so the model can use the surrounding context.
 pub fn chunk_text(text: &str, max_len: usize) -> Vec<String> {
     split(text, max_len, max_len, false, false)
+        .into_iter()
+        .map(ensure_punctuation)
+        .collect()
 }
 
 /// Prefer a short first clause to reduce time to first audio.
 pub fn chunk_text_streaming(text: &str, first_max: usize, rest_max: usize) -> Vec<String> {
     split(text, first_max, rest_max, true, false)
+        .into_iter()
+        .map(ensure_punctuation)
+        .collect()
 }
 
-/// Produce independent utterances for sentence-specific style instructions.
-pub(crate) fn chunk_utterances(text: &str, streaming: bool) -> Vec<String> {
+/// Keep source slices available before adding punctuation for synthesis.
+pub(super) fn chunk_utterances(text: &str, streaming: bool, expressive: bool) -> Vec<&str> {
     let first = if streaming {
         FIRST_CHUNK_MAX
     } else {
         REST_CHUNK_MAX
     };
-    split(text, first, REST_CHUNK_MAX, false, true)
+    split(
+        text,
+        first,
+        REST_CHUNK_MAX,
+        streaming && !expressive,
+        expressive,
+    )
 }
 
 fn split(
@@ -39,14 +51,14 @@ fn split(
     rest: usize,
     early_clause: bool,
     per_sentence: bool,
-) -> Vec<String> {
+) -> Vec<&str> {
     let text = text.trim();
     if text.is_empty() {
         return Vec::new();
     }
     let first = first.max(1);
     if !per_sentence && text.chars().count() <= first {
-        return vec![ensure_punctuation(text)];
+        return vec![text];
     }
 
     let mut chunks = Vec::new();
@@ -87,7 +99,7 @@ fn split(
                 }
                 end += c.len_utf8();
             }
-            chunks.push(ensure_punctuation(&tail[..end]));
+            chunks.push(tail[..end].trim());
             tail = tail[end..].trim_start();
         }
     }
@@ -126,8 +138,7 @@ fn sentences(text: &str) -> Vec<&str> {
 }
 
 /// Preserve existing punctuation, including full-width punctuation and quoted endings.
-fn ensure_punctuation(text: &str) -> String {
-    let text = text.trim();
+pub(super) fn ensure_punctuation(text: &str) -> String {
     match text.chars().last() {
         Some(c) if c.is_ascii_alphanumeric() => format!("{text},"),
         _ => text.to_owned(),
@@ -202,11 +213,11 @@ mod tests {
             assert_eq!(chunk_text_streaming(text, 60, 400), [text]);
         }
         assert_eq!(
-            chunk_utterances("他問：「真的嗎？！」是的。\n等一下……", false),
+            chunk_utterances("他問：「真的嗎？！」是的。\n等一下……", false, true),
             ["他問：「真的嗎？！」", "是的。", "等一下……"]
         );
         assert_eq!(
-            chunk_utterances("花了3.14秒！版本v1.2。", false),
+            chunk_utterances("花了3.14秒！版本v1.2。", false, true),
             ["花了3.14秒！", "版本v1.2。"]
         );
     }

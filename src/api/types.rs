@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 /// Maximum input text length in characters.
 pub const MAX_INPUT_LENGTH: usize = 4096;
 
+/// Maximum overall style instruction length before it is copied per utterance.
+pub const MAX_INSTRUCTION_LENGTH: usize = 1024;
+
 /// OpenAI-compatible speech synthesis request.
 #[derive(Debug, Deserialize)]
 pub struct SpeechRequest {
@@ -52,6 +55,14 @@ pub struct SpeechRequest {
     /// Optional per-sentence style and pause settings.
     #[serde(flatten)]
     pub prosody: super::prosody::Prosody,
+
+    /// Optional paragraph emotions, speaking pace and emphasis phrases.
+    #[serde(flatten)]
+    pub narration: super::narration::Narration,
+
+    /// Base64 WAV for measuring pitch variation and pauses in preset speech.
+    #[serde(default)]
+    pub prosody_reference: Option<String>,
 
     /// Base64-encoded reference audio for voice cloning (ICL mode).
     /// Must be accompanied by `audio_sample_text` with the reference transcript.

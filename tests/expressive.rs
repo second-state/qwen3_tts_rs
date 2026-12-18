@@ -97,12 +97,32 @@ async fn vivian_expressive_wav_and_stream() {
     }
     assert_eq!(events[2]["type"], "speech.audio.done");
 
+    // Both checks must run before decoding the invalid prosody reference.
+    for (field, value, expected) in [
+        ("instructions", "語".repeat(1025), "1024"),
+        ("instructions", "語".repeat(1024), "Invalid base64"),
+        ("audio_sample", "unused".into(), "audio_sample"),
+    ] {
+        let mut body = json!({
+            "input": "Hello\nWorld", "stream": true, "response_format": "pcm",
+            "prosody_reference": "not base64"
+        });
+        body[field] = json!(value);
+        let request = serde_json::from_value(body).unwrap();
+        let err = speech(State(state.clone()), Json(request))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 400);
+        assert!(err.message.contains(expected), "{}", err.message);
+    }
+
     let incremental = synthesize(
         state,
         json!({
             "input":"你猜，信裡說了什麼？", "voice":"vivian", "language":"chinese",
             "stream":true,"response_format":"pcm","stream_frames":4,
-            "instructions":"帶著好奇提問。"
+            "instructions":"像朋友聊天。","emotions":["好奇"],"emphasis":["信裡"],
+            "pace":"brisk","prosody_reference":STANDARD.encode(&wav)
         }),
     )
     .await;

@@ -17,14 +17,28 @@ pub struct SpeechMetrics {
     pub longest_pause_ms: usize,
     /// Total internal silence in gaps at least 100 ms long.
     pub pause_ms: usize,
+    /// Fraction of the interval from first to last active frame spent in those gaps.
+    #[serde(skip)]
+    pub pause_ratio: f64,
     /// Median estimated fundamental frequency of periodic windows.
     pub pitch_hz: Option<f32>,
     /// 10th to 90th percentile pitch span in semitones.
     pub pitch_span: Option<f32>,
 }
 
+fn energy(x: &[f32]) -> f64 {
+    x.iter().map(|&v| f64::from(v).powi(2)).sum()
+}
+
 fn power(x: &[f32]) -> f64 {
-    x.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / x.len() as f64
+    energy(x) / x.len() as f64
+}
+
+/// Exclude only exact digital padding. Internal pauses stay in the signal.
+pub(crate) fn unpadded_range(samples: &[f32]) -> Option<std::ops::Range<usize>> {
+    let first = samples.iter().position(|&x| x != 0.)?;
+    let last = samples.iter().rposition(|&x| x != 0.)?;
+    Some(first..last + 1)
 }
 
 impl SpeechMetrics {
@@ -33,24 +47,37 @@ impl SpeechMetrics {
         if samples.is_empty() || samples.iter().any(|v| !v.is_finite()) {
             return None;
         }
-        let mut last = None;
+        let mut first_frame = None;
+        let mut last_end = None;
         let mut longest = 0;
         let mut pauses = 0;
-        for (i, frame) in samples.chunks(240).enumerate() {
-            if power(frame) < 10f64.powf(-4.5) {
+        // Anchor both pause and pitch windows to the unpadded recording.
+        // Keep the full signal for duration, RMS and clipping.
+        let recording = &samples[unpadded_range(samples)?];
+        // Use the full 10 ms window even when the last frame ends early.
+        const FRAME_SAMPLES: usize = 240;
+        let min_energy = 10f64.powf(-4.5) * FRAME_SAMPLES as f64;
+        for (i, frame) in recording.chunks(FRAME_SAMPLES).enumerate() {
+            if energy(frame) < min_energy {
                 continue;
             }
-            if let Some(prev) = last {
-                let ms = (i - prev - 1) * 10;
+            first_frame.get_or_insert(i);
+            // Count quiet frames and the exact zeros at both active edges
+            // together before rounding down to complete 10 ms intervals.
+            let offset = i * FRAME_SAMPLES;
+            let active = unpadded_range(frame)?;
+            if let Some(prev_end) = last_end {
+                let gap_samples = offset + active.start - prev_end;
+                let ms = gap_samples / FRAME_SAMPLES * 10;
                 if ms >= 100 {
                     pauses += ms;
                 }
                 longest = longest.max(ms);
             }
-            last = Some(i);
+            last_end = Some(offset + active.end);
         }
-        last?;
-        let mut pitches: Vec<_> = samples
+        let span_ms = (last_end?.div_ceil(FRAME_SAMPLES) - first_frame?) * 10;
+        let mut pitches: Vec<_> = recording
             .windows(960)
             .step_by(480)
             .filter_map(pitch)
@@ -68,6 +95,7 @@ impl SpeechMetrics {
             clipped: samples.iter().filter(|v| v.abs() >= 1.).count(),
             longest_pause_ms: longest,
             pause_ms: pauses,
+            pause_ratio: pauses as f64 / span_ms as f64,
             pitch_hz,
             pitch_span,
         })
@@ -130,10 +158,72 @@ mod tests {
         .concat();
         let stats = SpeechMetrics::measure(&audio).unwrap();
         assert_eq!(stats.seconds, 2.);
+        assert_eq!(stats.pause_ratio, 200. / 1200.);
         assert_eq!(stats.longest_pause_ms, 200);
         assert_eq!(stats.pause_ms, 200);
         assert_eq!(stats.pitch_span, Some(12.));
         assert_eq!(stats.clipped, 0);
+    }
+
+    #[test]
+    fn pitch_windows_ignore_digital_padding_but_duration_and_rms_include_it() {
+        // A brief drop from 200 to 100 Hz near the end makes the pitch
+        // percentiles sensitive to shifting or adding a single window.
+        for low_ms in [50, 40] {
+            let audio: Vec<_> = (0..12000)
+                .map(|i| {
+                    let hz = if i < (500 - low_ms) * 24 { 200. } else { 100. };
+                    (std::f32::consts::TAU * hz * i as f32 / 24000.).cos() * 0.5
+                })
+                .collect();
+            let expected = SpeechMetrics::measure(&audio).unwrap();
+            assert!(expected.pitch_span.is_some());
+            for (lead, tail) in [(240, 0), (0, 480), (127, 299)] {
+                let padded = [vec![0.; lead], audio.clone(), vec![0.; tail]].concat();
+                let actual = SpeechMetrics::measure(&padded).unwrap();
+                assert_eq!(actual.pitch_hz, expected.pitch_hz);
+                assert_eq!(
+                    actual.pitch_span, expected.pitch_span,
+                    "{lead} leading, {tail} trailing"
+                );
+                assert_eq!(actual.seconds, padded.len() as f64 / 24000.);
+                assert!(actual.rms_dbfs < expected.rms_dbfs);
+            }
+        }
+    }
+
+    #[test]
+    fn digital_pause_cutoff_is_independent_of_frame_alignment() {
+        for offset in 0..240 {
+            for (gap, longest, total) in [(2399, 90, 0), (2400, 100, 100)] {
+                let mut audio = vec![0.3; 240 + offset];
+                audio.resize(audio.len() + gap, 0.);
+                audio.extend([0.3; 240]);
+                let metrics = SpeechMetrics::measure(&audio).unwrap();
+                assert_eq!(
+                    metrics.longest_pause_ms, longest,
+                    "offset {offset}, gap {gap}"
+                );
+                assert_eq!(metrics.pause_ms, total, "offset {offset}, gap {gap}");
+            }
+        }
+    }
+
+    #[test]
+    fn partial_final_frame_uses_the_full_activity_window() {
+        let mut audio = tone(200.);
+        audio[0] = 0.01; // Keep the 500 ms tone frame-aligned.
+        audio.resize(60000, 0.);
+        for (amplitude, pause_ms) in [(0.01, 0), (0.1, 2000)] {
+            let mut recording = audio.clone();
+            recording.extend([amplitude, -amplitude]);
+            for padding in [0, 238, 2400] {
+                recording.resize(audio.len() + 2 + padding, 0.);
+                let metrics = SpeechMetrics::measure(&recording).unwrap();
+                assert_eq!(metrics.longest_pause_ms, pause_ms);
+                assert_eq!(metrics.pause_ms, pause_ms);
+            }
+        }
     }
 
     #[test]

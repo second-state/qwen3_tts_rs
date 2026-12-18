@@ -4,11 +4,15 @@
 //! Generate speech from text using Qwen3 TTS.
 
 use clap::Parser;
+use qwen3_tts_rs::api::narration::Narration;
 use qwen3_tts_rs::api::prosody::Prosody;
-use qwen3_tts_rs::audio::write_wav_file;
+use qwen3_tts_rs::audio::write_wav;
 use qwen3_tts_rs::inference::TTSInference;
 use qwen3_tts_rs::tensor::{Device, Precision};
-use std::path::PathBuf;
+use same_file::Handle;
+use std::fs::File;
+use std::io::{BufReader, BufWriter};
+use std::path::{Path, PathBuf};
 
 /// Generate speech with a Qwen3 CustomVoice model.
 #[derive(Parser, Debug)]
@@ -31,6 +35,48 @@ struct Args {
     instruction: String,
     #[command(flatten)]
     prosody: Prosody,
+    #[command(flatten)]
+    narration: Narration,
+    /// WAV to guide pitch variation and pauses while keeping the preset voice.
+    #[arg(long)]
+    prosody_reference: Option<PathBuf>,
+    /// Destination WAV. Must differ from the prosody reference.
+    #[arg(long, default_value = "output.wav")]
+    output: PathBuf,
+}
+
+fn check_destination(reference: &Handle, output: &Handle) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        reference != output,
+        "The output would overwrite --prosody-reference. Choose a different --output path."
+    );
+    Ok(())
+}
+
+fn open_reference(path: &Path, output: &Path) -> anyhow::Result<Handle> {
+    let reference = Handle::from_file(File::open(path)?)?;
+    if output.try_exists()? {
+        // Check identity without requiring read access or changing the file.
+        let file = File::options().write(true).truncate(false).open(output)?;
+        check_destination(&reference, &Handle::from_file(file)?)?;
+    }
+    Ok(reference)
+}
+
+fn open_output(path: &Path, reference: Option<&Handle>) -> anyhow::Result<File> {
+    let Some(reference) = reference else {
+        return Ok(File::create(path)?);
+    };
+    // The destination may have changed during synthesis. Check the actual
+    // file we will write before truncating it, including links to the input.
+    let file = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    check_destination(reference, &Handle::from_file(file.try_clone()?)?)?;
+    file.set_len(0)?;
+    Ok(file)
 }
 
 fn main() -> anyhow::Result<()> {
@@ -43,8 +89,20 @@ fn main() -> anyhow::Result<()> {
         language,
         instruction,
         prosody,
+        narration,
+        prosody_reference,
+        output,
     } = Args::parse();
     anyhow::ensure!(!text.trim().is_empty(), "Input text is empty");
+    let reference = prosody_reference
+        .as_deref()
+        .map(|path| open_reference(path, &output))
+        .transpose()?;
+    let reader = reference
+        .as_ref()
+        .map(|file| BufReader::new(file.as_file()));
+    let chunks =
+        narration.plan_with_reader(prosody, &text, &language, &instruction, false, reader)?;
 
     let device = Device::select(&device)?;
     println!("Device: {device}, precision: {precision}");
@@ -64,9 +122,8 @@ fn main() -> anyhow::Result<()> {
     println!();
 
     prosody
-        .validate(inference.config(), &instruction, false)
+        .validate_plan(inference.config(), &chunks, false)
         .map_err(anyhow::Error::msg)?;
-    let chunks = prosody.plan(&text, &language, &instruction, false);
     let num_chunks = chunks.len();
 
     let mut all_waveform: Vec<f32> = Vec::new();
@@ -93,11 +150,11 @@ fn main() -> anyhow::Result<()> {
         all_waveform.extend_from_slice(&waveform);
     }
 
-    let output_path = "output.wav";
     println!();
-    println!("Writing output to: {}", output_path);
+    println!("Writing output to: {}", output.display());
 
-    write_wav_file(output_path, &all_waveform, sample_rate)?;
+    let file = open_output(&output, reference.as_ref())?;
+    write_wav(BufWriter::new(file), &all_waveform, sample_rate)?;
 
     println!(
         "Done! Generated {} samples at {} Hz",
@@ -115,6 +172,110 @@ fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narration_flags_keep_the_requested_voice() {
+        let args = Args::try_parse_from([
+            "tts",
+            "model",
+            "你猜？\n三分鐘！",
+            "Vivian",
+            "chinese",
+            "--emotion",
+            "好奇",
+            "--emotion",
+            "驚喜",
+            "--emphasis",
+            "三分鐘",
+            "--pace",
+            "brisk",
+            "--prosody-reference",
+            "story.wav",
+        ])
+        .unwrap();
+        assert_eq!(args.speaker, "Vivian");
+        assert_eq!(args.narration.emotions, ["好奇", "驚喜"]);
+        assert_eq!(args.narration.emphasis, ["三分鐘"]);
+        assert_eq!(args.prosody_reference, Some("story.wav".into()));
+        assert_eq!(args.output, Path::new("output.wav"));
+    }
+
+    #[test]
+    fn rejects_reference_aliases_before_synthesis_and_before_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let reference = dir.path().join("output.wav");
+        let output = dir.path().join("new.wav");
+        std::fs::write(&reference, b"recording").unwrap();
+        assert!(open_reference(&reference, &reference).is_err());
+        let input = open_reference(&reference, &output).unwrap();
+        assert!(!output.exists());
+
+        // A link created during synthesis must not bypass the initial check.
+        std::fs::hard_link(&reference, &output).unwrap();
+        assert!(open_reference(&reference, &output).is_err());
+        assert!(open_output(&output, Some(&input)).is_err());
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("alias.wav");
+            std::os::unix::fs::symlink(&reference, &link).unwrap();
+            assert!(open_reference(&link, &reference).is_err());
+            assert!(open_output(&link, Some(&input)).is_err());
+        }
+        assert_eq!(std::fs::read(reference).unwrap(), b"recording");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_only_output_is_checked_without_truncating_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let reference = dir.path().join("reference.wav");
+        let output = dir.path().join("output.wav");
+        std::fs::write(&reference, b"recording").unwrap();
+        std::fs::write(&output, [0; 100]).unwrap();
+        std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o200)).unwrap();
+
+        let input = open_reference(&reference, &output).unwrap();
+        assert_eq!(output.metadata().unwrap().len(), 100);
+        let file = open_output(&output, Some(&input)).unwrap();
+        let samples = [0.25, -0.5];
+        write_wav(BufWriter::new(file), &samples, 24000).unwrap();
+        std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            std::fs::read(output).unwrap(),
+            qwen3_tts_rs::audio::write_wav_bytes(&samples, 24000).unwrap()
+        );
+        assert_eq!(std::fs::read(reference).unwrap(), b"recording");
+    }
+
+    #[test]
+    fn previous_output_can_guide_synthesis_to_a_different_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let reference = dir.path().join("output.wav");
+        let output = dir.path().join("new.wav");
+        let args = Args::try_parse_from([
+            "tts",
+            "model",
+            "--prosody-reference",
+            reference.to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+        ])
+        .unwrap();
+        std::fs::write(&reference, b"recording").unwrap();
+        std::fs::write(&output, [0; 100]).unwrap();
+        let input =
+            open_reference(args.prosody_reference.as_deref().unwrap(), &args.output).unwrap();
+        let file = open_output(&args.output, Some(&input)).unwrap();
+        let samples = [0.2, -0.5];
+        write_wav(BufWriter::new(file), &samples, 24000).unwrap();
+        assert_eq!(
+            std::fs::read(output).unwrap(),
+            qwen3_tts_rs::audio::write_wav_bytes(&samples, 24000).unwrap()
+        );
+        assert_eq!(std::fs::read(reference).unwrap(), b"recording");
+    }
 
     #[test]
     fn precision_defaults_to_fp32_and_rejects_unknown_values() {

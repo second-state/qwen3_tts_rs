@@ -2,9 +2,7 @@
 
 //! Shared sentence prompts and pause control for preset voices and the speech API.
 
-use super::chunking::{
-    chunk_text, chunk_text_streaming, chunk_utterances, CLOSERS, FIRST_CHUNK_MAX, REST_CHUNK_MAX,
-};
+use super::chunking::{chunk_utterances, ensure_punctuation, CLOSERS};
 use crate::config::{Qwen3TTSConfig, TTSModelType};
 
 /// Opt-in delivery controls, shared by CLI flags and JSON request fields.
@@ -30,6 +28,19 @@ pub struct Utterance {
 }
 
 impl Prosody {
+    /// Check all generated directions, including emphasis on a later chunk.
+    pub fn validate_plan(
+        self,
+        config: &Qwen3TTSConfig,
+        chunks: &[Utterance],
+        cloning: bool,
+    ) -> Result<(), &'static str> {
+        let has_instructions = chunks
+            .iter()
+            .any(|chunk| !chunk.instruction.trim().is_empty());
+        self.validate_style(config, has_instructions, cloning)
+    }
+
     /// Check capabilities before generating audio or starting an SSE response.
     pub fn validate(
         self,
@@ -37,7 +48,16 @@ impl Prosody {
         instruction: &str,
         cloning: bool,
     ) -> Result<(), &'static str> {
-        if self.expressive || !instruction.trim().is_empty() {
+        self.validate_style(config, !instruction.trim().is_empty(), cloning)
+    }
+
+    pub(super) fn validate_style(
+        self,
+        config: &Qwen3TTSConfig,
+        has_instructions: bool,
+        cloning: bool,
+    ) -> Result<(), &'static str> {
+        if self.expressive || has_instructions {
             if cloning {
                 return Err("audio_sample cannot be combined with expressive or instructions");
             }
@@ -59,25 +79,30 @@ impl Prosody {
         instruction: &str,
         streaming: bool,
     ) -> Vec<Utterance> {
-        let chunks = if self.expressive {
-            chunk_utterances(text, streaming)
-        } else if streaming {
-            chunk_text_streaming(text, FIRST_CHUNK_MAX, REST_CHUNK_MAX)
-        } else {
-            chunk_text(text, REST_CHUNK_MAX)
-        };
+        self.plan_with_sources(text, language, instruction, streaming)
+            .map(|(_, chunk)| chunk)
+            .collect()
+    }
+
+    pub(super) fn plan_with_sources<'a>(
+        self,
+        text: &'a str,
+        language: &str,
+        instruction: &'a str,
+        streaming: bool,
+    ) -> impl Iterator<Item = (&'a str, Utterance)> {
         let chinese = language.eq_ignore_ascii_case("chinese");
-        chunks
+        chunk_utterances(text, streaming, self.expressive)
             .into_iter()
-            .map(|text| {
+            .map(move |source| {
+                let text = ensure_punctuation(source);
                 let instruction = if self.expressive {
                     sentence_instruction(&text, chinese, instruction.trim())
                 } else {
                     instruction.trim().to_owned()
                 };
-                Utterance { text, instruction }
+                (source, Utterance { text, instruction })
             })
-            .collect()
     }
 
     /// Shorten only sustained quiet intervals. Each edge gets half the pause

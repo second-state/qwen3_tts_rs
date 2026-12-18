@@ -10,7 +10,7 @@ use crate::error::{Qwen3TTSError, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine};
 use hound::{WavReader, WavSpec, WavWriter};
 use rubato::{FftFixedIn, Resampler};
-use std::io::Cursor;
+use std::io::{BufWriter, Cursor, Seek, Write};
 use url::Url;
 
 pub mod analysis;
@@ -284,6 +284,13 @@ pub fn normalize_audio(samples: &mut [f32]) {
 
 /// Write audio to a WAV file.
 pub fn write_wav_file(path: &str, samples: &[f32], sample_rate: u32) -> Result<()> {
+    let file = std::fs::File::create(path)
+        .map_err(|e| Qwen3TTSError::Audio(format!("Failed to create WAV file: {}", e)))?;
+    write_wav(BufWriter::new(file), samples, sample_rate)
+}
+
+/// Write mono PCM16 to an empty, seekable destination.
+pub fn write_wav(output: impl Write + Seek, samples: &[f32], sample_rate: u32) -> Result<()> {
     let spec = WavSpec {
         channels: 1,
         sample_rate,
@@ -291,8 +298,8 @@ pub fn write_wav_file(path: &str, samples: &[f32], sample_rate: u32) -> Result<(
         sample_format: hound::SampleFormat::Int,
     };
 
-    let mut writer = WavWriter::create(path, spec)
-        .map_err(|e| Qwen3TTSError::Audio(format!("Failed to create WAV file: {}", e)))?;
+    let mut writer = WavWriter::new(output, spec)
+        .map_err(|e| Qwen3TTSError::Audio(format!("Failed to create WAV writer: {}", e)))?;
 
     // Convert f32 samples to i16
     for &sample in samples {
@@ -313,31 +320,8 @@ pub fn write_wav_file(path: &str, samples: &[f32], sample_rate: u32) -> Result<(
 
 /// Write audio to WAV bytes (16-bit signed integer, matching `write_wav_file`).
 pub fn write_wav_bytes(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>> {
-    let spec = WavSpec {
-        channels: 1,
-        sample_rate,
-        bits_per_sample: 16,
-        sample_format: hound::SampleFormat::Int,
-    };
-
     let mut buffer = Cursor::new(Vec::new());
-    {
-        let mut writer = WavWriter::new(&mut buffer, spec)
-            .map_err(|e| Qwen3TTSError::Audio(format!("Failed to create WAV writer: {}", e)))?;
-
-        for &sample in samples {
-            let clamped = sample.clamp(-1.0, 1.0);
-            let scaled = (clamped * 32767.0) as i16;
-            writer
-                .write_sample(scaled)
-                .map_err(|e| Qwen3TTSError::Audio(format!("Failed to write sample: {}", e)))?;
-        }
-
-        writer
-            .finalize()
-            .map_err(|e| Qwen3TTSError::Audio(format!("Failed to finalize WAV: {}", e)))?;
-    }
-
+    write_wav(&mut buffer, samples, sample_rate)?;
     Ok(buffer.into_inner())
 }
 
