@@ -5,6 +5,8 @@
 use super::chunking::{chunk_utterances, ensure_punctuation, CLOSERS};
 use crate::config::{Qwen3TTSConfig, TTSModelType};
 
+pub(super) mod v2;
+
 /// Opt-in delivery controls, shared by CLI flags and JSON request fields.
 #[derive(Clone, Copy, Debug, Default, clap::Args, serde::Deserialize)]
 pub struct Prosody {
@@ -12,6 +14,11 @@ pub struct Prosody {
     #[arg(long)]
     #[serde(default)]
     pub expressive: bool,
+
+    /// Plan delivery across sentences with 1.7B CustomVoice. Takes precedence over --expressive.
+    #[arg(long)]
+    #[serde(default)]
+    pub expressive_v2: bool,
 
     /// Limit long pauses in milliseconds (350 in expressive mode, 0 disables).
     #[arg(long)]
@@ -28,6 +35,15 @@ pub struct Utterance {
 }
 
 impl Prosody {
+    fn per_sentence(self) -> bool {
+        self.expressive || self.expressive_v2
+    }
+
+    pub(super) fn pause_limit_ms(self) -> u32 {
+        self.max_pause_ms
+            .unwrap_or(if self.per_sentence() { 350 } else { 0 })
+    }
+
     /// Check all generated directions, including emphasis on a later chunk.
     pub fn validate_plan(
         self,
@@ -57,7 +73,7 @@ impl Prosody {
         has_instructions: bool,
         cloning: bool,
     ) -> Result<(), &'static str> {
-        if self.expressive || has_instructions {
+        if self.per_sentence() || has_instructions {
             if cloning {
                 return Err("audio_sample cannot be combined with expressive or instructions");
             }
@@ -79,9 +95,14 @@ impl Prosody {
         instruction: &str,
         streaming: bool,
     ) -> Vec<Utterance> {
-        self.plan_with_sources(text, language, instruction, streaming)
+        let mut chunks: Vec<_> = self
+            .plan_with_sources(text, language, instruction, streaming)
             .map(|(_, chunk)| chunk)
-            .collect()
+            .collect();
+        if self.expressive_v2 {
+            v2::direct(&mut chunks, language, v2::Overrides::default());
+        }
+        chunks
     }
 
     pub(super) fn plan_with_sources<'a>(
@@ -92,11 +113,12 @@ impl Prosody {
         streaming: bool,
     ) -> impl Iterator<Item = (&'a str, Utterance)> {
         let chinese = language.eq_ignore_ascii_case("chinese");
-        chunk_utterances(text, streaming, self.expressive)
+        chunk_utterances(text, streaming, self.per_sentence())
             .into_iter()
             .map(move |source| {
                 let text = ensure_punctuation(source);
-                let instruction = if self.expressive {
+                // V2 needs both neighbors, including across lines with their own directions.
+                let instruction = if self.expressive && !self.expressive_v2 {
                     sentence_instruction(&text, chinese, instruction.trim())
                 } else {
                     instruction.trim().to_owned()
@@ -108,9 +130,7 @@ impl Prosody {
     /// Shorten only sustained quiet intervals. Each edge gets half the pause
     /// budget so adjacent chunks can be emitted independently, including SSE.
     pub fn limit_pauses(self, samples: &mut Vec<f32>, sample_rate: u32) {
-        let ms = self
-            .max_pause_ms
-            .unwrap_or(if self.expressive { 350 } else { 0 });
+        let ms = self.pause_limit_ms();
         if ms == 0 || samples.is_empty() {
             return;
         }
@@ -205,6 +225,7 @@ mod tests {
 
     const EXPRESSIVE: Prosody = Prosody {
         expressive: true,
+        expressive_v2: false,
         max_pause_ms: None,
     };
 
@@ -252,22 +273,31 @@ mod tests {
             tts_model_size: Some("1b7".into()),
             ..Default::default()
         };
+        let v2 = Prosody {
+            expressive_v2: true,
+            ..Default::default()
+        };
+        assert!(v2.validate(&config, "", false).is_ok());
+        assert!(v2.validate(&config, "", true).is_err());
         assert!(EXPRESSIVE.validate(&config, "", false).is_ok());
         assert!(EXPRESSIVE.validate(&config, "", true).is_err());
         assert!(Prosody::default().validate(&config, "happy", true).is_err());
         config.tts_model_size = Some("0b6".into());
+        assert!(v2.validate(&config, "", false).is_err());
         assert!(EXPRESSIVE.validate(&config, "", false).is_err());
         assert!(Prosody::default()
             .validate(&config, "happy", false)
             .is_err());
         let pauses = Prosody {
             expressive: false,
+            expressive_v2: false,
             max_pause_ms: Some(200),
         };
         assert!(pauses.validate(&config, "", false).is_ok());
         config.tts_model_type = Some("base".into());
         config.tts_model_size = Some("1b7".into());
         assert!(EXPRESSIVE.validate(&config, "", false).is_err());
+        assert!(v2.validate(&config, "", false).is_err());
         assert!(pauses.validate(&config, "", true).is_ok());
     }
 

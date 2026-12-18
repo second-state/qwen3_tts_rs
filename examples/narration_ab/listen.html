@@ -77,7 +77,7 @@ footer{margin-top:18px}
 <noscript>請啟用 JavaScript 來播放音訊和記錄偏好。</noscript>
 <section id="summary" hidden>
   <div class="row"><h2>你的聽感偏好</h2><button class="primary" id="save">匯出結果 ↓ JSON</button></div>
-  <table><thead><tr><th>四篇合計</th><th>無指令</th><th>逐句引導</th><th>差不多</th></tr></thead><tbody></tbody></table>
+  <table><thead><tr><th>四篇合計</th><th id="control"></th><th id="candidate"></th><th>差不多</th></tr></thead><tbody></tbody></table>
   <small>每一列各計四票。可切換下方篇目，對照版本與重聽。</small>
 </section>
 <nav aria-label="試聽篇目"></nav>
@@ -113,10 +113,15 @@ const $ = selector => document.querySelector(selector);
 const {trials, ...settings} = JSON.parse($("#data").textContent);
 const questions = {engagement:"更想繼續聽", naturalness:"語氣更自然", rhythm:"停頓更合適", clarity:"咬字更清楚"};
 const letters = ["A","B"];
-const names = {plain:"無指令", guided:"逐句引導", tie:"差不多"};
+const names = {plain:"無指令", guided:"逐句引導", v1:"v1", v2:"v2", tie:"差不多"};
+const arms = settings.compare_v2 ? ["v1","v2"] : ["plain","guided"];
+if (settings.compare_v2) {
+  document.title += " · Expressive v1 / v2";
+  $("header b").textContent = "Vivian · v1 / v2 盲聽";
+}
 
 // Counterbalance the two positions and reshuffle for each new listening session.
-const order = trials.map((_, i) => i < trials.length/2 ? ["plain","guided"] : ["guided","plain"]);
+const order = trials.map((_, i) => i < trials.length/2 ? arms : [arms[1],arms[0]]);
 for (let i=order.length-1; i>0; i--) {
   const j = Math.floor(Math.random()*(i+1));
   [order[i], order[j]] = [order[j], order[i]];
@@ -300,12 +305,14 @@ $("#notes").oninput = e => { answers[current].notes = e.target.value; };
 trials.forEach((_,i) => { element("button",$("nav")).onclick = () => show(i); });
 
 function results() {
-  return trials.map(({plain,guided,...prompt},i) => {
+  return trials.map((trial,i) => {
     const {votes,notes} = answers[i];
     const mapping = {A:order[i][0], B:order[i][1], tie:"tie"};
     const preferences = Object.fromEntries(Object.entries(votes).map(([k,v]) => [k,mapping[v]]));
     const stats = ({metrics,gain_db,sentence_ends}) => ({metrics,gain_db,sentence_ends});
-    return {...prompt, mapping, votes, preferences, notes, plain:stats(plain), guided:stats(guided)};
+    const result = {...trial, mapping, votes, preferences, notes};
+    for (const arm of arms) result[arm] = stats(trial[arm]);
+    return result;
   });
 }
 $("#next").onclick = () => {
@@ -319,12 +326,16 @@ $("#next").onclick = () => {
     $("#summary").hidden = false;
     $("#rating").textContent = "這一篇的評分";
     $("aside .hint").textContent = "原始評分已鎖定。";
-    $("#intro").textContent = "兩版的分句和停頓上限相同，只有逐句引導版加入語氣指令。";
+    $("#control").textContent = names[arms[0]];
+    $("#candidate").textContent = names[arms[1]];
+    $("#intro").textContent = settings.compare_v2
+      ? "兩版的分句和停頓上限相同。v1 依當句決定語氣，v2 也會參考前後句。"
+      : "兩版的分句和停頓上限相同，只有逐句引導版加入語氣指令。";
     const rows = results();
     for (const [key,label] of Object.entries(questions)) {
       const row = element("tr",$("tbody"));
       element("td",row,label);
-      for (const arm of ["plain","guided","tie"]) {
+      for (const arm of [...arms,"tie"]) {
         element("td",row,rows.filter(r => r.preferences[key]===arm).length);
       }
     }
@@ -336,7 +347,7 @@ $("#save").onclick = () => {
   const blob = new Blob([JSON.stringify({settings,questions,results:results()},null,2)],{type:"application/json"});
   const link = document.createElement("a");
   link.href = URL.createObjectURL(blob);
-  link.download = "vivian-narration.json";
+  link.download = settings.compare_v2 ? "vivian-v1-v2.json" : "vivian-narration.json";
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href),10000);
 };

@@ -150,7 +150,7 @@ libtorch when loading the model. Compare audio and speed on your own CPU.
 ### `tts` — Text-to-Speech
 
 ```
-tts [--device DEVICE] [--precision PRECISION] [--output PATH] [--expressive] [--max-pause-ms MS] <model_path> [text] [speaker] [language] [instruction]
+tts [--device DEVICE] [--precision PRECISION] [--output PATH] [--expressive] [--expressive-v2] [--max-pause-ms MS] <model_path> [text] [speaker] [language] [instruction]
 ```
 
 | Argument | Default | Description |
@@ -161,7 +161,8 @@ tts [--device DEVICE] [--precision PRECISION] [--output PATH] [--expressive] [--
 | `language` | english | Language: `english`, `chinese`, `japanese`, `korean` |
 | `instruction` | (empty) | Voice style instruction (1.7B models only) |
 | `--expressive` | off | Use sentence-specific delivery with 1.7B CustomVoice |
-| `--max-pause-ms` | 350 with `--expressive`, otherwise 0 | Limit long pauses at the original playback speed. Set 0 to disable. |
+| `--expressive-v2` | off | Use neighboring sentences to plan delivery with 1.7B CustomVoice. Takes precedence over `--expressive`. |
+| `--max-pause-ms` | 350 with either expressive mode, otherwise 0 | Limit long pauses at the original playback speed. Set 0 to disable. |
 | `--output` | `output.wav` | Destination WAV file (24 kHz, 16-bit PCM) |
 
 **Available speakers** (CustomVoice models): Vivian, Serena, Ryan, Aiden, Uncle_fu, Ono_anna, Sohee, Eric, Dylan
@@ -194,6 +195,34 @@ streaming. This also reduces leading and trailing silence. The limit is approxim
 and applies before the API's `speed` adjustment. Disable trimming to preserve intentional
 long pauses or very quiet speech.
 
+#### Expressive v2
+
+Try v2 for longer passages. It looks at the surrounding sentences before
+synthesis, including across input lines. A statement can set up a contrast
+in the following sentence, answer a question or settle into a closing line.
+During a run of statements it alternates between keeping the pace up and
+slowing briefly for details.
+
+```bash
+./tts models/Qwen3-TTS-12Hz-1.7B-CustomVoice \
+  '你猜要等多久？只要三分鐘！不過，還有一件事。' Vivian chinese \
+  --expressive-v2 --output v2.wav
+```
+
+The planner uses punctuation and Chinese and English keywords. It can
+suggest stressing a short quoted phrase or a short Chinese answer such
+as 三分鐘. Setting `--emphasis` replaces automatic phrase selection for the
+passage. An explicit `--pace` or `--prosody-reference` replaces the automatic
+timing cues. The reference supplies pitch and pause guidance as described
+[below](#narration-with-a-preset-voice). The overall instruction and any
+per-line emotion remain part of the prompt.
+
+Each sentence still has its own synthesis call. The planner passes style
+instructions to the model, with no transfer of audio state between calls.
+Actual timing, emphasis and intonation can vary. The same pause limit
+applies to both expressive modes. For the original behavior keep using
+`--expressive` on its own.
+
 ### Narration with a preset voice
 
 Use 1.7B CustomVoice to direct Vivian or another built-in voice. The
@@ -220,8 +249,9 @@ the original text. Punctuation added during synthesis does not count.
 For example, `he` matches `he left` but skips `the house`. Chinese phrases
 such as `三分鐘` match within `只要三分鐘` without spaces.
 Choose `--pace slow`, `natural` or `brisk` to request a speaking style.
-Add `--expressive` for sentence-specific directions within a paragraph.
-Omit it or use `--max-pause-ms 0` to preserve long pauses.
+Add `--expressive` for sentence-specific directions or `--expressive-v2`
+for delivery based on surrounding text. Use `--max-pause-ms 0` to preserve
+long pauses in either mode.
 Try the [Vivian listening test](#blind-listening-test-for-vivian) to hear
 how these directions affect longer Mandarin passages.
 
@@ -328,7 +358,8 @@ api_server [--device DEVICE] [--precision PRECISION] <model_path> [--host 127.0.
 | `language` | string | `"english"` | `english`, `chinese`, `japanese`, `korean`, `auto` |
 | `instructions` | string | — | Overall style direction, up to 1024 characters (1.7B CustomVoice only) |
 | `expressive` | bool | false | Add a delivery cue to each sentence (1.7B CustomVoice only) |
-| `max_pause_ms` | integer | 350 if expressive, otherwise 0 | Shorten long pauses, including between chunks. Set 0 to disable. |
+| `expressive_v2` | bool | false | Plan delivery across sentences (1.7B CustomVoice only). Takes precedence over `expressive`. |
+| `max_pause_ms` | integer | 350 with either expressive mode, otherwise 0 | Shorten long pauses, including between chunks. Set 0 to disable. |
 | `emotions` | string array | empty | One emotion or one per non-empty line |
 | `emphasis` | string array | empty | Up to 16 exact phrases at Unicode word boundaries. Each phrase and emotion is 1–80 characters. |
 | `pace` | string | omitted | `slow`, `natural` or `brisk` style prompt, independent of playback `speed` |
@@ -365,6 +396,9 @@ curl -fsS http://localhost:8080/v1/audio/speech \
   -d '{"input":"你猜，花了多久？只要三分鐘！","voice":"vivian","language":"chinese","expressive":true,"max_pause_ms":350}' \
   -o expressive.wav
 ```
+
+To try [Expressive v2](#expressive-v2), replace `"expressive":true` with
+`"expressive_v2":true`. Both versions support WAV and SSE responses.
 
 The [narration controls](#narration-with-a-preset-voice) also work with PCM
 streaming. This example sends a short WAV as JSON from standard input.
@@ -411,7 +445,7 @@ and the first few frames can be quiet.
 Frame streaming requires a vocoder, a preset voice, `speed: 1` and no
 pause trimming. The server resolves voice aliases and returns HTTP 400
 before opening the stream if the loaded model lacks the requested preset.
-Set `max_pause_ms: 0` with `expressive: true`. Instructions
+Set `max_pause_ms: 0` with either expressive mode. Instructions
 are supported. Disconnecting stops generation at the next batch. If a
 stalled client fills the eight-batch queue, the stream ends with an error.
 Omit `stream_frames` to use cloning, speed changes or pause trimming.
@@ -540,6 +574,10 @@ for model in ['Qwen3-TTS-12Hz-0.6B-CustomVoice', 'Qwen3-TTS-12Hz-0.6B-Base', 'Qw
 Binaries are in `target/release/`: `tts`, `voice_clone`, `api_server`.
 
 ### Rust library usage
+
+Rust callers constructing `api::prosody::Prosody` with a struct literal
+can add `expressive_v2: false` or use `..Default::default()` to retain their
+existing behavior.
 
 Add to your `Cargo.toml`:
 
@@ -790,6 +828,21 @@ The louder track in each pair is attenuated to match whole-passage RMS,
 preserving relative emphasis between sentences. Perceived loudness may
 still differ. Pitch and pause estimates help locate differences, but only
 listening can establish a preference. Results may change with sampling.
+
+#### Compare Expressive v1 and v2
+
+```bash
+OMP_WAIT_POLICY=PASSIVE cargo run --release --example narration_ab -- \
+  models/Qwen3-TTS-12Hz-1.7B-CustomVoice --compare-v2
+```
+
+Open `target/narration-v2.html`. This run uses the same scripts, voice,
+decoding, pause limit and level matching as the original test. It checks
+that both planners produce exactly the same spoken sentences. Only the
+style instructions change. Listen for the lead-in to a turn, how the
+answer follows a question and whether the last sentence feels complete.
+After revealing the assignments, export `vivian-v1-v2.json` to see the
+preferences and both sets of instructions for each passage.
 
 ### CPU precision measurements
 

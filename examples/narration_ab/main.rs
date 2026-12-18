@@ -6,7 +6,7 @@ use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use clap::Parser;
 use qwen3_tts_rs::{
-    api::prosody::{Prosody, Utterance},
+    api::prosody::Prosody,
     audio::{analysis::SpeechMetrics, load_wav_bytes, write_wav_bytes},
     inference::TTSInference,
     tensor::{Device, Precision},
@@ -21,8 +21,15 @@ use std::{
 struct Args {
     /// Qwen3-TTS 1.7B CustomVoice with tokenizer.json and speech tokenizer.
     model_path: PathBuf,
+    /// Compare Expressive v1 with v2 instead of comparing no instructions with v1.
+    #[arg(long)]
+    compare_v2: bool,
     /// New file for the self-contained listening page. Never overwrites an existing file.
-    #[arg(long, default_value = "target/narration-ab.html")]
+    #[arg(
+        long,
+        default_value = "target/narration-ab.html",
+        default_value_if("compare_v2", "true", "target/narration-v2.html")
+    )]
     output: PathBuf,
     #[arg(long, value_enum, default_value_t = Precision::Int8)]
     precision: Precision,
@@ -35,6 +42,7 @@ const FRAME_LIMIT: usize = 512;
 const PAUSE_MS: u32 = 350;
 const EXPRESSIVE: Prosody = Prosody {
     expressive: true,
+    expressive_v2: false,
     max_pause_ms: Some(PAUSE_MS),
 };
 
@@ -76,18 +84,64 @@ struct Clip {
     wav: String,
 }
 
-#[derive(Serialize)]
+struct Sentence {
+    text: String,
+    control: String,
+    instruction: String,
+}
+
 struct Trial {
     passage: &'static Passage,
     sentences: Vec<String>,
+    control_instructions: Vec<String>,
     instructions: Vec<String>,
-    plain: Clip,
-    guided: Clip,
+    control: Clip,
+    candidate: Clip,
 }
 
-// Use a single shared plan. Only the instruction changes between conditions.
-fn plan(passage: &Passage) -> Vec<Utterance> {
-    EXPRESSIVE.plan(passage.text, "chinese", "", false)
+impl Trial {
+    // Preserve the original report keys for the uncued vs v1 comparison.
+    fn report(self, compare_v2: bool) -> serde_json::Value {
+        if compare_v2 {
+            serde_json::json!({
+                "passage": self.passage, "sentences": self.sentences,
+                "v1": self.control, "v2": self.candidate,
+                "v1_instructions": self.control_instructions, "v2_instructions": self.instructions,
+            })
+        } else {
+            serde_json::json!({
+                "passage": self.passage, "sentences": self.sentences,
+                "plain": self.control, "guided": self.candidate,
+                "instructions": self.instructions,
+            })
+        }
+    }
+}
+
+fn plan(passage: &Passage, compare_v2: bool) -> Result<Vec<Sentence>> {
+    let v1 = EXPRESSIVE.plan(passage.text, "chinese", "", false);
+    let mut sentences: Vec<_> = v1
+        .into_iter()
+        .map(|s| Sentence {
+            text: s.text,
+            control: String::new(),
+            instruction: s.instruction,
+        })
+        .collect();
+    if compare_v2 {
+        let v2 = Prosody {
+            expressive: false,
+            expressive_v2: true,
+            ..EXPRESSIVE
+        };
+        let other = v2.plan(passage.text, "chinese", "", false);
+        ensure!(other.len() == sentences.len(), "different sentence counts");
+        for (s, new) in sentences.iter_mut().zip(other) {
+            ensure!(s.text == new.text, "different spoken text");
+            s.control = std::mem::replace(&mut s.instruction, new.instruction);
+        }
+    }
+    Ok(sentences)
 }
 
 // Measure the PCM that listeners will hear. Use only a single gain per
@@ -110,13 +164,16 @@ fn encode(mut samples: Vec<f32>, sentence_ends: Vec<usize>, gain_db: f64) -> Res
 
 fn render(
     passage: &'static Passage,
-    sentences: Vec<Utterance>,
+    sentences: Vec<Sentence>,
     mut synthesize: impl FnMut(&str, &str) -> Result<(Vec<f32>, u32)>,
 ) -> Result<Trial> {
     let mut tracks = [Vec::new(), Vec::new()];
     let mut ends = [Vec::new(), Vec::new()];
     for (i, sentence) in sentences.iter().enumerate() {
-        for (arm, cue) in ["", sentence.instruction.as_str()].into_iter().enumerate() {
+        for (arm, cue) in [sentence.control.as_str(), sentence.instruction.as_str()]
+            .into_iter()
+            .enumerate()
+        {
             let (mut samples, sr) = synthesize(&sentence.text, cue)
                 .with_context(|| format!("sentence {}: {}", i + 1, sentence.text))?;
             ensure!(sr == RATE, "unexpected sample rate {sr}");
@@ -138,14 +195,15 @@ fn render(
     }
 
     // Attenuate only the louder arm, avoiding additional clipping.
-    let [plain, guided] = tracks;
-    let [plain_ends, guided_ends] = ends;
+    let [control, candidate] = tracks;
+    let [control_ends, candidate_ends] = ends;
     let level = |x: &[f32]| {
         SpeechMetrics::measure(x)
             .context("invalid passage")
             .map(|m| m.rms_dbfs)
     };
-    let (a, b) = (level(&plain)?, level(&guided)?);
+    let (a, b) = (level(&control)?, level(&candidate)?);
+    let control_instructions = sentences.iter().map(|s| s.control.clone()).collect();
     let (sentences, instructions) = sentences
         .into_iter()
         .map(|s| (s.text, s.instruction))
@@ -154,8 +212,9 @@ fn render(
         passage,
         sentences,
         instructions,
-        plain: encode(plain, plain_ends, a.min(b) - a)?,
-        guided: encode(guided, guided_ends, a.min(b) - b)?,
+        control_instructions,
+        control: encode(control, control_ends, a.min(b) - a)?,
+        candidate: encode(candidate, candidate_ends, a.min(b) - b)?,
     })
 }
 
@@ -209,15 +268,22 @@ fn main() -> Result<()> {
             .is_some_and(|s| s.contains_key("chinese")),
         "missing Chinese language"
     );
-    let plans: Vec<_> = PASSAGES.iter().map(plan).collect();
+    EXPRESSIVE
+        .validate(model.config(), "", false)
+        .map_err(anyhow::Error::msg)?;
+    let plans = PASSAGES
+        .iter()
+        .map(|p| plan(p, args.compare_v2))
+        .collect::<Result<Vec<_>>>()?;
     for sentences in &plans {
-        EXPRESSIVE
-            .validate_plan(model.config(), sentences, false)
-            .map_err(anyhow::Error::msg)?;
         for sentence in sentences {
-            for input in [&sentence.text, &sentence.instruction] {
+            let control = args.compare_v2.then_some(&sentence.control);
+            for input in [&sentence.text, &sentence.instruction]
+                .into_iter()
+                .chain(control)
+            {
                 ensure!(
-                    !model.tokenize(input)?.is_empty(),
+                    !input.trim().is_empty() && !model.tokenize(input)?.is_empty(),
                     "tokenizer discarded {input}"
                 );
             }
@@ -242,14 +308,14 @@ fn main() -> Result<()> {
             )?)
         })
         .with_context(|| passage.title)?;
-        trials.push(trial);
+        trials.push(trial.report(args.compare_v2));
     }
     let report = serde_json::json!({
         "model": "Qwen3-TTS-12Hz-1.7B-CustomVoice", "backend": "libtorch CPU",
         "version": env!("CARGO_PKG_VERSION"), "frame_limit": FRAME_LIMIT,
         "voice": "Vivian", "language": "chinese", "precision": args.precision.to_string(),
         "threads": args.threads, "sample_rate": RATE, "max_pause_ms": PAUSE_MS,
-        "decoding": "greedy", "trials": trials
+        "decoding": "greedy", "compare_v2": args.compare_v2, "trials": trials
     });
     publish(&args.output, &report)?;
     println!("Open {}", args.output.display());
@@ -264,7 +330,7 @@ mod tests {
     fn planned_sentences_cover_each_script_exactly() {
         assert_eq!(PASSAGES.len(), 4);
         for (passage, count) in PASSAGES.iter().zip([6, 6, 6, 5]) {
-            let sentences = plan(passage);
+            let sentences = plan(passage, false).unwrap();
             assert_eq!(sentences.len(), count);
             assert!(sentences.iter().all(|s| !s.instruction.trim().is_empty()));
             let script: String = sentences.iter().map(|s| s.text.as_str()).collect();
@@ -273,10 +339,46 @@ mod tests {
     }
 
     #[test]
+    fn comparison_keeps_v1_and_v2_prompts_and_labels_distinct() {
+        let args = Args::try_parse_from(["narration_ab", "model", "--compare-v2"]).unwrap();
+        assert_eq!(args.output, Path::new("target/narration-v2.html"));
+        let normal = Args::try_parse_from(["narration_ab", "model"]).unwrap();
+        assert_eq!(normal.output, Path::new("target/narration-ab.html"));
+        for passage in PASSAGES {
+            let v1 = plan(passage, false).unwrap();
+            let pair = plan(passage, true).unwrap();
+            assert_eq!(v1.len(), pair.len());
+            for (old, new) in v1.iter().zip(&pair) {
+                assert_eq!(old.text, new.text);
+                assert!(old.control.is_empty());
+                assert_eq!(old.instruction, new.control);
+                assert_ne!(new.instruction, new.control);
+                assert!(!new.instruction.is_empty());
+            }
+            let mut cues = Vec::new();
+            let report = render(passage, pair, |_, cue| {
+                cues.push(cue.to_string());
+                Ok((vec![0.1; 240], RATE))
+            })
+            .unwrap()
+            .report(true);
+            assert!(report.get("plain").is_none());
+            assert!(report.get("guided").is_none());
+            assert_eq!(cues.len(), v1.len() * 2);
+            for (i, pair) in cues.chunks_exact(2).enumerate() {
+                assert_eq!(report["v1_instructions"][i], pair[0]);
+                assert_eq!(report["v2_instructions"][i], pair[1]);
+            }
+            assert!(report["v1"]["wav"].is_string());
+            assert!(report["v2"]["wav"].is_string());
+        }
+    }
+
+    #[test]
     fn both_tracks_share_text_and_pause_limits_but_keep_their_own_timing() {
         let passage = &PASSAGES[0];
         let mut calls = Vec::new();
-        let trial = render(passage, plan(passage), |text, cue| {
+        let trial = render(passage, plan(passage, false).unwrap(), |text, cue| {
             calls.push((text.to_owned(), cue.to_owned()));
             let n = if cue.is_empty() { 2400 } else { 4800 };
             Ok((
@@ -291,10 +393,10 @@ mod tests {
             assert!(pair[0].1.is_empty());
             assert_eq!(pair[1].1, trial.instructions[i]);
             // Each edge retains 175 ms, or 4200 samples.
-            assert_eq!(trial.plain.sentence_ends[i], (i + 1) * (2400 + 8400));
-            assert_eq!(trial.guided.sentence_ends[i], (i + 1) * (4800 + 8400));
+            assert_eq!(trial.control.sentence_ends[i], (i + 1) * (2400 + 8400));
+            assert_eq!(trial.candidate.sentence_ends[i], (i + 1) * (4800 + 8400));
         }
-        for clip in [trial.plain, trial.guided] {
+        for clip in [trial.control, trial.candidate] {
             assert_eq!(clip.sentence_ends.last(), Some(&clip.metrics.sample_count));
             assert_eq!(clip.metrics.longest_pause_ms, 350);
         }
@@ -303,19 +405,19 @@ mod tests {
     #[test]
     fn matches_whole_passage_rms_without_flattening_emphasis() {
         let passage = &PASSAGES[0];
-        let trial = render(passage, plan(passage), |text, cue| {
+        let trial = render(passage, plan(passage, false).unwrap(), |text, cue| {
             let level = if text.ends_with('？') { 0.4 } else { 0.2 };
             let scale = if cue.is_empty() { 1. } else { 0.5 };
             Ok((vec![level * scale; 2400], RATE))
         })
         .unwrap();
-        assert!((trial.plain.gain_db + 6.0206).abs() < 0.001);
-        assert_eq!(trial.guided.gain_db, 0.);
-        assert!((trial.plain.metrics.rms_dbfs - trial.guided.metrics.rms_dbfs).abs() < 0.001);
-        let bytes = STANDARD.decode(trial.plain.wav).unwrap();
+        assert!((trial.control.gain_db + 6.0206).abs() < 0.001);
+        assert_eq!(trial.candidate.gain_db, 0.);
+        assert!((trial.control.metrics.rms_dbfs - trial.candidate.metrics.rms_dbfs).abs() < 0.001);
+        let bytes = STANDARD.decode(trial.control.wav).unwrap();
         let (pcm, sr) = load_wav_bytes(&bytes).unwrap();
         assert_eq!(sr, RATE);
-        assert_eq!(pcm.len(), trial.plain.metrics.sample_count);
+        assert_eq!(pcm.len(), trial.control.metrics.sample_count);
         let question = trial
             .sentences
             .iter()
@@ -333,7 +435,7 @@ mod tests {
             (vec![f32::NAN; 2400], RATE),
             (vec![0.1; FRAME_LIMIT * 1920], RATE),
         ] {
-            let result = render(passage, plan(passage), |_, cue| {
+            let result = render(passage, plan(passage, false).unwrap(), |_, cue| {
                 if cue.is_empty() {
                     Ok((vec![0.1; 2400], RATE))
                 } else {
