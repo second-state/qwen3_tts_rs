@@ -47,8 +47,8 @@ impl SpeechMetrics {
         if samples.is_empty() || samples.iter().any(|v| !v.is_finite()) {
             return None;
         }
-        let mut first = None;
-        let mut last = None;
+        let mut first_frame = None;
+        let mut last_end = None;
         let mut longest = 0;
         let mut pauses = 0;
         // Anchor both pause and pitch windows to the unpadded recording.
@@ -61,17 +61,22 @@ impl SpeechMetrics {
             if energy(frame) < min_energy {
                 continue;
             }
-            first.get_or_insert(i);
-            if let Some(prev) = last {
-                let ms = (i - prev - 1) * 10;
+            first_frame.get_or_insert(i);
+            // Count quiet frames and the exact zeros at both active edges
+            // together before rounding down to complete 10 ms intervals.
+            let offset = i * FRAME_SAMPLES;
+            let active = unpadded_range(frame)?;
+            if let Some(prev_end) = last_end {
+                let gap_samples = offset + active.start - prev_end;
+                let ms = gap_samples / FRAME_SAMPLES * 10;
                 if ms >= 100 {
                     pauses += ms;
                 }
                 longest = longest.max(ms);
             }
-            last = Some(i);
+            last_end = Some(offset + active.end);
         }
-        let span_ms = (last? - first? + 1) * 10;
+        let span_ms = (last_end?.div_ceil(FRAME_SAMPLES) - first_frame?) * 10;
         let mut pitches: Vec<_> = recording
             .windows(960)
             .step_by(480)
@@ -183,6 +188,23 @@ mod tests {
                 );
                 assert_eq!(actual.seconds, padded.len() as f64 / 24000.);
                 assert!(actual.rms_dbfs < expected.rms_dbfs);
+            }
+        }
+    }
+
+    #[test]
+    fn digital_pause_cutoff_is_independent_of_frame_alignment() {
+        for offset in 0..240 {
+            for (gap, longest, total) in [(2399, 90, 0), (2400, 100, 100)] {
+                let mut audio = vec![0.3; 240 + offset];
+                audio.resize(audio.len() + gap, 0.);
+                audio.extend([0.3; 240]);
+                let metrics = SpeechMetrics::measure(&audio).unwrap();
+                assert_eq!(
+                    metrics.longest_pause_ms, longest,
+                    "offset {offset}, gap {gap}"
+                );
+                assert_eq!(metrics.pause_ms, total, "offset {offset}, gap {gap}");
             }
         }
     }

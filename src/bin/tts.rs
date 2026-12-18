@@ -56,7 +56,9 @@ fn check_destination(reference: &Handle, output: &Handle) -> anyhow::Result<()> 
 fn open_reference(path: &Path, output: &Path) -> anyhow::Result<Handle> {
     let reference = Handle::from_file(File::open(path)?)?;
     if output.try_exists()? {
-        check_destination(&reference, &Handle::from_path(output)?)?;
+        // Check identity without requiring read access or changing the file.
+        let file = File::options().write(true).truncate(false).open(output)?;
+        check_destination(&reference, &Handle::from_file(file)?)?;
     }
     Ok(reference)
 }
@@ -219,6 +221,31 @@ mod tests {
             assert!(open_reference(&link, &reference).is_err());
             assert!(open_output(&link, Some(&input)).is_err());
         }
+        assert_eq!(std::fs::read(reference).unwrap(), b"recording");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_only_output_is_checked_without_truncating_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let reference = dir.path().join("reference.wav");
+        let output = dir.path().join("output.wav");
+        std::fs::write(&reference, b"recording").unwrap();
+        std::fs::write(&output, [0; 100]).unwrap();
+        std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o200)).unwrap();
+
+        let input = open_reference(&reference, &output).unwrap();
+        assert_eq!(output.metadata().unwrap().len(), 100);
+        let file = open_output(&output, Some(&input)).unwrap();
+        let samples = [0.25, -0.5];
+        write_wav(BufWriter::new(file), &samples, 24000).unwrap();
+        std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            std::fs::read(output).unwrap(),
+            qwen3_tts_rs::audio::write_wav_bytes(&samples, 24000).unwrap()
+        );
         assert_eq!(std::fs::read(reference).unwrap(), b"recording");
     }
 

@@ -239,8 +239,10 @@ Within each channel, the analyzer treats at least 10 ms of consecutive
 zero samples as a gap between recordings. It preserves those gaps during DC
 correction and restores digital silence at the corresponding positions
 after resampling. It measures activity in 10 ms frames, counting missing
-samples in the last frame as silence. It uses pitch variation, the longest
-internal pause and the proportion of time spent in pauses to guide delivery.
+samples in the last frame as silence. When measuring an internal pause,
+it includes digital silence at both frame boundaries. Pauses of at least
+100 ms count toward the pause ratio. This ratio, the longest internal
+pause and pitch variation guide delivery.
 Digital silence at the edges stays out of resampling, pitch and pause
 analysis. Duration and RMS measurements include that silence.
 The selected voice stays in use. Exact pitch contours, timing and word

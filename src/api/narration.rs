@@ -776,15 +776,22 @@ mod tests {
                 audio.resize(audio.len() + (sr / 10) as usize, 0.);
                 audio.extend_from_slice(&burst);
             }
-            let wav = write_wav_bytes(&audio, sr).unwrap();
-            let metrics = reference_metrics(wav.as_slice()).unwrap();
-            assert_eq!(metrics.seconds, 1.5);
-            assert_eq!(metrics.longest_pause_ms, 100, "{sr} Hz");
-            assert_eq!(metrics.pause_ms, 300, "{sr} Hz");
-            assert_eq!(metrics.pause_ratio, 0.2, "{sr} Hz");
-            assert!(reference_prompt(&metrics, false)
-                .unwrap()
-                .contains("Pause briefly"));
+            // Shift the activity grid without changing any of the three gaps.
+            for lead in [0, 1, sr as usize / 200] {
+                audio[..lead].fill(0.);
+                let wav = write_wav_bytes(&audio, sr).unwrap();
+                let metrics = reference_metrics(wav.as_slice()).unwrap();
+                assert_eq!(metrics.seconds, 1.5);
+                assert_eq!(
+                    metrics.longest_pause_ms, 100,
+                    "{sr} Hz, {lead} leading zeros"
+                );
+                assert_eq!(metrics.pause_ms, 300, "{sr} Hz, {lead} leading zeros");
+                assert_eq!(metrics.pause_ratio, 0.2, "{sr} Hz, {lead} leading zeros");
+                assert!(reference_prompt(&metrics, false)
+                    .unwrap()
+                    .contains("Pause briefly"));
+            }
         }
     }
 
