@@ -166,12 +166,7 @@ fn validate_incremental(req: &SpeechRequest) -> Result<(), ApiError> {
             "stream_frames requires a preset voice and speed=1",
         ));
     }
-    if req
-        .prosody
-        .max_pause_ms
-        .unwrap_or(if req.prosody.expressive { 350 } else { 0 })
-        != 0
-    {
+    if req.prosody.pause_limit_ms() != 0 {
         return Err(ApiError::bad_request(
             "Set max_pause_ms=0 when using stream_frames",
         ));
@@ -191,6 +186,7 @@ fn frame_streaming_rejects_incompatible_options() {
         ("audio_sample", json!("audio")),
         ("max_pause_ms", json!(25)),
         ("expressive", json!(true)),
+        ("expressive_v2", json!(true)),
     ] {
         let mut req = valid.clone();
         req[key] = value;
@@ -200,6 +196,9 @@ fn frame_streaming_rejects_incompatible_options() {
     assert!(validate_incremental(&req).is_ok());
     req.prosody.expressive = true;
     req.prosody.max_pause_ms = Some(0);
+    assert!(validate_incremental(&req).is_ok());
+    req.prosody.expressive = false;
+    req.prosody.expressive_v2 = true;
     assert!(validate_incremental(&req).is_ok());
 }
 

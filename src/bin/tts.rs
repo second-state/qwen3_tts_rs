@@ -291,6 +291,41 @@ mod tests {
     }
 
     #[test]
+    fn v2_is_opt_in_and_keeps_style_and_pause_overrides() {
+        let default = Args::try_parse_from(["tts", "model"]).unwrap();
+        assert!(!default.prosody.expressive_v2);
+        let args = Args::try_parse_from([
+            "tts",
+            "model",
+            "知道嗎？只要三分鐘！",
+            "Vivian",
+            "chinese",
+            "輕聲。",
+            "--expressive-v2",
+            "--max-pause-ms",
+            "0",
+        ])
+        .unwrap();
+        assert!(args.prosody.expressive_v2);
+        assert!(!args.prosody.expressive);
+        assert_eq!(args.prosody.max_pause_ms, Some(0));
+        let plan = args
+            .narration
+            .plan(
+                args.prosody,
+                &args.text,
+                &args.language,
+                &args.instruction,
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(plan.len(), 2);
+        assert!(plan[1].instruction.starts_with("輕聲。"));
+        assert!(plan[1].instruction.contains("重讀「三分鐘」"));
+    }
+
+    #[test]
     fn positional_instruction_and_style_flags_are_independent() {
         let args = Args::try_parse_from([
             "tts",

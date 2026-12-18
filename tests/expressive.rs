@@ -29,6 +29,15 @@ async fn synthesize(state: AppState, body: Value) -> Vec<u8> {
         .to_vec()
 }
 
+fn sse_events(response: &[u8]) -> Vec<Value> {
+    std::str::from_utf8(response)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
 #[tokio::test]
 #[ignore = "requires models/Qwen3-TTS-12Hz-1.7B-CustomVoice and CPU inference"]
 async fn vivian_expressive_wav_and_stream() {
@@ -82,12 +91,7 @@ async fn vivian_expressive_wav_and_stream() {
         }),
     )
     .await;
-    let events: Vec<Value> = std::str::from_utf8(&stream)
-        .unwrap()
-        .lines()
-        .filter_map(|line| line.strip_prefix("data: "))
-        .map(|s| serde_json::from_str(s).unwrap())
-        .collect();
+    let events = sse_events(&stream);
     assert_eq!(events.len(), 3);
     for delta in &events[..2] {
         assert_eq!(delta["type"], "speech.audio.delta");
@@ -116,6 +120,38 @@ async fn vivian_expressive_wav_and_stream() {
         assert!(err.message.contains(expected), "{}", err.message);
     }
 
+    // V2 keeps the sentence boundaries in full responses and both SSE modes.
+    let mut v2 = json!({
+        "input": "真的嗎？只要三分鐘！", "language": "chinese", "voice": "vivian",
+        "expressive_v2": true, "prosody_reference": STANDARD.encode(&wav)
+    });
+    let full = synthesize(state.clone(), v2.clone()).await;
+    let (samples, sr) = load_wav_bytes(&full).unwrap();
+    assert_eq!(sr, 24000);
+    assert!(samples.iter().any(|s| s.abs() > 0.01));
+    v2["stream"] = json!(true);
+    v2["response_format"] = json!("pcm");
+    for frames in [None, Some(4)] {
+        if let Some(size) = frames {
+            v2["stream_frames"] = json!(size);
+            v2["max_pause_ms"] = json!(0);
+        }
+        let response = synthesize(state.clone(), v2.clone()).await;
+        let mut events = sse_events(&response);
+        assert_eq!(events.pop().unwrap()["type"], "speech.audio.done");
+        if frames.is_none() {
+            assert_eq!(events.len(), 2);
+        } else {
+            assert!(events.len() > 2);
+        }
+        assert!(
+            events
+                .iter()
+                .all(|e| e["type"] == "speech.audio.delta"
+                    && !e["delta"].as_str().unwrap().is_empty())
+        );
+    }
+
     let incremental = synthesize(
         state,
         json!({
@@ -126,12 +162,7 @@ async fn vivian_expressive_wav_and_stream() {
         }),
     )
     .await;
-    let mut events: Vec<Value> = std::str::from_utf8(&incremental)
-        .unwrap()
-        .lines()
-        .filter_map(|line| line.strip_prefix("data: "))
-        .map(|s| serde_json::from_str(s).unwrap())
-        .collect();
+    let mut events = sse_events(&incremental);
     assert_eq!(events.pop().unwrap()["type"], "speech.audio.done");
     assert!(events.len() > 1);
     for (i, event) in events.iter().enumerate() {

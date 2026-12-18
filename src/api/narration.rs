@@ -3,7 +3,7 @@
 //! Turn paragraph directions and optional reference WAV measurements into
 //! CustomVoice style instructions. Speaker conditioning stays unchanged.
 
-use super::prosody::{Prosody, Utterance};
+use super::prosody::{v2, Prosody, Utterance};
 use crate::audio::{
     analysis::{unpadded_range, SpeechMetrics},
     normalize_audio,
@@ -99,6 +99,7 @@ impl Narration {
         );
         ensure!(self.emphasis.len() <= 16, "Use at most 16 emphasis phrases");
         let zh = language.eq_ignore_ascii_case("chinese");
+        let has_reference = reference_wav.is_some();
         let mut common = instruction.trim().to_owned();
         if let Some(wav) = reference_wav {
             let metrics = reference_metrics(wav)?;
@@ -155,6 +156,17 @@ impl Narration {
                 mark.matched,
                 "Emphasis phrase must occur within one utterance: {}",
                 mark.phrase
+            );
+        }
+        if prosody.expressive_v2 {
+            v2::direct(
+                &mut chunks,
+                language,
+                v2::Overrides {
+                    pace: self.pace.is_some(),
+                    emphasis: !self.emphasis.is_empty(),
+                    reference: has_reference,
+                },
             );
         }
         Ok(chunks)
@@ -632,6 +644,51 @@ mod tests {
         (0..8000)
             .map(|i| (std::f32::consts::TAU * hz * i as f32 / 16000.).sin() * 0.5)
             .collect()
+    }
+
+    #[test]
+    fn v2_uses_context_across_lines_and_respects_explicit_directions() {
+        let req: SpeechRequest = serde_json::from_value(serde_json::json!({
+            "input": "你猜要等多久？\n\n只要三分鐘！",
+            "emotions": ["好奇", "驚喜"], "pace": "slow", "emphasis": ["只要"],
+            "expressive_v2": true
+        }))
+        .unwrap();
+        for stream in [false, true] {
+            let plan = req
+                .narration
+                .plan(req.prosody, &req.input, "chinese", "輕聲。", stream, None)
+                .unwrap();
+            assert_eq!(plan.len(), 2);
+            assert_eq!(plan[1].text, "只要三分鐘！");
+            assert!(plan[0].instruction.contains("好奇"));
+            assert!(plan[1].instruction.contains("驚喜"));
+            assert!(plan[1].instruction.contains("揭曉答案"));
+            assert!(plan[1].instruction.contains("重讀「只要」"));
+            assert!(!plan[1].instruction.contains("三分鐘"));
+            assert!(plan
+                .iter()
+                .all(|c| c.instruction.starts_with("輕聲。 語速放慢")));
+            assert!(!plan[1].instruction.contains("起句乾脆"));
+        }
+    }
+
+    #[test]
+    fn v2_preserves_reference_pitch_and_pause_directions() {
+        let v2 = Prosody {
+            expressive_v2: true,
+            ..Default::default()
+        };
+        let wav = write_wav_bytes(&tone(200.), 16000).unwrap();
+        let plan = Narration::default()
+            .plan(v2, "Ready? Yes!", "english", "", false, Some(&wav))
+            .unwrap();
+        assert!(plan
+            .iter()
+            .all(|c| c.instruction.contains("Keep pitch changes subtle")
+                && c.instruction.contains("Keep phrases connected")));
+        assert!(!plan[0].instruction.contains("Lift the ending"));
+        assert!(plan[1].instruction.contains("Reveal the answer"));
     }
 
     fn delivery(samples: &[f32]) -> anyhow::Result<String> {
