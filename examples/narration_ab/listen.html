@@ -1,0 +1,346 @@
+<!doctype html>
+<html lang="zh-Hant">
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vivian · 中文旁白盲聽</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#172e32;--muted:#577073;--teal:#086760;--line:#dce4df;--paper:#f4f6f1}
+body{margin:0 auto;padding:24px;max-width:1120px;background:var(--paper);color:var(--ink);font:16px/1.6 system-ui,"PingFang TC","Microsoft JhengHei",sans-serif}
+button,textarea{font:inherit;color:inherit}button{cursor:pointer;border:none;background:none;padding:0}
+button:disabled{opacity:.55;cursor:default}
+:focus-visible,input:focus-visible+span{outline:3px solid #e8a34b;outline-offset:3px}
+h1,h2,p{margin:0}h1{font-size:clamp(25px,3vw,34px);line-height:1.35;letter-spacing:-.02em}
+h2{font-size:21px}small,footer,.hint{color:var(--muted);font-size:14px}
+header,nav,.row,.player{display:flex;align-items:center;gap:12px}
+header{padding-bottom:18px;border-bottom:1px solid var(--line);margin-bottom:26px}
+header b{font-size:19px;letter-spacing:.04em}
+header small{margin-left:auto;font-variant-numeric:tabular-nums}
+nav{margin:22px 0 16px;gap:6px;flex-wrap:wrap}
+nav button{padding:8px 14px;border:1px solid transparent;border-radius:22px;font-size:15px;font-weight:600}
+nav button:hover{border-color:var(--teal)}
+nav button[aria-current]{background:var(--ink);color:white}
+main{display:grid;grid-template-columns:1.35fr 1fr;gap:20px;align-items:start}
+article,aside,#summary{border:1px solid var(--line);border-radius:20px;overflow:hidden;background:white}
+article{box-shadow:0 6px 24px #24382706}
+section{padding:25px 28px}
+#deck{background:#123d40;color:white;padding:22px 26px 26px}
+#deck small{color:#bbd7d2}#deck .row{justify-content:space-between;margin-bottom:16px}
+.player{display:grid;grid-template-columns:18px 42px minmax(0,1fr) max-content}
+.player+.player{margin-top:20px}
+.player b{font-size:20px}.player time{font:13px ui-monospace,monospace;text-align:right}
+.player button{display:grid;place-items:center;width:42px;height:42px;background:#b8f1d0;color:#113e41;border-radius:50%}
+.player button:hover{background:#ecffe2}.player button svg{fill:currentColor;width:19px}
+.track{height:46px;position:relative}
+.track canvas,.track input{position:absolute;inset:0;width:100%;height:100%;margin:0}
+.track input{opacity:0;cursor:pointer}.track:focus-within{outline:2px solid #e8a34b;border-radius:5px}
+#text{font-size:18px;line-height:1.95;margin:14px 0}
+#text span{border-radius:3px;cursor:pointer}#text span.active{background:#d5f4e5}#text span:hover{color:var(--teal);text-decoration:underline}
+aside{padding:24px}aside h2{margin-bottom:4px}
+fieldset{padding:14px 0 0;margin:0;border:0;min-width:0}
+.choice{display:grid;grid-template-columns:minmax(0,1fr) 42px 42px 68px;gap:5px;align-items:center;border-bottom:1px solid var(--line);padding:10px 0}
+.choice label{position:relative;cursor:pointer}
+.choice input{position:absolute;opacity:0}
+.choice span{display:block;text-align:center;padding:6px 0;border-radius:8px;background:var(--paper);font-size:15px}
+.choice label:hover span{box-shadow:inset 0 0 0 1px var(--teal)}
+.choice input:checked+span{background:var(--teal);color:white}
+textarea{width:100%;resize:vertical;border-radius:9px;border:1px solid #c9d6d1;padding:10px;display:block;margin:6px 0 14px;font-size:15px}
+.primary{border-radius:10px;padding:12px 20px;width:100%;background:var(--teal);color:white;font-weight:650}
+.primary:hover:enabled{background:#124846}
+#help{margin-top:9px;text-align:center;min-height:22px}
+#summary{padding:24px;margin-top:22px}
+#summary .row{justify-content:space-between;flex-wrap:wrap}
+#summary button{width:auto}#summary strong{color:var(--teal)}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;font-size:15px}
+th,td{text-align:left;padding:9px 2px;border-bottom:1px solid var(--line)}
+#facts{padding-top:0}#facts p{margin-bottom:12px}a{color:var(--teal)}
+footer{margin-top:18px}
+@media(max-width:900px){main{grid-template-columns:1fr}body{max-width:700px}}
+@media(max-width:560px){
+ body{padding:16px}header b{font-size:16px}header{gap:7px;margin-bottom:22px}header small{font-size:12px}
+ nav{justify-content:space-between;gap:0}nav button{padding:7px;font-size:13px}
+ section,#deck,aside,#summary{padding:18px}#text{font-size:16px}
+ .player{grid-template-columns:14px 36px minmax(0,1fr) max-content;gap:8px}.player time{font-size:11px}
+ .player button{width:36px;height:36px}.choice{font-size:15px;grid-template-columns:minmax(0,1fr) 39px 39px 60px}
+}
+</style>
+<header>
+  <svg width="35" height="35" viewBox="0 0 36 36" aria-hidden="true">
+    <rect width="36" height="36" fill="#086760" rx="11"/>
+    <path d="M7 16v4m5-9v14m6-19v24m6-17v10m5-8v6" stroke="#b8f1d0" stroke-linecap="round" stroke-width="2.6"/>
+  </svg>
+  <b>Vivian · 旁白盲聽</b>
+  <small id="progress"></small>
+</header>
+<h1>哪段旁白，讓你更想聽下去？</h1>
+<p class="hint" id="intro">每篇都由 Vivian 朗讀兩次。聽完 A 和 B，記下你的感受，四篇評完再揭曉。</p>
+<noscript>請啟用 JavaScript 來播放音訊和記錄偏好。</noscript>
+<section id="summary" hidden>
+  <div class="row"><h2>你的聽感偏好</h2><button class="primary" id="save">匯出結果 ↓ JSON</button></div>
+  <table><thead><tr><th>四篇合計</th><th>無指令</th><th>逐句引導</th><th>差不多</th></tr></thead><tbody></tbody></table>
+  <small>每一列各計四票。可切換下方篇目，對照版本與重聽。</small>
+</section>
+<nav aria-label="試聽篇目"></nav>
+<main>
+  <article>
+    <div id="deck">
+      <div class="row"><h2 id="title"></h2><small id="part"></small></div>
+      <div id="players"></div>
+    </div>
+    <section>
+      <b>旁白原稿</b>
+      <p id="text"></p>
+      <small>點選原稿中的句子，兩個版本都會跳到該句開頭。</small>
+    </section>
+    <section id="facts" hidden></section>
+  </article>
+  <aside>
+    <h2 id="rating">這一篇，你偏好哪一版？</h2>
+    <p class="hint">請保持相同的播放音量。沒有明顯偏好時選「差不多」。</p>
+    <fieldset aria-labelledby="rating">
+      <div id="votes"></div>
+      <p style="margin-top:16px"><label for="notes">聽感筆記 <small>選填</small></label></p>
+      <textarea id="notes" rows="2" autocomplete="off" placeholder="哪一句特別自然？有沒有錯音、漏字或奇怪的停頓？"></textarea>
+    </fieldset>
+    <button id="next" class="primary"></button>
+    <p class="hint" role="status" id="help"></p>
+  </aside>
+</main>
+<footer></footer>
+<script id="data" type="application/json">__REPORT__</script>
+<script>
+const $ = selector => document.querySelector(selector);
+const {trials, ...settings} = JSON.parse($("#data").textContent);
+const questions = {engagement:"更想繼續聽", naturalness:"語氣更自然", rhythm:"停頓更合適", clarity:"咬字更清楚"};
+const letters = ["A","B"];
+const names = {plain:"無指令", guided:"逐句引導", tie:"差不多"};
+
+// Counterbalance the two positions and reshuffle for each new listening session.
+const order = trials.map((_, i) => i < trials.length/2 ? ["plain","guided"] : ["guided","plain"]);
+for (let i=order.length-1; i>0; i--) {
+  const j = Math.floor(Math.random()*(i+1));
+  [order[i], order[j]] = [order[j], order[i]];
+}
+const answers = trials.map(() => ({played:[false,false], votes:{}, notes:""}));
+const complete = a => a.played.every(Boolean) && Object.keys(questions).every(key => a.votes[key]);
+let current = 0, revealed = false, players = [];
+
+function element(tag, parent, text="") {
+  const el = document.createElement(tag);
+  el.textContent = text;
+  parent.append(el);
+  return el;
+}
+
+function clock(seconds) {
+  return Math.floor(seconds/60) + ":" + String(Math.floor(seconds%60)).padStart(2,"0");
+}
+
+// The embedded WAVs contain mono PCM16. Read the actual peaks for seeking.
+function waveform(clip, canvas) {
+  const bytes = atob(clip.wav);
+  const n = clip.metrics.sample_count;
+  const start = bytes.length - n*2;
+  const bars = 132;
+  canvas.width = bars*6;
+  canvas.height = 92;
+  const ctx = canvas.getContext("2d");
+  const peaks = Array.from({length:bars}, (_, i) => {
+    let peak = 0;
+    for (let j=Math.floor(i*n/bars); j<Math.floor((i+1)*n/bars); j++) {
+      const k = start + j*2;
+      const sample = bytes.charCodeAt(k) | bytes.charCodeAt(k+1)<<8;
+      peak = Math.max(peak, Math.abs(sample<<16>>16));
+    }
+    return Math.sqrt(peak);
+  });
+  const scale = 86/Math.max(1,...peaks);
+  return fraction => {
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+    peaks.forEach((v,i) => {
+      ctx.fillStyle = i/bars < fraction ? "#b8f1d0" : "#7ea5a5";
+      const height = Math.max(5, v*scale);
+      ctx.fillRect(i*6, (92-height)/2, 4, height);
+    });
+  };
+}
+
+function player(clip, i) {
+  const row = element("div", $("#players"));
+  row.className = "player";
+  element("b",row,letters[i]);
+  const button = element("button",row);
+  const track = element("div",row);
+  track.className = "track";
+  const paint = waveform(clip, element("canvas",track));
+  const slider = element("input",track);
+  const time = element("time",row);
+  const length = clip.metrics.seconds;
+  const audio = new Audio("data:audio/wav;base64," + clip.wav);
+  const entry = {audio, ends:clip.sentence_ends, update};
+  slider.type = "range";
+  slider.min = 0;
+  slider.max = length;
+  slider.step = 0.1;
+  slider.setAttribute("aria-label",letters[i]+" 播放位置");
+  slider.oninput = () => { audio.currentTime = Number(slider.value); };
+  button.onclick = () => {
+    if (!audio.paused) return audio.pause();
+    for (const other of players) other.audio.pause();
+    audio.play().catch(e => {
+      if (e.name !== "AbortError") $("#help").textContent = "無法播放音訊，請用瀏覽器開啟完整的 HTML 檔案。";
+    });
+  };
+  function update() {
+    slider.value = audio.currentTime;
+    slider.setAttribute("aria-valuetext",clock(audio.currentTime));
+    time.textContent = clock(audio.currentTime)+" / "+clock(length);
+    paint(audio.currentTime/length);
+    if (!audio.paused) highlight(clip.sentence_ends.findIndex(t => t > audio.currentTime*settings.sample_rate));
+  }
+  function toggle() {
+    button.setAttribute("aria-label",(audio.paused ? "播放 " : "暫停 ")+letters[i]);
+    const path = audio.paused ? "M6 3L21 12L6 21Z" : "M5 4H10V20H5ZM14 4H19V20H14Z";
+    button.innerHTML = '<svg aria-hidden="true" viewBox="0 0 24 24"><path d="'+path+'"/></svg>';
+  }
+  audio.onplaying = () => {
+    if (!players.includes(entry)) return;
+    answers[current].played[i] = true;
+    refresh();
+  };
+  audio.onplay = audio.onpause = toggle;
+  audio.ontimeupdate = update;
+  toggle();
+  update();
+  return entry;
+}
+
+function highlight(i) {
+  Array.from($("#text").children).forEach((el,j) => el.classList.toggle("active",i===j));
+}
+
+function show(index) {
+  for (const p of players) p.audio.pause();
+  current = index;
+  const trial = trials[index], answer = answers[index];
+  $("#part").textContent = String(index+1).padStart(2,"0")+" / "+String(trials.length).padStart(2,"0");
+  $("#title").textContent = trial.passage.title;
+  $("#players").replaceChildren();
+  players = order[index].map((arm,i) => player(trial[arm],i));
+  $("#text").replaceChildren();
+  trial.sentences.forEach((text,i) => {
+    const sentence = element("span",$("#text"),text);
+    sentence.setAttribute("role","button");
+    sentence.tabIndex = 0;
+    sentence.onclick = () => {
+      for (const p of players) {
+        p.audio.currentTime = i ? p.ends[i-1]/settings.sample_rate : 0;
+        p.update();
+      }
+      highlight(i);
+    };
+    sentence.onkeydown = e => {
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); sentence.click(); }
+    };
+  });
+  for (const el of document.querySelectorAll(".choice input")) {
+    el.checked = answer.votes[el.name] === el.value;
+  }
+  $("#notes").value = answer.notes;
+  if (revealed) {
+    const facts = $("#facts");
+    facts.hidden = false;
+    facts.replaceChildren();
+    order[index].forEach((arm,i) => {
+      const clip = trial[arm], m = clip.metrics;
+      const link = element("a",facts,letters[i]+" · "+names[arm]+" ↓ WAV");
+      link.download = (index+1)+"-"+arm+".wav";
+      link.href = players[i].audio.src;
+      const span = m.pitch_span == null ? "無法估計" : m.pitch_span.toFixed(1)+" 半音";
+      element("p",facts,"音高跨度 "+span+"　最長停頓 "+m.longest_pause_ms+" ms");
+    });
+    element("small",facts,"音高為估計值。跨度大不一定更自然。");
+  }
+  refresh();
+}
+
+function refresh() {
+  const count = answers.filter(complete).length;
+  $("#progress").textContent = revealed ? "已揭曉" : "已評 "+count+" / "+trials.length+" 篇";
+  Array.from($("nav").children).forEach((btn,i) => {
+    if (i===current) btn.setAttribute("aria-current","step");
+    else btn.removeAttribute("aria-current");
+    btn.textContent = (complete(answers[i]) ? "✓ " : "0"+(i+1)+" ")+trials[i].passage.genre;
+  });
+  const answer = answers[current];
+  $("#next").disabled = !complete(answer);
+  $("#next").textContent = count===trials.length ? "揭曉所有版本" : "下一篇 →";
+  $("#help").textContent = !answer.played.every(Boolean) ? "請先播放 A 和 B" :
+    !complete(answer) ? "請完成四項評分" : count===trials.length ? "揭曉後將鎖定評分" : "";
+}
+
+for (const [key,label] of Object.entries(questions)) {
+  const row = element("div",$("#votes"));
+  row.className = "choice";
+  row.setAttribute("role","radiogroup");
+  row.setAttribute("aria-label",label);
+  element("b",row,label);
+  for (const option of [...letters,"tie"]) {
+    const choice = element("label",row);
+    const input = element("input",choice);
+    input.type = "radio";
+    input.autocomplete = "off";
+    input.name = key;
+    input.value = option;
+    input.onchange = () => { answers[current].votes[key] = option; refresh(); };
+    element("span",choice,option==="tie" ? names.tie : option);
+  }
+}
+$("#notes").oninput = e => { answers[current].notes = e.target.value; };
+trials.forEach((_,i) => { element("button",$("nav")).onclick = () => show(i); });
+
+function results() {
+  return trials.map(({plain,guided,...prompt},i) => {
+    const {votes,notes} = answers[i];
+    const mapping = {A:order[i][0], B:order[i][1], tie:"tie"};
+    const preferences = Object.fromEntries(Object.entries(votes).map(([k,v]) => [k,mapping[v]]));
+    const stats = ({metrics,gain_db,sentence_ends}) => ({metrics,gain_db,sentence_ends});
+    return {...prompt, mapping, votes, preferences, notes, plain:stats(plain), guided:stats(guided)};
+  });
+}
+$("#next").onclick = () => {
+  const pending = trials.map((_,i) => (current+i+1)%trials.length).find(i => !complete(answers[i]));
+  if (pending !== undefined) {
+    show(pending);
+  } else {
+    revealed = true;
+    $("fieldset").disabled = true;
+    $("#next").hidden = $("#help").hidden = true;
+    $("#summary").hidden = false;
+    $("#rating").textContent = "這一篇的評分";
+    $("aside .hint").textContent = "原始評分已鎖定。";
+    $("#intro").textContent = "兩版的分句和停頓上限相同，只有逐句引導版加入語氣指令。";
+    const rows = results();
+    for (const [key,label] of Object.entries(questions)) {
+      const row = element("tr",$("tbody"));
+      element("td",row,label);
+      for (const arm of ["plain","guided","tie"]) {
+        element("td",row,rows.filter(r => r.preferences[key]===arm).length);
+      }
+    }
+    show(current);
+  }
+  window.scrollTo(0,0);
+};
+$("#save").onclick = () => {
+  const blob = new Blob([JSON.stringify({settings,questions,results:results()},null,2)],{type:"application/json"});
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = "vivian-narration.json";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href),10000);
+};
+$("footer").textContent = "Qwen3-TTS 1.7B · "+settings.precision.toUpperCase()+" · 24 kHz　每次開啟會重新分配 A、B。評分只保留到關閉或重新整理頁面，請在揭曉後匯出。";
+show(0);
+</script>
+</html>
