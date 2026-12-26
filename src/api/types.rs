@@ -28,7 +28,7 @@ pub struct SpeechRequest {
     #[serde(default)]
     pub model: Option<String>,
 
-    /// Output audio format: "wav" (default) or "pcm".
+    /// Output audio format: "wav" (default), "pcm", "mp3", "flac", "ogg" or "opus".
     #[serde(default = "default_response_format")]
     pub response_format: String,
 

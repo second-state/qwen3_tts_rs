@@ -421,6 +421,10 @@ and print time to first PCM with the local 1.7B model, run
 
 **Voice cloning via API:**
 
+The API clones with any model that includes `speech_tokenizer/`, CustomVoice
+models included (0.6B and 1.7B). A model without a speaker encoder uses a zero
+speaker embedding. The `voice_clone` CLI needs a Base model.
+
 ```bash
 # Encode reference audio as base64
 REF_B64=$(base64 < reference.wav)

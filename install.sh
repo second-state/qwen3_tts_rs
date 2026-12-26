@@ -147,7 +147,7 @@ download_models() {
         MODEL_SIZE="0.6B"
         CUSTOM_VOICE_MODEL="Qwen3-TTS-12Hz-0.6B-CustomVoice"
     fi
-    # Base model is always 0.6B (no 1.7B Base exists)
+    # Voice cloning always uses the 0.6B Base model, whichever size was selected.
     BASE_MODEL="Qwen3-TTS-12Hz-0.6B-Base"
 
     local models_dir="${INSTALL_DIR}/models"

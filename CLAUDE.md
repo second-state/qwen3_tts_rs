@@ -13,9 +13,11 @@ The crate supports two computation backends:
 
 | Model | Capability | Notes |
 |-------|-----------|-------|
-| `Qwen3-TTS-12Hz-0.6B-CustomVoice` | Preset speaker voices | 9 built-in speakers |
+| `Qwen3-TTS-12Hz-0.6B-CustomVoice` | Preset speaker voices | 9 built-in speakers. Talker hidden size 1024 |
 | `Qwen3-TTS-12Hz-0.6B-Base` | Voice cloning (ICL) | Has speaker encoder weights |
-| `Qwen3-TTS-12Hz-1.7B-CustomVoice` | Preset voices + voice instruction control | Supports style instructions like "Speak urgently" |
+| `Qwen3-TTS-12Hz-1.7B-CustomVoice` | Preset voices + voice instruction control | Supports style instructions like "Speak urgently". Talker hidden size 2048 |
+
+The release workflow also packages tokenizers for `Qwen3-TTS-12Hz-1.7B-Base` and `Qwen3-TTS-12Hz-1.7B-VoiceDesign`. Neither is covered by the integration tests.
 
 Available speakers: `serena`, `vivian`, `uncle_fu`, `ryan`, `aiden`, `ono_anna`, `sohee`, `eric`, `dylan`.
 
@@ -80,7 +82,7 @@ Library root. Declares all public modules, enforces mutual exclusivity of backen
 
 ### `src/tensor.rs`
 
-Unified tensor API — the main backend abstraction layer. Wraps either `tch::Tensor` or `MlxArray` behind cfg gates. Exposes a common interface for creation, arithmetic, indexing, reshaping, and extraction that all model code uses.
+Unified tensor API — the main backend abstraction layer. Wraps either `tch::Tensor` or `MlxArray` behind cfg gates. Exposes a common interface for creation, arithmetic, indexing, reshaping, and extraction that all model code uses. Also defines `Device` (`Device::select` parses `auto`, `cpu`, `cuda`, `cuda:N`, `metal`) and `Precision` (`fp32`, `fp16`, `bf16`, `int8`), which back the `--device` and `--precision` options of every binary.
 
 ### `src/config.rs`
 
@@ -104,11 +106,19 @@ High-level model API (`Qwen3TTSModel`). Provides `generate_custom_voice()`, `gen
 
 ### `src/inference.rs`
 
-Core inference engine (`TTSInference`). Loads transformer weights from safetensors, implements autoregressive token generation with KV cache, top-k/temperature sampling, repetition penalty, and codec token extraction. Provides `generate_with_params()`, `generate_with_instruct()`, and `generate_with_icl()`.
+Core inference engine (`TTSInference`). Loads transformer weights from safetensors, implements autoregressive token generation with KV cache, top-k/temperature sampling, and codec token extraction. Provides `generate_with_params()`, `generate_with_instruct()`, `generate_with_xvector()`, and `generate_with_icl()`. The two voice cloning entry points return an error when the speaker embedding length differs from the Talker hidden size.
+
+| Submodule | Description |
+|-----------|-------------|
+| `inference/penalty.rs` | Per-utterance Talker repetition penalty (1.05). On a GPU it is applied with device masks, falling back to the host once one ID repeats more than 8 times. |
+| `inference/profile.rs` | `InferenceProfile`: per-stage wall-clock times for one preset synthesis call, used by `generate_profiled()` and the benchmark example. |
+| `inference/stream.rs` | `stream_with_instruct()`: generates a preset voice and hands 24 kHz PCM to a callback every N codec frames. Backs `stream_frames` in the API. |
 
 ### `src/layers.rs`
 
 Neural network layer implementations: `RMSNorm`, `Linear`, `Embedding`, `Conv1d`, `ConvTranspose1d`, `Snake` activation. All backend-agnostic using the unified `Tensor` type.
+
+`src/layers/int8.rs` holds the weight-only INT8 linear layers selected by `--precision int8` (libtorch CPU only).
 
 ### `src/weights.rs`
 
@@ -118,9 +128,13 @@ Weight management. Loads `.safetensors` files from model directories, provides t
 
 BigVGAN vocoder that converts codec token embeddings to audio waveforms. Implements `ResBlock`, `AMPBlock`, upsampling layers with Snake activation, and the full BigVGAN generator architecture.
 
+`src/vocoder/stream.rs` keeps the per-utterance state (`VocoderStream`) that lets the causal decoder emit audio batch by batch for frame streaming.
+
 ### `src/audio.rs`
 
 Audio I/O and processing utilities. WAV file reading/writing (via `hound`), resampling (via `rubato`), base64 decoding, URL detection, peak normalization, and `AudioInput` parsing.
+
+`src/audio/analysis.rs` provides `SpeechMetrics`: timing, level and approximate pitch measured on mono 24 kHz samples. Used for `prosody_reference` and the quality example.
 
 ### `src/audio_encoder.rs`
 
@@ -136,17 +150,21 @@ ECAPA-TDNN speaker encoder that extracts x-vector speaker embeddings from refere
 |------|-------------|
 | `mod.rs` | Module declaration. |
 | `types.rs` | Request/response types: `SpeechRequest`, `SseAudioDelta`, `SseAudioDone`, `ApiError`, `HealthResponse`, `ModelsResponse`. Maps OpenAI voice names (alloy→serena, echo→ryan, etc.) to Qwen3 speakers. |
-| `routes.rs` | Axum route handlers. `POST /v1/audio/speech` dispatches to `speech_full` (returns complete audio in any format) or `speech_stream` (SSE with base64 PCM chunks). Voice cloning always uses ICL mode. `CloneData` stores speaker embedding as `Vec<f32>` for thread safety. |
+| `routes.rs` | Axum route handlers. `POST /v1/audio/speech` dispatches to `speech_full` (returns complete audio in any format) or `speech_stream` (SSE with base64 PCM chunks; `stream_frames` sends PCM every N codec frames). Voice cloning always uses ICL mode. `CloneData` stores speaker embedding as `Vec<f32>` for thread safety. `zero_speaker_embedding()` supplies the stand-in embedding for models without a speaker encoder. |
 | `encode.rs` | Audio encoding for multiple output formats. `encode_audio()` dispatches to format-specific encoders: WAV (via `write_wav_bytes`), raw PCM (16-bit LE), MP3 (128 kbps CBR, resampled to 44.1 kHz), FLAC (lossless 16-bit), OGG Opus (resampled to 48 kHz, 20ms frames, RFC 7845 headers). |
 | `chunking.rs` | Text chunking. `chunk_text_streaming()` splits aggressively at clause boundaries (≤60 chars) for first chunk, then sentence boundaries for rest. `chunk_text()` convenience wrapper uses uniform sentence-level splitting for non-streaming paths (CLI and API full responses). |
+| `prosody.rs` | `Prosody` options shared by the `tts` CLI and the API: `expressive` (a delivery instruction per sentence, 1.7B CustomVoice only) and `max_pause_ms` (shortens long pauses). Turns text into `Utterance { text, instruction }` items. |
+| `narration.rs` | `Narration` options shared by the `tts` CLI and the API: `emotions`, `emphasis`, `pace`, and measurements from a `prosody_reference` WAV. Converts them into style instructions per paragraph. |
 
 ### `src/bin/` — Binary Targets
 
 | File | Description |
 |------|-------------|
-| `tts.rs` | CLI for preset-voice speech generation. Args: `<model_path> <text> <speaker> <language> [instruction]`. Chunks long text at sentence boundaries (~400 chars), generates per chunk, concatenates waveforms. |
-| `voice_clone.rs` | CLI for ICL voice cloning. Args: `<model_path> <reference.wav> <text> <language> <reference_transcript>`. Chunks synthesis text (not reference text), reuses pre-computed reference data across chunks. |
-| `api_server.rs` | Axum HTTP server. Loads model, optional speaker encoder, optional audio encoder. Serves `/health`, `/v1/models`, `/v1/audio/speech`. |
+| `tts.rs` | CLI for preset-voice speech generation. Args: `<model_path> [text] [speaker] [language] [instruction]`, plus `--output`, `--expressive`, `--max-pause-ms`, `--emotion`, `--emphasis`, `--pace`, `--prosody-reference`. Chunks long text at sentence boundaries (~400 chars), generates per chunk, concatenates waveforms. |
+| `voice_clone.rs` | CLI for voice cloning. Args: `<model_path> <reference.wav> [text] [language] [reference_transcript]`. Uses ICL mode when the transcript is given and x-vector-only mode otherwise. Requires the speaker encoder, so it needs a Base model. Chunks synthesis text (not reference text), reuses pre-computed reference data across chunks. Writes `output_voice_clone.wav`. |
+| `api_server.rs` | Axum HTTP server. Loads model, optional speaker encoder, optional audio encoder. Serves `/health`, `/v1/models`, `/v1/audio/speech`. Options: `--host`, `--port`. No authentication. |
+
+All three binaries accept `--device` and `--precision`.
 
 ### `src/backend/` — MLX Backend (only compiled with `--features mlx`)
 
@@ -160,22 +178,44 @@ ECAPA-TDNN speaker encoder that extracts x-vector speaker embeddings from refere
 | `mlx/io.rs` | Safetensors weight loading via mlx-c (must use CPU stream). |
 | `mlx/signal.rs` | STFT implementation for the vocoder's audio processing. |
 
-### `examples/test_weights.rs`
+### `examples/`
 
-Diagnostic tool that loads model weights and prints tensor shapes, counts, and basic statistics. Useful for verifying model files are intact.
+| File | Description |
+|------|-------------|
+| `test_weights.rs` | Diagnostic tool that loads model weights and prints tensor shapes, counts, and basic statistics. Useful for verifying model files are intact. |
+| `benchmark.rs` | Measures end-to-end synthesis separately from model loading: per-stage profile, time to first audio, CPU thread counts, and precision comparisons. |
+| `quality.rs` | Greedy FP32 vs INT8 speech checks. Writes paired WAV files and a report for human review. |
+
+### `tests/` — Opt-in Integration Tests
+
+All are `#[ignore]` and need `models/Qwen3-TTS-12Hz-1.7B-CustomVoice`. Run with `cargo test --release --test <name> -- --ignored`.
+
+| File | Description |
+|------|-------------|
+| `expressive.rs` | End-to-end preset speech through the API handler (WAV and stream) on CPU. tch backend only. `QWEN3_TTS_TEST_PRECISION` selects `fp16`, `bf16` or `int8`. |
+| `incremental.rs` | Time to first audio and greedy waveform parity for frame streaming on CPU. tch backend only. |
+| `profile.rs` | Checks that profiling preserves greedy audio and counts actual steps. `QWEN3_TTS_TEST_DEVICE` selects `cuda:0` or `metal`. |
+
+### `skills/`
+
+Agent skill packaging (`SKILL.md`, `install.md`, `bootstrap.sh`) for using the released binaries from an AI agent.
 
 ---
 
-## Voice Cloning: ICL-Only Architecture
+## Voice Cloning: ICL Architecture
 
-All voice cloning (both CLI and API server) uses **ICL (In-Context Learning)** mode:
+The API server always clones with **ICL (In-Context Learning)** mode:
 
 1. The **audio encoder** (`speech_tokenizer/model.safetensors`) encodes reference audio into codec tokens
 2. The reference text transcript is tokenized alongside the codec tokens
 3. The transformer generates target speech conditioned on both the reference audio and text
-4. `audio_sample_text` (reference transcript) is **required** for all voice cloning requests
+4. `audio_sample_text` (reference transcript) is **required** for all API voice cloning requests
 
-When the speaker encoder is available (Base models), it extracts an x-vector embedding from the reference audio. When absent (CustomVoice models), a **zero embedding** is used as a fallback. This allows voice cloning to work with any model that has an audio encoder.
+When the speaker encoder is available (Base models), it extracts an x-vector embedding from the reference audio. When absent (CustomVoice models), the API server uses a **zero embedding** as a fallback. This allows API voice cloning to work with any model that has an audio encoder.
+
+**The zero embedding must have the Talker hidden size** (`talker_config.hidden_size`: 1024 for 0.6B, 2048 for 1.7B), because the Talker concatenates it with its codec embeddings. Do not size it from `speaker_encoder_config.enc_dim`: CustomVoice configs have no `speaker_encoder_config` section, so that field is only a 1024 default and is wrong for 1.7B. `generate_with_icl()` and `generate_with_xvector()` reject an embedding of any other length with an error.
+
+**The `voice_clone` CLI differs from the API.** It always loads the speaker encoder and fails without one, so it needs a Base model. It uses ICL mode when a reference transcript is given and x-vector-only mode otherwise.
 
 **API server note:** `CloneData` stores speaker embeddings as `Vec<f32>` instead of `Tensor` because tch's raw C pointers are not `Send + Sync`, which is required by `tokio::task::spawn_blocking`. The tensor is reconstructed via `Tensor::from_slice_f32()` inside the blocking task.
 
@@ -336,6 +376,7 @@ Tests cover: core types (Language, Speaker, AudioInput), audio utilities (URL de
 | 3.4 Alternate speaker | 0.6B CustomVoice | `tts <model> "..." Ryan english` | Valid WAV (also used as reference for 3.5) |
 | 3.5 Voice clone CLI | 0.6B Base | `voice_clone <model> ref.wav "..." english "ref text"` | ICL mode, valid WAV |
 | 3.6 Voice clone API | 0.6B CustomVoice | `curl -d @clone_request.json` | HTTP 200, valid WAV, works without speaker encoder |
+| 3.6b Voice clone API (1.7B) | 1.7B CustomVoice | `curl -d @clone_request.json` | HTTP 200, valid WAV, server still answers `/health` afterwards. Not in the integration workflow; run it by hand |
 | 3.7 Instruction (urgent) | 1.7B CustomVoice | `tts <model> "..." Vivian english "Speak urgently"` | Valid WAV with urgent style |
 | 3.8 Instruction (happy) | 1.7B CustomVoice | `tts <model> "..." Vivian english "Speak happily"` | Valid WAV with happy style |
 
@@ -361,9 +402,11 @@ Voice clone requests use `curl -d @clone_request.json` (file-based payload) to a
 
 ### 6. CI Structure
 
-- **`.github/workflows/ci.yml`** — Build-only, triggered on push/PR. Compiles library + binaries + examples on all 3 platforms. No model downloads or inference.
-- **`.github/workflows/integration.yml`** — Full integration tests, manual `workflow_dispatch` only. Downloads models, generates tokenizer, runs all integration tests including API server tests (WAV, MP3, streaming PCM, voice clone).
-- **`.github/workflows/release.yml`** — Release packaging, triggered on GitHub release publish. Builds for 5 targets (Linux x86_64, x86_64 CUDA, ARM64, ARM64 CUDA, macOS ARM64). Packages `tts`, `voice_clone`, `api_server` binaries with pre-generated tokenizers and platform-specific runtime (libtorch or MLX metallib).
+All three workflows are manual (`workflow_dispatch`). Nothing runs automatically on push or pull request, so run the build and unit tests locally before merging.
+
+- **`.github/workflows/ci.yml`** — Build-only. Compiles library + binaries + examples on all 3 platforms. No model downloads or inference.
+- **`.github/workflows/integration.yml`** — Full integration tests. Downloads models, generates tokenizer, runs all integration tests including API server tests (WAV, MP3, streaming PCM, voice clone).
+- **`.github/workflows/release.yml`** — Release packaging. Takes the release tag as an input and uploads assets to that existing release. Builds for 5 targets (Linux x86_64, x86_64 CUDA, ARM64, ARM64 CUDA, macOS ARM64). Packages `tts`, `voice_clone`, `api_server` binaries with pre-generated tokenizers and platform-specific runtime (libtorch or MLX metallib).
 
 ---
 
@@ -390,3 +433,7 @@ Voice clone requests use `curl -d @clone_request.json` (file-based payload) to a
 10. **MP3 requires MPEG-1 standard sample rates.** The model outputs 24 kHz audio, but MPEG-1 Layer III only supports 32/44.1/48 kHz. Resampling to 44.1 kHz before encoding is mandatory for maximum player compatibility.
 
 11. **Long text chunking must be consistent across all paths.** CLI binaries, API non-streaming, and API streaming all need chunking to avoid `max_codes` truncation. The streaming path already had it; adding it to the other three paths required careful reuse of the same `chunk_text` infrastructure.
+
+12. **An MLX error ends the process.** The wrappers in `src/backend/mlx/ops.rs` do not check return codes and no error handler is installed, so mlx-c's default handler prints the error and calls `exit(-1)`. On the API server one bad tensor shape takes down the whole server instead of returning HTTP 500. Validate shapes in Rust before calling into MLX.
+
+13. **Serde defaults can hide a missing config section.** `speaker_encoder_config.enc_dim` deserializes to 1024 when the section is absent. The zero-embedding fallback used it and worked on 0.6B only by coincidence; on 1.7B CustomVoice it produced a 1024 wide embedding for a 2048 wide Talker and crashed the server on every voice cloning request.

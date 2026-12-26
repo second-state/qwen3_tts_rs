@@ -72,7 +72,11 @@
 //!
 //! ## Features
 //!
-//! - `async`: Enable async support with tokio and reqwest for URL fetching
+//! Exactly one backend must be enabled:
+//!
+//! - `tch-backend` (default): libtorch through `tch`, on Linux and macOS.
+//! - `mlx`: Apple MLX with Metal, on Apple Silicon macOS only. Build with
+//!   `--no-default-features --features mlx`.
 
 #![warn(missing_docs)]
 #![warn(rustdoc::missing_doc_code_examples)]
