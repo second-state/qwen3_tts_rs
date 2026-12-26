@@ -93,7 +93,13 @@ impl Precision {
                     && ffi::mlx_matmul(&mut y.ptr, x.ptr, x.ptr, stream) == 0
                     && ffi::mlx_array_eval(y.ptr) == 0
             };
-            if !ok || y.dtype() != dtype.into() {
+            if !ok {
+                // The probe reads the status itself. Drop the recorded message.
+                let reason = crate::backend::mlx::error::take();
+                tracing::debug!("MLX dtype probe failed: {reason:?}");
+                return Err(unsupported("MLX rejected the requested dtype"));
+            }
+            if y.dtype() != dtype.into() {
                 return Err(unsupported("MLX rejected the requested dtype"));
             }
         }
@@ -709,6 +715,7 @@ impl Tensor {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn conv_transpose1d(
         &self,
         weight: &Tensor,
@@ -739,6 +746,7 @@ impl Tensor {
         Tensor::from_tch(self.inner.reflection_pad1d(pad))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn stft(
         &self,
         n_fft: i64,
@@ -950,7 +958,7 @@ impl Tensor {
     /// Load tensors from a safetensors file.
     pub fn load_safetensors(path: &Path) -> crate::error::Result<Vec<(String, Tensor)>> {
         let map = crate::backend::mlx::io::load_safetensors(path)
-            .map_err(|e| crate::error::Qwen3TTSError::ModelLoad(e))?;
+            .map_err(crate::error::Qwen3TTSError::ModelLoad)?;
         Ok(map
             .into_iter()
             .map(|(name, arr)| (name, Tensor::from_mlx(arr)))
@@ -1170,7 +1178,7 @@ impl Tensor {
             .iter()
             .map(|&d| {
                 if d < 0 {
-                    self.inner.ndim() as i32 + d as i32
+                    self.inner.ndim() + d as i32
                 } else {
                     d as i32
                 }
@@ -1188,7 +1196,7 @@ impl Tensor {
             .iter()
             .map(|&d| {
                 if d < 0 {
-                    self.inner.ndim() as i32 + d as i32
+                    self.inner.ndim() + d as i32
                 } else {
                     d as i32
                 }
@@ -1207,7 +1215,7 @@ impl Tensor {
             .iter()
             .map(|&d| {
                 if d < 0 {
-                    self.inner.ndim() as i32 + d as i32
+                    self.inner.ndim() + d as i32
                 } else {
                     d as i32
                 }
@@ -1380,6 +1388,7 @@ impl Tensor {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn conv_transpose1d(
         &self,
         weight: &Tensor,
@@ -1431,6 +1440,7 @@ impl Tensor {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn stft(
         &self,
         n_fft: i64,

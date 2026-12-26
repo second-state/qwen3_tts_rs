@@ -7,6 +7,7 @@
 //! On Apple Silicon with unified memory, arrays can be used by any device
 //! without explicit transfers.
 
+use super::error::{self, check};
 use super::ffi;
 use std::sync::OnceLock;
 
@@ -34,8 +35,9 @@ impl Drop for MlxStream {
 }
 
 pub(crate) fn metal_available() -> bool {
+    error::install();
     let mut available = false;
-    unsafe { ffi::mlx_metal_is_available(&mut available) };
+    check(unsafe { ffi::mlx_metal_is_available(&mut available) });
     available
 }
 
@@ -50,6 +52,7 @@ pub(crate) fn using_gpu() -> bool {
 /// If `use_gpu` is true and Metal is available, uses the GPU.
 /// Otherwise falls back to CPU.
 pub fn init_mlx(use_gpu: bool) {
+    error::install();
     DEFAULT_STREAM.get_or_init(|| {
         let gpu = use_gpu && metal_available();
         let device_type = if gpu {
@@ -62,7 +65,7 @@ pub fn init_mlx(use_gpu: bool) {
         };
 
         let device = unsafe { ffi::mlx_device_new_type(device_type, 0) };
-        unsafe { ffi::mlx_set_default_device(device) };
+        check(unsafe { ffi::mlx_set_default_device(device) });
 
         let stream = unsafe { ffi::mlx_stream_new_device(device) };
         unsafe { ffi::mlx_device_free(device) };
@@ -74,6 +77,9 @@ pub fn init_mlx(use_gpu: bool) {
 /// Get the default stream for operations.
 /// Panics if `init_mlx` has not been called.
 pub fn default_stream() -> ffi::mlx_stream {
+    // Every operation fetches its stream first, so the handler is in place
+    // before any call that can fail.
+    error::install();
     DEFAULT_STREAM
         .get()
         .expect("MLX not initialized. Call init_mlx() first.")
@@ -83,5 +89,5 @@ pub fn default_stream() -> ffi::mlx_stream {
 /// Synchronize the default stream (wait for all pending operations).
 pub fn synchronize() {
     let stream = default_stream();
-    unsafe { ffi::mlx_synchronize(stream) };
+    check(unsafe { ffi::mlx_synchronize(stream) });
 }

@@ -6,6 +6,7 @@
 //! `MlxArray` provides RAII memory management (Drop) and safe methods
 //! for creating, manipulating, and reading MLX arrays.
 
+use super::error::check;
 use super::ffi;
 use super::stream::default_stream;
 use std::fmt;
@@ -36,7 +37,7 @@ impl Clone for MlxArray {
         // MLX arrays are reference-counted internally.
         // Creating a new handle increments the reference count.
         let mut new_ptr = unsafe { ffi::mlx_array_new() };
-        unsafe { ffi::mlx_array_set(&mut new_ptr, self.ptr) };
+        check(unsafe { ffi::mlx_array_set(&mut new_ptr, self.ptr) });
         Self { ptr: new_ptr }
     }
 }
@@ -143,9 +144,7 @@ impl MlxArray {
     pub fn zeros(shape: &[i32], dtype: ffi::mlx_dtype) -> Self {
         let mut res = Self::empty();
         let s = default_stream();
-        unsafe {
-            ffi::mlx_zeros(&mut res.ptr, shape.as_ptr(), shape.len(), dtype, s);
-        }
+        check(unsafe { ffi::mlx_zeros(&mut res.ptr, shape.as_ptr(), shape.len(), dtype, s) });
         res
     }
 
@@ -153,9 +152,7 @@ impl MlxArray {
     pub fn ones(shape: &[i32], dtype: ffi::mlx_dtype) -> Self {
         let mut res = Self::empty();
         let s = default_stream();
-        unsafe {
-            ffi::mlx_ones(&mut res.ptr, shape.as_ptr(), shape.len(), dtype, s);
-        }
+        check(unsafe { ffi::mlx_ones(&mut res.ptr, shape.as_ptr(), shape.len(), dtype, s) });
         res
     }
 
@@ -163,7 +160,7 @@ impl MlxArray {
     pub fn arange(start: f64, stop: f64, step: f64, dtype: ffi::mlx_dtype) -> Self {
         let mut res = Self::empty();
         let s = default_stream();
-        unsafe { ffi::mlx_arange(&mut res.ptr, start, stop, step, dtype, s) };
+        check(unsafe { ffi::mlx_arange(&mut res.ptr, start, stop, step, dtype, s) });
         res
     }
 
@@ -171,9 +168,9 @@ impl MlxArray {
     pub fn full(shape: &[i32], val: &MlxArray, dtype: ffi::mlx_dtype) -> Self {
         let mut res = Self::empty();
         let s = default_stream();
-        unsafe {
-            ffi::mlx_full(&mut res.ptr, shape.as_ptr(), shape.len(), val.ptr, dtype, s);
-        }
+        check(unsafe {
+            ffi::mlx_full(&mut res.ptr, shape.as_ptr(), shape.len(), val.ptr, dtype, s)
+        });
         res
     }
 
@@ -218,8 +215,7 @@ impl MlxArray {
     /// Evaluate the array (materialize the computation graph).
     /// Must be called before reading data.
     pub fn eval(&self) {
-        let status = unsafe { ffi::mlx_array_eval(self.ptr) };
-        debug_assert_eq!(status, 0, "mlx_array_eval failed");
+        check(unsafe { ffi::mlx_array_eval(self.ptr) });
     }
 
     /// Read float32 data. Calls eval automatically.
@@ -242,11 +238,8 @@ impl MlxArray {
         // A no-op cast can retain zero strides or column-major storage.
         // Require row-major layout before reading the logical element count.
         let mut rows = Self::empty();
-        let status =
-            unsafe { ffi::mlx_contiguous(&mut rows.ptr, self.ptr, false, default_stream()) };
-        assert_eq!(status, 0, "mlx_contiguous failed");
-        let status = unsafe { ffi::mlx_array_eval(rows.ptr) };
-        assert_eq!(status, 0, "mlx_array_eval failed");
+        check(unsafe { ffi::mlx_contiguous(&mut rows.ptr, self.ptr, false, default_stream()) });
+        check(unsafe { ffi::mlx_array_eval(rows.ptr) });
         let ptr = unsafe { ffi::mlx_array_data_int64(rows.ptr) };
         assert!(!ptr.is_null(), "data pointer is null after eval");
         // SAFETY: rows owns the evaluated contiguous i64 storage until the copy completes.
@@ -266,8 +259,7 @@ impl MlxArray {
     pub fn item_f32(&self) -> f32 {
         self.eval();
         let mut val: f32 = 0.0;
-        let status = unsafe { ffi::mlx_array_item_float32(&mut val, self.ptr) };
-        debug_assert_eq!(status, 0, "mlx_array_item_float32 failed");
+        check(unsafe { ffi::mlx_array_item_float32(&mut val, self.ptr) });
         val
     }
 
@@ -275,8 +267,7 @@ impl MlxArray {
     pub fn item_i64(&self) -> i64 {
         self.eval();
         let mut val: i64 = 0;
-        let status = unsafe { ffi::mlx_array_item_int64(&mut val, self.ptr) };
-        debug_assert_eq!(status, 0, "mlx_array_item_int64 failed");
+        check(unsafe { ffi::mlx_array_item_int64(&mut val, self.ptr) });
         val
     }
 
@@ -284,8 +275,7 @@ impl MlxArray {
     pub fn item_i32(&self) -> i32 {
         self.eval();
         let mut val: i32 = 0;
-        let status = unsafe { ffi::mlx_array_item_int32(&mut val, self.ptr) };
-        debug_assert_eq!(status, 0, "mlx_array_item_int32 failed");
+        check(unsafe { ffi::mlx_array_item_int32(&mut val, self.ptr) });
         val
     }
 
@@ -297,7 +287,7 @@ impl MlxArray {
     pub fn astype(&self, dtype: ffi::mlx_dtype) -> Self {
         let mut res = Self::empty();
         let s = default_stream();
-        unsafe { ffi::mlx_astype(&mut res.ptr, self.ptr, dtype, s) };
+        check(unsafe { ffi::mlx_astype(&mut res.ptr, self.ptr, dtype, s) });
         res
     }
 }

@@ -7,6 +7,7 @@
 //! tensor operations on Apple Silicon with Metal GPU acceleration.
 
 pub mod array;
+pub(crate) mod error;
 pub mod ffi;
 pub mod io;
 pub mod ops;

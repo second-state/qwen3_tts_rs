@@ -89,7 +89,23 @@ pub struct mlx_optional_float {
     pub has_value: bool,
 }
 
+/// Receives the message of a failed mlx-c call.
+pub type mlx_error_handler_func =
+    Option<unsafe extern "C" fn(msg: *const c_char, data: *mut c_void)>;
+
 extern "C" {
+    // -----------------------------------------------------------------------
+    // Errors (error.h)
+    // -----------------------------------------------------------------------
+
+    /// Replace the process-wide error handler. A null handler restores the
+    /// default, which prints the message and exits the process.
+    pub fn mlx_set_error_handler(
+        handler: mlx_error_handler_func,
+        data: *mut c_void,
+        dtor: Option<unsafe extern "C" fn(*mut c_void)>,
+    );
+
     // -----------------------------------------------------------------------
     // Array lifecycle
     // -----------------------------------------------------------------------
