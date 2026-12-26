@@ -350,6 +350,10 @@ fn prepare_clone_data(models: &Models, req: &SpeechRequest) -> Result<CloneData,
     // Load WAV and resample to 24kHz
     let (samples, sr) = load_wav_bytes(&audio_bytes)
         .map_err(|e| ApiError::bad_request(format!("Failed to decode audio_sample WAV: {}", e)))?;
+    // The audio encoder cannot convolve an empty signal.
+    if samples.is_empty() {
+        return Err(ApiError::bad_request("audio_sample contains no audio"));
+    }
 
     let se_sr = models.inference.config().speaker_encoder_config.sample_rate;
     let samples = if sr != se_sr {
