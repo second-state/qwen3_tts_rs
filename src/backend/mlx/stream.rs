@@ -59,7 +59,7 @@ pub fn init_mlx(use_gpu: bool) {
             ffi::mlx_device_type::MLX_GPU
         } else {
             if use_gpu {
-                eprintln!("Warning: Metal GPU not available, falling back to CPU");
+                tracing::warn!("Metal GPU not available, falling back to CPU");
             }
             ffi::mlx_device_type::MLX_CPU
         };

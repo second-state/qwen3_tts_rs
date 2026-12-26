@@ -80,6 +80,7 @@ fn open_output(path: &Path, reference: Option<&Handle>) -> anyhow::Result<File> 
 }
 
 fn main() -> anyhow::Result<()> {
+    qwen3_tts_rs::init_cli_logging();
     let Args {
         device,
         precision,

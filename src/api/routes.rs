@@ -155,6 +155,14 @@ pub async fn speech(
         ));
     }
     validate_incremental(&req)?;
+    tracing::info!(
+        chars = req.input.chars().count(),
+        voice = %req.voice,
+        format = %format,
+        stream = req.stream,
+        clone = req.audio_sample.is_some(),
+        "Speech request"
+    );
     let streaming = req.stream;
     let frames = req.stream_frames;
     let speed = req.speed;
@@ -176,6 +184,7 @@ async fn speech_full(
     speed: f32,
     format: &str,
 ) -> Result<Response, ApiError> {
+    let started = std::time::Instant::now();
     let (waveform, sample_rate) = tokio::task::spawn_blocking(move || {
         let mut audio = Vec::new();
         let mut rate = crate::DEFAULT_SAMPLE_RATE;
@@ -189,6 +198,11 @@ async fn speech_full(
     .await
     .map_err(task_error)??;
 
+    tracing::info!(
+        "Generated {:.2}s of audio in {:.2}s",
+        waveform.len() as f64 / sample_rate as f64,
+        started.elapsed().as_secs_f64()
+    );
     let waveform = apply_speed(&waveform, speed);
     let (encoded, content_type) = encode_audio(&waveform, sample_rate, format)
         .map_err(|e| ApiError::internal(format!("Audio encoding error: {e}")))?;
@@ -254,6 +268,7 @@ async fn speech_stream(
     frames: Option<usize>,
 ) -> Result<Response, ApiError> {
     let speech = Arc::new(speech);
+    let started = std::time::Instant::now();
     let stream = async_stream::stream! {
         for chunk in chunks {
             let speech = speech.clone();
@@ -282,6 +297,7 @@ async fn speech_stream(
             }
         }
 
+        tracing::info!("Finished stream in {:.2}s", started.elapsed().as_secs_f64());
         // Final "done" event
         let done = SseAudioDone {
             event_type: "speech.audio.done",

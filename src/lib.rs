@@ -120,6 +120,20 @@ pub use types::{
 /// Crate version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Send the library's diagnostics to stderr for a command-line tool.
+///
+/// The library reports through `tracing` and prints nothing itself. Warnings
+/// show by default. Set `RUST_LOG=debug` to see loading and per-step detail.
+/// Does nothing if a subscriber is already installed.
+pub fn init_cli_logging() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .try_init();
+}
+
 /// Default output sample rate in Hz.
 pub const DEFAULT_SAMPLE_RATE: u32 = 24000;
 

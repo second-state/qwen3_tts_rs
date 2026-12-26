@@ -589,7 +589,7 @@ impl Attention {
                 normalized * q_norm
             } else {
                 // Unknown shape, skip norm
-                println!("Warning: Unexpected q_norm shape {:?}", q_norm_shape);
+                tracing::warn!("Unexpected q_norm shape {:?}", q_norm_shape);
                 normalized
             }
         } else {
@@ -611,7 +611,7 @@ impl Attention {
                 normalized * k_norm
             } else {
                 // Unknown shape, skip norm
-                println!("Warning: Unexpected k_norm shape {:?}", k_norm_shape);
+                tracing::warn!("Unexpected k_norm shape {:?}", k_norm_shape);
                 normalized
             }
         } else {
@@ -700,12 +700,7 @@ impl Attention {
 
         let check_nan = |name: &str, t: &Tensor| {
             let mean: f64 = t.as_tch().mean(Kind::Float).try_into().unwrap_or(f64::NAN);
-            println!(
-                "      attn {}: mean={:.6} nan={}",
-                name,
-                mean,
-                mean.is_nan()
-            );
+            tracing::debug!("attn {}: mean={:.6} nan={}", name, mean, mean.is_nan());
         };
 
         let size = hidden_states.size();
@@ -1024,7 +1019,7 @@ impl TransformerLayer {
                 .try_into()
                 .unwrap_or(f64::NAN);
             let has_nan = mean.is_nan();
-            println!("    {}: mean={:.6} nan={}", name, mean, has_nan);
+            tracing::debug!("{}: mean={:.6} nan={}", name, mean, has_nan);
         };
 
         check_nan("input", hidden_states);

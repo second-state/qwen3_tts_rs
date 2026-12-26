@@ -242,7 +242,7 @@ impl Device {
                 if name != "auto" {
                     anyhow::bail!("Cannot load libtorch_cuda.so: {e}");
                 }
-                eprintln!("Cannot load libtorch_cuda.so, falling back to CPU: {e}");
+                tracing::warn!("Cannot load libtorch_cuda.so, falling back to CPU: {e}");
                 return Ok(Self::Cpu);
             }
         }
@@ -259,7 +259,7 @@ impl Device {
             if name != "auto" {
                 anyhow::bail!("Cannot initialize CUDA device {index}: {e}");
             }
-            eprintln!("CUDA initialization failed, falling back to CPU: {e}");
+            tracing::warn!("CUDA initialization failed, falling back to CPU: {e}");
             return Ok(Self::Cpu);
         }
         Ok(Self::Gpu(index))

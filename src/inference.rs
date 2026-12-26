@@ -129,7 +129,7 @@ fn vocoder_input(frames: &[Tensor], reference: &[Vec<i64>]) -> Option<Tensor> {
         .sum_dim(&[0, 1], false)
         .f64_value(&[]) as usize;
     if out_of_range > 0 {
-        println!("Warning: {out_of_range} codes out of range [0, 2048), clamped");
+        tracing::warn!("{out_of_range} codes out of range [0, 2048), clamped");
     }
     Some(clamped.unsqueeze(0))
 }
@@ -207,9 +207,12 @@ impl CodePredictor {
         let rms_norm_eps = config.rms_norm_eps;
         let num_code_groups = config.num_code_groups as i64;
 
-        println!(
+        tracing::debug!(
             "Loading CodePredictor with {} layers, hidden_size={}, num_heads={}, num_kv_heads={}",
-            num_layers, hidden_size, num_heads, num_kv_heads
+            num_layers,
+            hidden_size,
+            num_heads,
+            num_kv_heads
         );
 
         // Load codec embeddings (15 for codes 1-15)
@@ -221,10 +224,7 @@ impl CodePredictor {
                 .ok_or_else(|| Qwen3TTSError::ModelLoad(format!("Missing {key}")))?;
             code_embeddings.push(tensor);
         }
-        println!(
-            "  Loaded {} code_predictor embeddings",
-            code_embeddings.len()
-        );
+        tracing::debug!("Loaded {} code_predictor embeddings", code_embeddings.len());
 
         // Load transformer layers
         let mut layers = Vec::new();
@@ -243,7 +243,7 @@ impl CodePredictor {
             })?;
             layers.push(layer);
         }
-        println!("  Loaded {} code_predictor layers", layers.len());
+        tracing::debug!("Loaded {} code_predictor layers", layers.len());
 
         // Load final norm
         let norm_weight = weights
@@ -260,7 +260,7 @@ impl CodePredictor {
                 .ok_or_else(|| Qwen3TTSError::ModelLoad(format!("Missing {key}")))?;
             lm_heads.push(head);
         }
-        println!("  Loaded {} code_predictor LM heads", lm_heads.len());
+        tracing::debug!("Loaded {} code_predictor LM heads", lm_heads.len());
 
         // Load optional small_to_mtp_projection (present in 1.7B+ models)
         let small_to_mtp_projection = weights.linear_with_bias(
@@ -268,7 +268,7 @@ impl CodePredictor {
             weights.get("talker.code_predictor.small_to_mtp_projection.bias"),
         );
         if small_to_mtp_projection.is_some() {
-            println!("  Loaded small_to_mtp_projection");
+            tracing::debug!("Loaded small_to_mtp_projection");
         }
 
         // Create rotary embedding
@@ -410,7 +410,7 @@ impl TalkerModel {
                 128
             };
 
-        println!(
+        tracing::debug!(
             "Loading TalkerModel with {} layers, hidden_size={}, num_heads={}, num_kv_heads={}, head_dim={}",
             num_layers, hidden_size, num_heads, num_kv_heads, head_dim
         );
@@ -465,7 +465,7 @@ impl TalkerModel {
             })?;
             layers.push(layer);
         }
-        println!("  Loaded {} transformer layers", layers.len());
+        tracing::debug!("Loaded {} transformer layers", layers.len());
 
         // Load final layer norm
         let norm_weight = weights
@@ -474,7 +474,7 @@ impl TalkerModel {
         let norm = RMSNorm::from_weights(norm_weight, rms_norm_eps);
         let codec_head = required_linear("talker.codec_head.weight", None)?;
         let code_predictor = CodePredictor::load_prepared(weights, &config.code_predictor_config)?;
-        println!("  Loaded code_predictor");
+        tracing::debug!("Loaded code_predictor");
 
         // Create rotary embedding
         let rotary_emb = RotaryEmbedding::new(
@@ -613,8 +613,8 @@ impl TalkerModel {
         // Concatenate all phases
         let input_embeddings = Tensor::cat(&[role_embed, phase2, phase3, phase4], 1);
 
-        println!(
-            "  Built input embeddings: {} positions (3 role + 6 codec_prefix + {} text + 1 eos + 1 bos)",
+        tracing::debug!(
+            "Built input embeddings: {} positions (3 role + 6 codec_prefix + {} text + 1 eos + 1 bos)",
             input_embeddings.size()[1],
             num_text_tokens
         );
@@ -719,8 +719,8 @@ impl TalkerModel {
         // Concatenate all phases
         let input_embeddings = Tensor::cat(&[role_embed, phase2, phase3, phase4], 1);
 
-        println!(
-            "  Built input embeddings (xvector): {} positions (3 role + 6 codec_prefix + {} text + 1 eos + 1 bos)",
+        tracing::debug!(
+            "Built input embeddings (xvector): {} positions (3 role + 6 codec_prefix + {} text + 1 eos + 1 bos)",
             input_embeddings.size()[1],
             num_text_tokens
         );
@@ -853,14 +853,14 @@ impl TalkerModel {
         // Concatenate all phases
         let input_embeddings = Tensor::cat(&[role_embed, phase2, phase3, phase4, phase5], 1);
 
-        println!(
-            "  Built ICL input embeddings: {} positions (3 role + 6 codec_prefix + {} text + {} codec + 1 bos)",
+        tracing::debug!(
+            "Built ICL input embeddings: {} positions (3 role + 6 codec_prefix + {} text + {} codec + 1 bos)",
             input_embeddings.size()[1],
             text_len,
             codec_len
         );
-        println!(
-            "    ref_pure={} tokens, synth_pure={} tokens, ref_codec={} frames",
+        tracing::debug!(
+            "ref_pure={} tokens, synth_pure={} tokens, ref_codec={} frames",
             ref_pure.len(),
             synth_pure.len(),
             num_ref_frames
@@ -947,7 +947,7 @@ impl TalkerModel {
 
             // Check EOS on code 0 only
             if code_0 == eos_code {
-                println!("  EOS detected at step {}", step);
+                tracing::debug!("EOS detected at step {}", step);
                 break;
             }
 
@@ -973,7 +973,7 @@ impl TalkerModel {
             }
 
             if step % 10 == 0 {
-                println!("  Generated {} code frames", step + 1);
+                tracing::debug!("Generated {} code frames", step + 1);
             }
         }
 
@@ -1083,7 +1083,7 @@ impl TTSInference {
         // source map on the host to avoid a second copy of the model in VRAM.
         let weights: HashMap<String, Tensor> = tensors.into_iter().collect();
 
-        println!("Loaded {} weight tensors", weights.len());
+        tracing::debug!("Loaded {} weight tensors", weights.len());
 
         // Load the Talker model
         let talker =
@@ -1095,28 +1095,28 @@ impl TTSInference {
                 .join("speech_tokenizer")
                 .join("model.safetensors");
             if vocoder_path.exists() {
-                println!("Loading vocoder from: {}", vocoder_path.display());
+                tracing::debug!("Loading vocoder from: {}", vocoder_path.display());
                 match load_vocoder_weights(&vocoder_path, device) {
                     Ok(vocoder_weights) => {
                         let vocoder_config = VocoderConfig::default();
                         match Vocoder::load(&vocoder_weights, vocoder_config, device) {
                             Ok(v) => {
-                                println!("Vocoder loaded successfully");
+                                tracing::debug!("Vocoder loaded successfully");
                                 Some(v)
                             }
                             Err(e) => {
-                                println!("Warning: Failed to load vocoder: {}", e);
+                                tracing::warn!("Failed to load vocoder: {}", e);
                                 None
                             }
                         }
                     }
                     Err(e) => {
-                        println!("Warning: Failed to load vocoder weights: {}", e);
+                        tracing::warn!("Failed to load vocoder weights: {}", e);
                         None
                     }
                 }
             } else {
-                println!(
+                tracing::debug!(
                     "No vocoder found at {}, using placeholder audio",
                     vocoder_path.display()
                 );
@@ -1158,12 +1158,12 @@ impl TTSInference {
     fn decode_codes_to_audio(&self, codes: &[Tensor], reference: &[Vec<i64>]) -> Option<Vec<f32>> {
         let vocoder = self.vocoder.as_ref()?;
         let codes_tensor = vocoder_input(codes, reference)?;
-        println!("Decoding audio with vocoder...");
-        println!("Codes tensor shape: {:?}", codes_tensor.size());
+        tracing::debug!("Decoding audio with vocoder...");
+        tracing::debug!("Codes tensor shape: {:?}", codes_tensor.size());
 
         // Decode with vocoder
         let audio_tensor = vocoder.decode(&codes_tensor);
-        println!("Vocoder output shape: {:?}", audio_tensor.size());
+        tracing::debug!("Vocoder output shape: {:?}", audio_tensor.size());
 
         // Convert tensor to Vec<f32>
         let audio_len = audio_tensor.numel();
@@ -1172,7 +1172,7 @@ impl TTSInference {
             .to_dtype(DType::Float32)
             .to_vec_f32();
 
-        println!("Decoded {} audio samples", waveform.len());
+        tracing::debug!("Decoded {} audio samples", waveform.len());
 
         Some(waveform)
     }
@@ -1262,11 +1262,14 @@ impl TTSInference {
         let tts_bos_id = self.config.tts_bos_token_id as i64;
         let tts_eos_id = self.config.tts_eos_token_id as i64;
 
-        println!(
+        tracing::debug!(
             "Speaker: {} (id={}), Language: {} (id={})",
-            speaker, speaker_id, language, language_id
+            speaker,
+            speaker_id,
+            language,
+            language_id
         );
-        println!(
+        tracing::debug!(
             "Codec tokens: eos={}, think={}, think_bos={}, think_eos={}, pad={}, bos={}",
             codec_eos_id,
             codec_think_id,
@@ -1275,9 +1278,11 @@ impl TTSInference {
             codec_pad_id,
             codec_bos_id
         );
-        println!(
+        tracing::debug!(
             "TTS tokens: pad={}, bos={}, eos={}",
-            tts_pad_id, tts_bos_id, tts_eos_id
+            tts_pad_id,
+            tts_bos_id,
+            tts_eos_id
         );
 
         // Build token sequence manually to ensure special tokens are correct.
@@ -1303,7 +1308,7 @@ impl TTSInference {
         token_ids_i64.extend_from_slice(&[im_end, newline_id, im_start, assistant_id, newline_id]);
         trace.mark(Stage::Tokenization, &[]);
 
-        println!(
+        tracing::debug!(
             "Token sequence: {} tokens, first 3 = {:?}, text = {} tokens, last 5 = {:?}",
             token_ids_i64.len(),
             &token_ids_i64[..3],
@@ -1312,7 +1317,7 @@ impl TTSInference {
         );
 
         // Build dual-stream input embeddings
-        println!("Building input embeddings...");
+        tracing::debug!("Building input embeddings...");
         trace.mark(Stage::Reset, &[]);
         let input_embeddings = self.talker.build_input_embeddings(
             &token_ids_i64,
@@ -1333,9 +1338,11 @@ impl TTSInference {
         trace.mark(Stage::Embedding, &[&input_embeddings, &tts_pad_embed]);
 
         // Generate codes autoregressively
-        println!(
+        tracing::debug!(
             "Generating audio codes (temp={}, top_k={}, max={})...",
-            sampling.temperature, sampling.top_k, max_codes
+            sampling.temperature,
+            sampling.top_k,
+            max_codes
         );
         let codes = self.talker.generate_codes_traced(
             &input_embeddings,
@@ -1345,7 +1352,7 @@ impl TTSInference {
             &tts_pad_embed,
             trace,
         );
-        println!("Generated {} code frames", codes.len());
+        tracing::debug!("Generated {} code frames", codes.len());
 
         // Convert codes to audio using vocoder
         let sample_rate = 24000u32;
@@ -1354,11 +1361,11 @@ impl TTSInference {
             trace.mark(Stage::Vocoder, &[]);
             audio
         } else if codes.is_empty() {
-            println!("Warning: No codes generated, returning silence");
+            tracing::warn!("No codes generated, returning silence");
             vec![0.0; sample_rate as usize * 2]
         } else {
             // Placeholder synthesis when vocoder not loaded
-            println!("Warning: Vocoder not loaded, using placeholder synthesis");
+            tracing::warn!("Vocoder not loaded, using placeholder synthesis");
             let samples_per_frame = 200;
             let codebook_size = self.config.talker_config.code_predictor_config.vocab_size as f32;
             let mut samples = Vec::new();
@@ -1377,7 +1384,7 @@ impl TTSInference {
             samples
         };
 
-        println!(
+        tracing::debug!(
             "Generated {} samples ({:.2} seconds)",
             waveform.len(),
             waveform.len() as f64 / sample_rate as f64
@@ -1433,7 +1440,7 @@ impl TTSInference {
             max_codes,
             &mut (),
         )?;
-        println!("Generated {} code frames", codes.len());
+        tracing::debug!("Generated {} code frames", codes.len());
 
         // Decode with vocoder
         let sample_rate = 24000u32;
@@ -1441,7 +1448,7 @@ impl TTSInference {
             .decode_codes_to_audio(&codes, &[])
             .unwrap_or_else(|| vec![0.0; sample_rate as usize * 2]);
 
-        println!(
+        tracing::debug!(
             "Generated {} samples ({:.2} seconds)",
             waveform.len(),
             waveform.len() as f64 / sample_rate as f64
@@ -1467,12 +1474,15 @@ impl TTSInference {
         // Get language ID
         let language_id = self.language_id(language)?;
 
-        println!(
+        tracing::debug!(
             "Speaker: {} (id={}), Language: {} (id={})",
-            speaker, speaker_id, language, language_id
+            speaker,
+            speaker_id,
+            language,
+            language_id
         );
         if !instruct.is_empty() {
-            println!("Instruction: \"{}\"", instruct);
+            tracing::debug!("Instruction: \"{}\"", instruct);
         }
 
         // Get special token IDs
@@ -1522,7 +1532,7 @@ impl TTSInference {
         main_token_ids.extend_from_slice(&text_ids);
         main_token_ids.extend_from_slice(&[im_end, newline_id, im_start, assistant_id, newline_id]);
 
-        println!(
+        tracing::debug!(
             "Token sequence: {} instruction + {} main tokens, text = {} tokens",
             instruct_embeddings
                 .as_ref()
@@ -1533,7 +1543,7 @@ impl TTSInference {
         );
 
         // Build dual-stream input embeddings for main text
-        println!("Building input embeddings...");
+        tracing::debug!("Building input embeddings...");
         let main_embeddings = self.talker.build_input_embeddings(
             &main_token_ids,
             speaker_id,
@@ -1654,7 +1664,7 @@ impl TTSInference {
         let tts_bos_id = self.config.tts_bos_token_id as i64;
         let tts_eos_id = self.config.tts_eos_token_id as i64;
 
-        println!("Voice clone: Language: {} (id={})", language, language_id);
+        tracing::debug!("Voice clone: Language: {} (id={})", language, language_id);
 
         // Build token sequence
         let im_start = self.config.im_start_token_id as i64;
@@ -1671,14 +1681,14 @@ impl TTSInference {
         token_ids_i64.extend_from_slice(&text_ids);
         token_ids_i64.extend_from_slice(&[im_end, newline_id, im_start, assistant_id, newline_id]);
 
-        println!(
+        tracing::debug!(
             "Token sequence: {} tokens, text = {} tokens",
             token_ids_i64.len(),
             text_ids.len(),
         );
 
         // Build dual-stream input embeddings with speaker embedding
-        println!("Building input embeddings with speaker x-vector...");
+        tracing::debug!("Building input embeddings with speaker x-vector...");
         let input_embeddings = self.talker.build_input_embeddings_with_xvector(
             &token_ids_i64,
             speaker_embedding,
@@ -1697,9 +1707,11 @@ impl TTSInference {
         let tts_pad_embed = self.talker.embed_text(&[tts_pad_id]);
 
         // Generate codes autoregressively
-        println!(
+        tracing::debug!(
             "Generating audio codes (temp={}, top_k={}, max={})...",
-            temperature, top_k, max_codes
+            temperature,
+            top_k,
+            max_codes
         );
         let codes = self.talker.generate_codes_traced(
             &input_embeddings,
@@ -1709,7 +1721,7 @@ impl TTSInference {
             &tts_pad_embed,
             &mut (),
         );
-        println!("Generated {} code frames", codes.len());
+        tracing::debug!("Generated {} code frames", codes.len());
 
         // Convert codes to audio using vocoder
         let sample_rate = 24000u32;
@@ -1717,7 +1729,7 @@ impl TTSInference {
             .decode_codes_to_audio(&codes, &[])
             .unwrap_or_else(|| vec![0.0; sample_rate as usize * 2]);
 
-        println!(
+        tracing::debug!(
             "Generated {} samples ({:.2} seconds)",
             waveform.len(),
             waveform.len() as f64 / sample_rate as f64
@@ -1760,13 +1772,14 @@ impl TTSInference {
         let tts_bos_id = self.config.tts_bos_token_id as i64;
         let tts_eos_id = self.config.tts_eos_token_id as i64;
 
-        println!(
+        tracing::debug!(
             "ICL voice clone: Language: {} (id={})",
-            language, language_id
+            language,
+            language_id
         );
-        println!("  Reference text: \"{}\"", ref_text);
-        println!("  Synthesis text: \"{}\"", text);
-        println!("  Reference codec frames: {}", ref_codes.len());
+        tracing::debug!("Reference text: \"{}\"", ref_text);
+        tracing::debug!("Synthesis text: \"{}\"", text);
+        tracing::debug!("Reference codec frames: {}", ref_codes.len());
 
         // Build token sequences for ref text and synth text
         let im_start = self.config.im_start_token_id as i64;
@@ -1796,14 +1809,14 @@ impl TTSInference {
             newline_id,
         ]);
 
-        println!(
-            "  ref_text tokens: {}, synth_text tokens: {}",
+        tracing::debug!(
+            "ref_text tokens: {}, synth_text tokens: {}",
             ref_token_ids.len(),
             synth_token_ids.len()
         );
 
         // Build ICL input embeddings
-        println!("Building ICL input embeddings...");
+        tracing::debug!("Building ICL input embeddings...");
         let input_embeddings = self.talker.build_input_embeddings_with_icl(
             &ref_token_ids,
             &synth_token_ids,
@@ -1824,9 +1837,11 @@ impl TTSInference {
         let tts_pad_embed = self.talker.embed_text(&[tts_pad_id]);
 
         // Generate codes autoregressively
-        println!(
+        tracing::debug!(
             "Generating audio codes (temp={}, top_k={}, max={})...",
-            temperature, top_k, max_codes
+            temperature,
+            top_k,
+            max_codes
         );
         let generated_codes = self.talker.generate_codes_traced(
             &input_embeddings,
@@ -1836,21 +1851,23 @@ impl TTSInference {
             &tts_pad_embed,
             &mut (),
         );
-        println!("Generated {} code frames", generated_codes.len());
+        tracing::debug!("Generated {} code frames", generated_codes.len());
 
         // Prepend reference codes to generated codes for joint decoding
         let ref_len = ref_codes.len();
         let gen_len = generated_codes.len();
         let total_len = ref_len + gen_len;
-        println!(
+        tracing::debug!(
             "Concatenating: {} ref + {} generated = {} total frames",
-            ref_len, gen_len, total_len
+            ref_len,
+            gen_len,
+            total_len
         );
 
         // Decode with vocoder and trim reference portion
         let sample_rate = 24000u32;
         let waveform = if gen_len == 0 {
-            println!("Warning: No codes generated, returning silence");
+            tracing::warn!("No codes generated, returning silence");
             vec![0.0; sample_rate as usize * 2]
         } else if let Some(full_waveform) = self.decode_codes_to_audio(&generated_codes, ref_codes)
         {
@@ -1858,19 +1875,19 @@ impl TTSInference {
             // cut = ref_len / total_len * waveform_len
             let cut =
                 (ref_len as f64 / total_len.max(1) as f64 * full_waveform.len() as f64) as usize;
-            println!(
+            tracing::debug!(
                 "Trimming reference portion: cut {} of {} samples",
                 cut,
                 full_waveform.len()
             );
             let trimmed = full_waveform[cut..].to_vec();
-            println!("Final output: {} samples", trimmed.len());
+            tracing::debug!("Final output: {} samples", trimmed.len());
             trimmed
         } else {
             vec![0.0; sample_rate as usize * 2]
         };
 
-        println!(
+        tracing::debug!(
             "Generated {} samples ({:.2} seconds)",
             waveform.len(),
             waveform.len() as f64 / sample_rate as f64

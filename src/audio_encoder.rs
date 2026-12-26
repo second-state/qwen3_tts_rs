@@ -445,7 +445,7 @@ impl AudioEncoder {
     pub fn load(weights_path: &Path, device: Device) -> Result<Self> {
         let config = AudioEncoderConfig::default();
 
-        println!("Loading audio encoder from: {}", weights_path.display());
+        tracing::debug!("Loading audio encoder from: {}", weights_path.display());
         let tensors = Tensor::load_safetensors(weights_path)?;
         let weights: HashMap<String, Tensor> = tensors
             .into_iter()
@@ -454,7 +454,7 @@ impl AudioEncoder {
 
         // Count encoder keys
         let enc_count = weights.keys().filter(|k| k.starts_with("encoder.")).count();
-        println!("  Found {} encoder weight tensors", enc_count);
+        tracing::debug!("Found {} encoder weight tensors", enc_count);
 
         // Load conv encoder layers (0-14)
         let mut conv_layers = Vec::new();
@@ -572,7 +572,7 @@ impl AudioEncoder {
             .shallow_clone();
         conv_layers.push(EncoderConvLayer::Conv(CausalConv1d::from_weights(w, b)));
 
-        println!("  Loaded {} conv encoder layers", conv_layers.len());
+        tracing::debug!("Loaded {} conv encoder layers", conv_layers.len());
 
         // Load transformer layers
         let mut transformer_layers = Vec::new();
@@ -588,14 +588,14 @@ impl AudioEncoder {
                     })?;
             transformer_layers.push(layer);
         }
-        println!("  Loaded {} transformer layers", transformer_layers.len());
+        tracing::debug!("Loaded {} transformer layers", transformer_layers.len());
 
         // Load downsample
         let downsample_weight = weights
             .get("encoder.downsample.conv.weight")
             .ok_or_else(|| Qwen3TTSError::ModelLoad("Missing encoder downsample".into()))?
             .shallow_clone();
-        println!("  Loaded downsample: {:?}", downsample_weight.size());
+        tracing::debug!("Loaded downsample: {:?}", downsample_weight.size());
 
         // Load quantizers
         let semantic_rvq = EncoderRVQ::from_weights(
@@ -606,10 +606,7 @@ impl AudioEncoder {
             device,
         )
         .ok_or_else(|| Qwen3TTSError::ModelLoad("Failed to load semantic RVQ".into()))?;
-        println!(
-            "  Loaded semantic RVQ: {} layers",
-            semantic_rvq.layers.len()
-        );
+        tracing::debug!("Loaded semantic RVQ: {} layers", semantic_rvq.layers.len());
 
         let acoustic_rvq = EncoderRVQ::from_weights(
             &weights,
@@ -619,8 +616,8 @@ impl AudioEncoder {
             device,
         )
         .ok_or_else(|| Qwen3TTSError::ModelLoad("Failed to load acoustic RVQ".into()))?;
-        println!(
-            "  Loaded acoustic RVQ: {} layers (using {})",
+        tracing::debug!(
+            "Loaded acoustic RVQ: {} layers (using {})",
             acoustic_rvq.layers.len(),
             acoustic_rvq.num_valid_layers
         );
@@ -647,7 +644,7 @@ impl AudioEncoder {
             .unsqueeze(0) // [1, T]
             .unsqueeze(0); // [1, 1, T]
 
-        println!("  Audio encoder input: {:?}", waveform.size());
+        tracing::debug!("Audio encoder input: {:?}", waveform.size());
 
         // Conv encoder
         let mut h = waveform;
@@ -658,11 +655,11 @@ impl AudioEncoder {
                 EncoderConvLayer::Elu => h.elu(),
             };
         }
-        println!("  After conv encoder: {:?}", h.size());
+        tracing::debug!("After conv encoder: {:?}", h.size());
 
         // Transpose for transformer: [B, C, T] → [B, T, C]
         let mut h = h.transpose(1, 2);
-        println!("  Before transformer: {:?}", h.size());
+        tracing::debug!("Before transformer: {:?}", h.size());
 
         // Transformer
         for layer in &self.transformer_layers {
@@ -671,7 +668,7 @@ impl AudioEncoder {
 
         // Back to conv format: [B, T, C] → [B, C, T]
         let h = h.transpose(1, 2);
-        println!("  After transformer: {:?}", h.size());
+        tracing::debug!("After transformer: {:?}", h.size());
 
         // Downsample: Conv1d(512→512, k=4, stride=2) with causal padding
         let pad = 4 - 2; // kernel_size - stride = 2
@@ -684,7 +681,7 @@ impl AudioEncoder {
             &[1],
             1,
         );
-        println!("  After downsample: {:?}", h.size());
+        tracing::debug!("After downsample: {:?}", h.size());
 
         // Quantize
         // Semantic: 1 code per frame
@@ -694,7 +691,7 @@ impl AudioEncoder {
 
         // Concatenate: [1, 16, T]
         let all_codes = Tensor::cat(&[semantic_codes, acoustic_codes], 1);
-        println!("  Encoded codes: {:?}", all_codes.size());
+        tracing::debug!("Encoded codes: {:?}", all_codes.size());
 
         // Convert to Vec<Vec<i64>>: frames × 16
         let num_quantizers = all_codes.size()[1] as usize;
@@ -711,8 +708,8 @@ impl AudioEncoder {
             frames.push(frame_codes);
         }
 
-        println!(
-            "  Encoded {} frames × {} quantizers ({:.2} Hz)",
+        tracing::debug!(
+            "Encoded {} frames × {} quantizers ({:.2} Hz)",
             num_frames,
             num_quantizers,
             self.config.sample_rate as f64 * num_frames as f64 / samples.len() as f64
