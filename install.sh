@@ -122,7 +122,7 @@ download_release() {
     unzip -q "${temp_dir}/${zip_name}" -d "${temp_dir}"
 
     cp -r "${temp_dir}/${ASSET_NAME}/"* "${INSTALL_DIR}/"
-    chmod +x "${INSTALL_DIR}/tts" "${INSTALL_DIR}/voice_clone"
+    chmod +x "${INSTALL_DIR}/tts" "${INSTALL_DIR}/voice_clone" "${INSTALL_DIR}/api_server"
 
     rm -rf "$temp_dir"
     ok "Binaries installed to ${INSTALL_DIR}/"
