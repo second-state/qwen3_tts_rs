@@ -395,6 +395,14 @@ impl Speech {
         let instruction = req.instructions.as_deref().unwrap_or_default();
         let clone_data = {
             let models = lock_models(&state);
+            // Reject a misspelled language or voice before generating audio.
+            // A cloning request does not use the preset voice.
+            models
+                .inference
+                .validate_language(req.language.as_deref().unwrap_or("english"))?;
+            if req.audio_sample.is_none() {
+                models.inference.validate_voice(map_voice(&req.voice))?;
+            }
             if req.stream_frames.is_some() {
                 models
                     .inference

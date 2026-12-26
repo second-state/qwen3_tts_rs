@@ -204,6 +204,10 @@ impl IntoResponse for ApiError {
 
 impl From<crate::error::Qwen3TTSError> for ApiError {
     fn from(e: crate::error::Qwen3TTSError) -> Self {
-        ApiError::internal(e.to_string())
+        // A rejected request value is the caller's to correct.
+        match e {
+            crate::error::Qwen3TTSError::InvalidInput(_) => ApiError::bad_request(e.to_string()),
+            _ => ApiError::internal(e.to_string()),
+        }
     }
 }

@@ -999,6 +999,40 @@ pub struct TTSInference {
     precision: Precision,
 }
 
+/// Look up a name in a config ID table, ignoring case. An absent or empty
+/// table means the model has no such choice, so the historical ID 0 applies.
+fn lookup_id(ids: Option<&HashMap<String, u32>>, name: &str, kind: &str) -> Result<i64> {
+    let Some(ids) = ids.filter(|ids| !ids.is_empty()) else {
+        return Ok(0);
+    };
+    if let Some(&id) = ids.get(&name.to_lowercase()) {
+        return Ok(id as i64);
+    }
+    let mut known: Vec<_> = ids.keys().map(String::as_str).collect();
+    known.sort_unstable();
+    Err(Qwen3TTSError::InvalidInput(format!(
+        "Unknown {kind} '{name}'. Available: {}",
+        known.join(", ")
+    )))
+}
+
+#[test]
+fn lookup_id_rejects_unknown_names_only_when_the_model_lists_choices() {
+    let ids = HashMap::from([("vivian".to_string(), 3065), ("ryan".to_string(), 3061)]);
+    assert_eq!(lookup_id(Some(&ids), "Vivian", "voice").unwrap(), 3065);
+    let error = lookup_id(Some(&ids), "vivien", "voice").unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Invalid input: Unknown voice 'vivien'. Available: ryan, vivian"
+    );
+    // Base and VoiceDesign configs have no preset table.
+    assert_eq!(lookup_id(None, "anything", "voice").unwrap(), 0);
+    assert_eq!(
+        lookup_id(Some(&HashMap::new()), "anything", "voice").unwrap(),
+        0
+    );
+}
+
 impl TTSInference {
     /// Create an inference engine with the original FP32 computation.
     pub fn new(model_path: &Path, device: Device) -> Result<Self> {
@@ -1212,24 +1246,10 @@ impl TTSInference {
         trace: &mut impl Trace,
     ) -> Result<(Vec<f32>, u32)> {
         // Get speaker ID
-        let speaker_id = self
-            .config
-            .talker_config
-            .spk_id
-            .as_ref()
-            .and_then(|map| map.get(&speaker.to_lowercase()))
-            .copied()
-            .unwrap_or(0) as i64;
+        let speaker_id = self.speaker_id(speaker)?;
 
         // Get language ID
-        let language_id = self
-            .config
-            .talker_config
-            .codec_language_id
-            .as_ref()
-            .and_then(|map| map.get(&language.to_lowercase()))
-            .copied()
-            .unwrap_or(0) as i64;
+        let language_id = self.language_id(language)?;
 
         // Get codec special token IDs from config
         let codec_eos_id = self.config.talker_config.codec_eos_token_id as i64;
@@ -1442,24 +1462,10 @@ impl TTSInference {
         trace: &mut impl Trace,
     ) -> Result<Vec<Tensor>> {
         // Get speaker ID
-        let speaker_id = self
-            .config
-            .talker_config
-            .spk_id
-            .as_ref()
-            .and_then(|map| map.get(&speaker.to_lowercase()))
-            .copied()
-            .unwrap_or(0) as i64;
+        let speaker_id = self.speaker_id(speaker)?;
 
         // Get language ID
-        let language_id = self
-            .config
-            .talker_config
-            .codec_language_id
-            .as_ref()
-            .and_then(|map| map.get(&language.to_lowercase()))
-            .copied()
-            .unwrap_or(0) as i64;
+        let language_id = self.language_id(language)?;
 
         println!(
             "Speaker: {} (id={}), Language: {} (id={})",
@@ -1577,6 +1583,36 @@ impl TTSInference {
         self.device
     }
 
+    /// Codec ID of a preset voice. A model that lists preset voices rejects
+    /// any other name. A model without presets (Base, VoiceDesign) keeps ID 0.
+    fn speaker_id(&self, speaker: &str) -> Result<i64> {
+        lookup_id(self.config.talker_config.spk_id.as_ref(), speaker, "voice")
+    }
+
+    /// Codec ID of a language. A model that lists languages rejects any other
+    /// name except "auto", which keeps ID 0 as before.
+    fn language_id(&self, language: &str) -> Result<i64> {
+        if language.eq_ignore_ascii_case("auto") {
+            return Ok(0);
+        }
+        lookup_id(
+            self.config.talker_config.codec_language_id.as_ref(),
+            language,
+            "language",
+        )
+    }
+
+    /// Check a preset voice name before generating. See [`Self::validate_language`].
+    pub fn validate_voice(&self, speaker: &str) -> Result<()> {
+        self.speaker_id(speaker).map(drop)
+    }
+
+    /// Check a language name before generating, so a caller can reject a
+    /// misspelled value instead of receiving speech with the wrong setting.
+    pub fn validate_language(&self, language: &str) -> Result<()> {
+        self.language_id(language).map(drop)
+    }
+
     /// Reject a speaker embedding that cannot sit between the Talker's codec
     /// embeddings. A backend shape error would otherwise end the process.
     fn check_speaker_embedding(&self, embedding: &Tensor) -> Result<()> {
@@ -1605,14 +1641,7 @@ impl TTSInference {
     ) -> Result<(Vec<f32>, u32)> {
         self.check_speaker_embedding(speaker_embedding)?;
         // Get language ID
-        let language_id = self
-            .config
-            .talker_config
-            .codec_language_id
-            .as_ref()
-            .and_then(|map| map.get(&language.to_lowercase()))
-            .copied()
-            .unwrap_or(0) as i64;
+        let language_id = self.language_id(language)?;
 
         // Get codec special token IDs from config
         let codec_eos_id = self.config.talker_config.codec_eos_token_id as i64;
@@ -1718,14 +1747,7 @@ impl TTSInference {
     ) -> Result<(Vec<f32>, u32)> {
         self.check_speaker_embedding(speaker_embedding)?;
         // Get language ID
-        let language_id = self
-            .config
-            .talker_config
-            .codec_language_id
-            .as_ref()
-            .and_then(|map| map.get(&language.to_lowercase()))
-            .copied()
-            .unwrap_or(0) as i64;
+        let language_id = self.language_id(language)?;
 
         // Get codec special token IDs
         let codec_eos_id = self.config.talker_config.codec_eos_token_id as i64;
