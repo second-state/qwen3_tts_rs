@@ -1270,28 +1270,27 @@ impl Tensor {
         Tensor::from_mlx(crate::backend::mlx::ops::argmin(&self.inner, dim, keepdim))
     }
 
+    /// The k largest values along `dim`, largest first, with their indices.
+    /// This is the order of PyTorch's `topk` with `sorted = true`.
     pub fn topk(&self, k: i64, dim: i64, _largest: bool, _sorted: bool) -> (Self, Self) {
+        use crate::backend::mlx::ops;
         let dim = if dim < 0 {
             self.inner.ndim() as i64 + dim
         } else {
             dim
         } as i32;
-        // MLX topk returns the k largest values. For smallest, negate first.
-        let values = crate::backend::mlx::ops::topk(&self.inner, k as i32, dim);
-        // MLX topk doesn't return indices separately; use argsort to get them.
-        let sorted_idx = crate::backend::mlx::ops::argsort(&self.inner, dim);
-        // Take the last k indices (largest)
-        let n = self.inner.shape_dim(dim);
-        // For topk, we need to extract the top-k indices from argsort
-        // Take last k elements along the sorted dimension
+        // MLX's own topk returns its values in ascending order, so the entry
+        // at k - 1 is the maximum and not the k-th largest. Sort the negated
+        // input instead: its first k positions are the largest, in order.
+        let order = ops::argsort(&ops::negative(&self.inner), dim);
         let ndim = self.inner.ndim() as usize;
-        let mut top_starts = vec![0i32; ndim];
-        let top_stops = self.inner.shape();
-        let top_strides = vec![1i32; ndim];
-        top_starts[dim as usize] = n - k as i32;
-        let top_indices =
-            crate::backend::mlx::ops::slice(&sorted_idx, &top_starts, &top_stops, &top_strides);
-        (Tensor::from_mlx(values), Tensor::from_mlx(top_indices))
+        let starts = vec![0i32; ndim];
+        let mut stops = self.inner.shape();
+        stops[dim as usize] = k as i32;
+        let strides = vec![1i32; ndim];
+        let indices = ops::slice(&order, &starts, &stops, &strides);
+        let values = ops::take_along_axis(&self.inner, &indices, dim);
+        (Tensor::from_mlx(values), Tensor::from_mlx(indices))
     }
 
     pub fn multinomial(&self, num_samples: i64, _replacement: bool) -> Self {
@@ -1822,6 +1821,18 @@ impl std::ops::AddAssign<Tensor> for Tensor {
 #[cfg(test)]
 mod tests {
     use super::{Device, Precision, Tensor};
+
+    // The sampler reads the k-th largest logit at index k - 1, so both
+    // backends must return the largest values first.
+    #[test]
+    fn topk_returns_the_largest_values_first_with_their_indices() {
+        Device::select("cpu").unwrap();
+        let x = Tensor::from_slice_f32(&[1., 5., 3., 9., 7., 2.]).view(&[1, 6]);
+        let (values, indices) = x.topk(3, -1, true, true);
+        assert_eq!(values.size(), vec![1, 3]);
+        assert_eq!(values.to_vec_f32(), vec![9., 7., 5.]);
+        assert_eq!(indices.to_vec_i64(), vec![3, 4, 1]);
+    }
 
     #[test]
     fn int8_is_only_available_on_libtorch_cpu() {
