@@ -106,7 +106,7 @@ High-level model API (`Qwen3TTSModel`). Provides `generate_custom_voice()`, `gen
 
 ### `src/inference.rs`
 
-Core inference engine (`TTSInference`). Loads transformer weights from safetensors, implements autoregressive token generation with KV cache, top-k/temperature sampling, and codec token extraction. Provides `generate_with_params()`, `generate_with_instruct()`, `generate_with_xvector()`, and `generate_with_icl()`. The two voice cloning entry points return an error when the speaker embedding length differs from the Talker hidden size.
+Core inference engine (`TTSInference`). Loads transformer weights from safetensors, implements autoregressive token generation with KV cache, top-k/temperature sampling, and codec token extraction. Provides `generate_with_params()`, `generate_with_instruct()`, `generate_with_xvector()`, and `generate_with_icl()`. The two voice cloning entry points return an error when the speaker embedding length differs from the Talker hidden size. Speaker and language names resolve through `lookup_id()`, which rejects a name the model does not list; `validate_voice()` and `validate_language()` expose that check. Diagnostics go through `tracing` (debug level), not stdout.
 
 | Submodule | Description |
 |-----------|-------------|
@@ -150,7 +150,7 @@ ECAPA-TDNN speaker encoder that extracts x-vector speaker embeddings from refere
 |------|-------------|
 | `mod.rs` | Module declaration. |
 | `types.rs` | Request/response types: `SpeechRequest`, `SseAudioDelta`, `SseAudioDone`, `ApiError`, `HealthResponse`, `ModelsResponse`. Maps OpenAI voice names (alloy→serena, echo→ryan, etc.) to Qwen3 speakers. |
-| `routes.rs` | Axum route handlers. `POST /v1/audio/speech` dispatches to `speech_full` (returns complete audio in any format) or `speech_stream` (SSE with base64 PCM chunks; `stream_frames` sends PCM every N codec frames). Voice cloning always uses ICL mode. `CloneData` stores speaker embedding as `Vec<f32>` for thread safety. `zero_speaker_embedding()` supplies the stand-in embedding for models without a speaker encoder. |
+| `routes.rs` | Axum route handlers. `POST /v1/audio/speech` dispatches to `speech_full` (returns complete audio in any format) or `speech_stream` (SSE with base64 PCM chunks; `stream_frames` sends PCM every N codec frames). Voice cloning always uses ICL mode. `CloneData` stores speaker embedding as `Vec<f32>` for thread safety. `zero_speaker_embedding()` supplies the stand-in embedding for models without a speaker encoder. Rejects unknown voices and languages and empty reference audio with HTTP 400. `lock_models()` and `task_error()` keep the server usable after a request panics. Logs one info line per request and one on completion. |
 | `encode.rs` | Audio encoding for multiple output formats. `encode_audio()` dispatches to format-specific encoders: WAV (via `write_wav_bytes`), raw PCM (16-bit LE), MP3 (128 kbps CBR, resampled to 44.1 kHz), FLAC (lossless 16-bit), OGG Opus (resampled to 48 kHz, 20ms frames, RFC 7845 headers). |
 | `chunking.rs` | Text chunking. `chunk_text_streaming()` splits aggressively at clause boundaries (≤60 chars) for first chunk, then sentence boundaries for rest. `chunk_text()` convenience wrapper uses uniform sentence-level splitting for non-streaming paths (CLI and API full responses). |
 | `prosody.rs` | `Prosody` options shared by the `tts` CLI and the API: `expressive` (a delivery instruction per sentence, 1.7B CustomVoice only) and `max_pause_ms` (shortens long pauses). Turns text into `Utterance { text, instruction }` items. |
@@ -172,6 +172,7 @@ All three binaries accept `--device` and `--precision`.
 |------|-------------|
 | `mod.rs` | Backend module root. |
 | `mlx/ffi.rs` | Raw `extern "C"` FFI bindings to the mlx-c library. |
+| `mlx/error.rs` | Replaces mlx-c's error handler, which exits the process, with one that records the message. `check()` turns a failed call into a Rust panic carrying that message. |
 | `mlx/array.rs` | `MlxArray` type with RAII (Drop), Clone, creation helpers, metadata accessors, and eval. |
 | `mlx/ops.rs` | Safe Rust wrappers around FFI operations (matmul, conv, softmax, etc.). |
 | `mlx/stream.rs` | Default Metal/CPU stream management and MLX initialization. |
@@ -311,21 +312,33 @@ MLX convolutions use channels-last (`[N, L, C]`) vs PyTorch channels-first (`[N,
 | `expand()` / `broadcast_to` | Accepts `-1` (keep dim) | Does not accept `-1` | Replace `-1` with actual dim size |
 | Scalar extraction | `tensor.int64_value(&[i, j])` indexes directly | `item_i64()` only on scalar arrays | Slice first, then `item_i64()` |
 | `multinomial` / `random_categorical` | Returns `[..., num_samples]` | Drops last dimension | `expand_dims(&result, &[-1])` after call |
+| `topk` | Values largest first | Values in ascending order | Sort the negated input and take the first k (see `Tensor::topk`) |
+| Errors | Tensor operations panic | mlx-c calls a handler that exits, then returns a status | Install a recording handler and panic on a non-zero status (`mlx/error.rs`) |
 
-### Repetition Penalty (Critical for MLX)
+### Repetition Penalty
 
-Both backends degenerate into infinite repetition with greedy decoding. With stochastic sampling the tch backend escapes randomly, but MLX often gets stuck due to small numerical differences producing lower EOS logits.
+Both backends degenerate into infinite repetition with greedy decoding. Stochastic sampling escapes it.
 
-**Fix**: Apply `repetition_penalty` (default 1.05 from `generation_config.json`):
+Apply `repetition_penalty` (default 1.05 from `generation_config.json`):
 - Positive logits: divide by penalty factor
 - Negative logits: multiply by penalty factor
 
-This is **essential** for convergence on MLX.
+**History:** MLX used to get stuck far more often than tch, and this was blamed on numerical differences in the logits. The real cause was that MLX decoded greedily: `topk` returned its values in ascending order, the sampler read the maximum as the top-k threshold, and every other token was masked out. See lesson 14.
+
+### Error Handling
+
+mlx-c catches each C++ exception, calls a process-wide handler and returns a non-zero status. Its default handler calls `exit(-1)`. `mlx/error.rs` installs a handler that records the message per thread, and every wrapper in `ops.rs`, `array.rs` and `stream.rs` passes its status to `check()`, which panics with the message. This matches tch, whose tensor operations panic on error.
+
+- Wrap every new status-returning FFI call in `check(unsafe { ... })`. An unchecked failure leaves an empty array that fails later with a misleading message.
+- `default_stream()` installs the handler, so it is in place before any operation. Code that calls FFI without a stream (`io.rs`) installs it itself.
+- The API server runs inference inside `spawn_blocking`. A panic there becomes HTTP 500 with the message (`task_error` in `routes.rs`), and `lock_models` recovers the poisoned lock so later requests still work.
+- mlx-c appends ` at <file>:<line>` of its own wrapper source to each message. It is removed, because it is a build-machine path that would reach API clients.
 
 ### Debugging Tips
 
 - Add debug prints comparing tch vs MLX outputs at each pipeline step to find divergence points
-- When MLX generates forever (no EOS), check: (1) repetition penalty implemented? (2) numerical differences in logits?
+- When MLX generates forever (no EOS), check: (1) repetition penalty implemented? (2) is sampling really stochastic? Generate the same input twice; byte-identical audio means greedy decoding. (3) numerical differences in logits?
+- Set `RUST_LOG=debug` to see the per-step progress lines of the library. The binaries only show warnings by default.
 - Use `MlxArray::eval()` explicitly to inspect intermediate values
 - Compare shapes aggressively — many bugs manifest as shape mismatches in matmul or broadcast
 
@@ -358,13 +371,17 @@ tok.backend_tokenizer.save('models/Qwen3-TTS-12Hz-0.6B-CustomVoice/tokenizer.jso
 - **1.1** `cargo build --release` — library + binaries (`tts`, `voice_clone`, `api_server`)
 - **1.2** `cargo build --examples --release` — `test_weights` example
 - **1.3** `cargo fmt --check` — no formatting issues
-- **1.4** `cargo clippy --release -- -D warnings` — no lint warnings
+- **1.4** `cargo clippy --release --all-targets -- -D warnings` — no lint warnings. Run it for both backends; some code only compiles under one feature.
+
+For the MLX backend add `--no-default-features --features mlx` to each command. If `xcode-select -p` points at the Command Line Tools, the Metal compiler is missing; set `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer` for the build.
 
 ### 2. Unit Tests
 
 `cargo test --release` — no model weights required.
 
-Tests cover: core types (Language, Speaker, AudioInput), audio utilities (URL detection, base64 detection, normalization), configuration (defaults, serialization), tokenizer config, model params builder, Snake activation, vocoder config defaults, text chunking strategies.
+Tests cover: core types (Language, Speaker, AudioInput), audio utilities (URL detection, base64 detection, normalization), configuration (defaults, serialization), tokenizer config, model params builder, Snake activation, vocoder config defaults, text chunking strategies, the `topk` ordering contract, voice and language lookup, lock recovery after a panicking request, and (MLX only) error reporting.
+
+Run the unit tests under both backends. Tests that create tensors must call `Device::select("cpu")` first, because MLX has no device until one is selected.
 
 ### 3. Integration Tests (Require Model Weights)
 
@@ -418,7 +435,7 @@ All three workflows are manual (`workflow_dispatch`). Nothing runs automatically
 
 3. **ICL-only voice cloning simplifies the architecture.** Rather than maintaining separate x-vector-only and ICL code paths, using ICL universally with a zero-embedding fallback when the speaker encoder is absent keeps the code clean and works with all model variants.
 
-4. **MLX numerical differences matter.** Small logit differences between backends cause the MLX backend to get stuck in repetition loops. Repetition penalty is essential, not optional.
+4. **Keep the repetition penalty.** Greedy decoding loops on both backends, and the penalty helps the sampler leave a loop. (This lesson originally blamed MLX's repetition loops on numerical differences. See lesson 14 for the actual cause.)
 
 5. **First-chunk-fast streaming.** Splitting the first text chunk at clause boundaries (≤60 chars) rather than sentence boundaries dramatically reduces time-to-first-audio in the streaming API.
 
@@ -434,6 +451,12 @@ All three workflows are manual (`workflow_dispatch`). Nothing runs automatically
 
 11. **Long text chunking must be consistent across all paths.** CLI binaries, API non-streaming, and API streaming all need chunking to avoid `max_codes` truncation. The streaming path already had it; adding it to the other three paths required careful reuse of the same `chunk_text` infrastructure.
 
-12. **An MLX error ends the process.** The wrappers in `src/backend/mlx/ops.rs` do not check return codes and no error handler is installed, so mlx-c's default handler prints the error and calls `exit(-1)`. On the API server one bad tensor shape takes down the whole server instead of returning HTTP 500. Validate shapes in Rust before calling into MLX.
+12. **mlx-c's default error handler ends the process.** It prints the message and calls `exit(-1)`. The wrappers used to ignore status codes, so on the API server one bad tensor shape, or an empty reference recording, took down the whole server. `mlx/error.rs` now records the message and the wrappers panic, which the server turns into HTTP 500. Every new FFI call must go through `check()`.
 
 13. **Serde defaults can hide a missing config section.** `speaker_encoder_config.enc_dim` deserializes to 1024 when the section is absent. The zero-embedding fallback used it and worked on 0.6B only by coincidence; on 1.7B CustomVoice it produced a 1024 wide embedding for a 2048 wide Talker and crashed the server on every voice cloning request.
+
+14. **Check that sampling is random.** MLX's `topk` returns values in ascending order and PyTorch's in descending order. The sampler read index `k - 1` as the k-th largest logit, which on MLX was the maximum, so MLX silently decoded greedily and `temperature` and `top_k` did nothing. The symptom was byte-identical audio for the same input on every run. When wrapping a backend operation, pin its ordering and shape contract with a test that runs on both backends.
+
+15. **A poisoned lock outlives the request that caused it.** The models sit behind one `std::sync::Mutex`. A panic while it is held poisons it, and `lock().map_err(..)` then fails every later request until restart. Generation only reads the models, so recovering the guard is safe.
+
+16. **Fallback IDs hide typos.** An unknown speaker or language used to map to codec ID 0, so a misspelled name returned audio in an unintended voice or language setting. Models that list voices or languages now reject other names (HTTP 400 in the API). `auto` and models without such a table still use ID 0; `auto` is not implemented as a real language-free prompt.
