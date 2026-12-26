@@ -19,7 +19,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine};
 use std::convert::Infallible;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// Shared application state containing loaded models.
 pub struct Models {
@@ -33,6 +33,49 @@ pub struct Models {
 
 /// Thread-safe shared state type.
 pub type AppState = Arc<Mutex<Models>>;
+
+/// Lock the models, also after an earlier request panicked while holding the
+/// lock. Generation only reads the models and keeps its caches per call, so a
+/// poisoned lock still guards valid state. Refusing it would fail every later
+/// request until the server restarts.
+fn lock_models<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Report a failed blocking task as HTTP 500. A backend failure, such as an
+/// MLX or libtorch error, panics inside the task. Pass its message on.
+fn task_error(error: tokio::task::JoinError) -> ApiError {
+    let message = match error.try_into_panic() {
+        Ok(panic) => panic
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+            .unwrap_or_else(|| "Inference task panicked".to_owned()),
+        Err(error) => format!("Task join error: {error}"),
+    };
+    tracing::error!("Speech request failed: {message}");
+    ApiError::internal(message)
+}
+
+#[tokio::test]
+async fn a_panicking_request_becomes_an_error_and_leaves_the_lock_usable() {
+    let state = Arc::new(Mutex::new(0));
+    let shared = state.clone();
+    let error = tokio::task::spawn_blocking(move || {
+        let _guard = shared.lock().unwrap();
+        panic!("MLX error: shapes do not match");
+    })
+    .await
+    .map_err(task_error)
+    .unwrap_err();
+    assert_eq!(error.status, 500);
+    assert_eq!(error.message, "MLX error: shapes do not match");
+
+    // The next request must not see a poisoned lock.
+    assert!(state.is_poisoned());
+    *lock_models(&state) += 1;
+    assert_eq!(*lock_models(&state), 1);
+}
 
 /// GET /health
 pub async fn health() -> Json<HealthResponse> {
@@ -117,7 +160,7 @@ pub async fn speech(
     let speed = req.speed;
     let (speech, chunks) = tokio::task::spawn_blocking(move || Speech::prepare(state, req))
         .await
-        .map_err(|e| ApiError::internal(format!("Task join error: {e}")))??;
+        .map_err(task_error)??;
 
     if streaming {
         speech_stream(speech, chunks, speed, frames).await
@@ -144,7 +187,7 @@ async fn speech_full(
         Ok::<_, ApiError>((audio, rate))
     })
     .await
-    .map_err(|e| ApiError::internal(format!("Task join error: {e}")))??;
+    .map_err(task_error)??;
 
     let waveform = apply_speed(&waveform, speed);
     let (encoded, content_type) = encode_audio(&waveform, sample_rate, format)
@@ -227,7 +270,7 @@ async fn speech_stream(
                 yield Ok::<_, Infallible>(Event::default().data(data));
             }
             let result = worker.await
-                .map_err(|e| ApiError::internal(format!("Task join error: {e}")))
+                .map_err(task_error)
                 .and_then(|result| result);
             if let Err(e) = result {
                 let err_event = SseError { event_type: "error", error: e.message };
@@ -351,9 +394,7 @@ impl Speech {
     fn prepare(state: AppState, req: SpeechRequest) -> Result<(Self, Vec<Utterance>), ApiError> {
         let instruction = req.instructions.as_deref().unwrap_or_default();
         let clone_data = {
-            let models = state
-                .lock()
-                .map_err(|e| ApiError::internal(e.to_string()))?;
+            let models = lock_models(&state);
             if req.stream_frames.is_some() {
                 models
                     .inference
@@ -417,10 +458,7 @@ impl Speech {
             let _ = tx.try_send(samples_to_pcm_bytes(&apply_speed(&waveform, speed)));
             return Ok(());
         };
-        let models = self
-            .state
-            .lock()
-            .map_err(|e| ApiError::internal(e.to_string()))?;
+        let models = lock_models(&self.state);
         if tx.is_closed() {
             return Ok(());
         }
@@ -443,10 +481,7 @@ impl Speech {
     }
 
     fn generate(&self, chunk: Utterance) -> Result<(Vec<f32>, u32), ApiError> {
-        let models = self
-            .state
-            .lock()
-            .map_err(|e| ApiError::internal(e.to_string()))?;
+        let models = lock_models(&self.state);
         let (mut samples, sr) = if let Some(cd) = &self.clone_data {
             let embedding = Tensor::from_slice_f32(&cd.speaker_embedding_data);
             models.inference.generate_with_icl(
