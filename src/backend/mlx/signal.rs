@@ -130,7 +130,7 @@ pub fn stft_magnitude(
         let starts = vec![start];
         let stops = vec![start + n_fft];
         let strides = vec![1i32];
-        let frame = ops::slice(&padded, &starts, &stops, &strides);
+        let frame = ops::slice(padded, &starts, &stops, &strides);
 
         // Apply window
         let windowed = ops::multiply(&frame, window);

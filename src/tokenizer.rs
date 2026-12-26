@@ -401,8 +401,10 @@ mod tests {
 
     #[test]
     fn test_tokenizer_type_detection() {
-        let mut config = TokenizerConfig::default();
-        config.model_type = "qwen3_tts_tokenizer_25hz".to_string();
+        let config = TokenizerConfig {
+            model_type: "qwen3_tts_tokenizer_25hz".to_string(),
+            ..Default::default()
+        };
 
         let tokenizer_type = if config.model_type.contains("25hz") {
             TokenizerType::V1_25Hz

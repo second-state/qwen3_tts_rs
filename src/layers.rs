@@ -170,12 +170,12 @@ impl RMSNorm {
         // Use MLX fused RMS norm kernel for better performance on Apple Silicon
         #[cfg(feature = "mlx")]
         {
-            return Tensor::from_mlx(mlx::ops::fast_rms_norm(
+            Tensor::from_mlx(mlx::ops::fast_rms_norm(
                 x.to_dtype(DType::Float32).as_mlx(),
                 self.weight.as_mlx(),
                 self.eps as f32,
             ))
-            .to_dtype(x.kind());
+            .to_dtype(x.kind())
         }
         #[cfg(not(feature = "mlx"))]
         {
@@ -357,7 +357,7 @@ impl RotaryEmbedding {
                 offset as i32,
             ));
 
-            return (q_rope, k_rope);
+            (q_rope, k_rope)
         }
         #[cfg(not(feature = "mlx"))]
         {
@@ -1190,9 +1190,17 @@ mod tests {
         ] {
             let separate = run(precision, false);
             let packed = run(precision, true);
+            // One packed product and three separate ones can round differently in
+            // reduced precision (one FP16 step on MLX). Allow the same budget
+            // there as against the FP32 reference.
+            let packing = if precision == Precision::Fp32 {
+                1e-5
+            } else {
+                atol
+            };
             for ((actual, original), expected) in packed.iter().zip(&separate).zip(&reference) {
                 assert!(
-                    (actual - original).abs() < 1e-5,
+                    (actual - original).abs() < packing,
                     "{precision}: {actual} vs {original}"
                 );
                 assert!(
@@ -1255,6 +1263,8 @@ mod tests {
 
     #[test]
     fn test_snake_activation() {
+        // MLX needs a device before the first tensor. A no-op on libtorch.
+        Device::select("cpu").unwrap();
         let x = Tensor::from_slice_f32(&[0.0f32, 1.0, 2.0]);
         let alpha = Tensor::from_slice_f32(&[1.0f32, 1.0, 1.0]);
 
