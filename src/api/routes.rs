@@ -263,6 +263,25 @@ struct CloneData {
     ref_text: String,
 }
 
+/// Stand-in speaker embedding for models without a speaker encoder.
+///
+/// The Talker places this vector between codec embeddings in its prompt, so it
+/// must have the Talker hidden size (1024 for 0.6B, 2048 for 1.7B). CustomVoice
+/// configs have no `speaker_encoder_config`, so `enc_dim` is only a default there.
+fn zero_speaker_embedding(config: &crate::config::Qwen3TTSConfig) -> Vec<f32> {
+    vec![0.0; config.talker_config.hidden_size]
+}
+
+#[test]
+fn zero_speaker_embedding_matches_talker_width_without_speaker_encoder_config() {
+    // 1.7B CustomVoice: a 2048 wide Talker and no speaker encoder section.
+    let config: crate::config::Qwen3TTSConfig =
+        serde_json::from_value(serde_json::json!({"talker_config": {"hidden_size": 2048}}))
+            .unwrap();
+    assert_eq!(config.speaker_encoder_config.enc_dim, 1024);
+    assert_eq!(zero_speaker_embedding(&config).len(), 2048);
+}
+
 /// Prepare voice cloning data using ICL mode.
 ///
 /// All voice cloning goes through ICL (in-context learning) which uses the audio encoder
@@ -304,8 +323,7 @@ fn prepare_clone_data(models: &Models, req: &SpeechRequest) -> Result<CloneData,
         })?;
         emb.to_vec_f32()
     } else {
-        let enc_dim = models.inference.config().speaker_encoder_config.enc_dim;
-        vec![0.0f32; enc_dim]
+        zero_speaker_embedding(models.inference.config())
     };
 
     // Encode reference audio to codec tokens

@@ -1577,6 +1577,19 @@ impl TTSInference {
         self.device
     }
 
+    /// Reject a speaker embedding that cannot sit between the Talker's codec
+    /// embeddings. A backend shape error would otherwise end the process.
+    fn check_speaker_embedding(&self, embedding: &Tensor) -> Result<()> {
+        let expected = self.config.talker_config.hidden_size as i64;
+        let actual = embedding.numel();
+        if actual != expected {
+            return Err(Qwen3TTSError::Generation(format!(
+                "Speaker embedding has {actual} values, but this model needs {expected}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Generate speech using a speaker embedding (x-vector) for voice cloning.
     ///
     /// Similar to `generate_with_params` but uses a speaker embedding tensor
@@ -1590,6 +1603,7 @@ impl TTSInference {
         top_k: i64,
         max_codes: i64,
     ) -> Result<(Vec<f32>, u32)> {
+        self.check_speaker_embedding(speaker_embedding)?;
         // Get language ID
         let language_id = self
             .config
@@ -1702,6 +1716,7 @@ impl TTSInference {
         top_k: i64,
         max_codes: i64,
     ) -> Result<(Vec<f32>, u32)> {
+        self.check_speaker_embedding(speaker_embedding)?;
         // Get language ID
         let language_id = self
             .config
