@@ -86,6 +86,14 @@ pub fn default_stream() -> ffi::mlx_stream {
         .ptr
 }
 
+/// Return the buffers MLX keeps for reuse to the system. MLX holds on to
+/// freed memory, so what loading a model allocated and released, such as the
+/// source of a converted weight, otherwise stays in the process for good.
+pub fn clear_cache() {
+    error::install();
+    check(unsafe { ffi::mlx_clear_cache() });
+}
+
 /// Synchronize the default stream (wait for all pending operations).
 pub fn synchronize() {
     let stream = default_stream();

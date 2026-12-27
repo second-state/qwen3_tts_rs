@@ -429,13 +429,13 @@ impl RotaryEmbedding {
             // fast_rope applies RoPE using dim -2 as the sequence dimension.
             // Our inputs are [batch, heads, seq, head_dim], where dim -2 = seq.
             // Do NOT transpose — the layout is already correct.
-            let base = mlx::array::MlxArray::scalar_f32(self._theta as f32);
+            let base = Some(self._theta as f32);
 
             let q_rope = Tensor::from_mlx(mlx::ops::fast_rope(
                 q.as_mlx(),
                 self.dim as i32,
                 false, // GPT-NeoX style (not traditional)
-                Some(&base),
+                base,
                 1.0, // scale
                 offset as i32,
             ));
@@ -443,7 +443,7 @@ impl RotaryEmbedding {
                 k.as_mlx(),
                 self.dim as i32,
                 false,
-                Some(&base),
+                base,
                 1.0,
                 offset as i32,
             ));

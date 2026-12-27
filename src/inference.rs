@@ -1104,13 +1104,23 @@ impl TTSInference {
         let tensors = Tensor::load_safetensors(&weights_path)?;
         // Each layer moves its own weights to the compute device. Keep the
         // source map on the host to avoid a second copy of the model in VRAM.
-        let weights: HashMap<String, Tensor> = tensors.into_iter().collect();
+        #[cfg_attr(not(feature = "mlx"), allow(unused_mut))]
+        let mut weights: HashMap<String, Tensor> = tensors.into_iter().collect();
 
         tracing::debug!("Loaded {} weight tensors", weights.len());
 
         // Load the Talker model
         let talker =
             TalkerModel::load_with_precision(&weights, &config.talker_config, device, precision)?;
+        // MLX INT8 built its own quantized matrices. Release the BF16 ones:
+        // the Talker holds what it still uses, such as the embedding tables.
+        #[cfg(feature = "mlx")]
+        {
+            if precision == Precision::Int8 {
+                weights.retain(|name, _| !name.starts_with("talker."));
+            }
+            crate::backend::mlx::stream::clear_cache();
+        }
 
         // Try to load vocoder
         let vocoder = {
@@ -1601,7 +1611,8 @@ impl TTSInference {
         ))
     }
 
-    /// Get a reference to the loaded model weights.
+    /// Get a reference to the loaded model weights. With INT8 on MLX the
+    /// Talker's entries are absent: they were quantized and released.
     pub fn weights(&self) -> &HashMap<String, Tensor> {
         &self.weights
     }

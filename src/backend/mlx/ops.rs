@@ -649,24 +649,14 @@ pub fn fast_rope(
     x: &MlxArray,
     dims: i32,
     traditional: bool,
-    base: Option<&MlxArray>,
+    base: Option<f32>,
     scale: f32,
     offset: i32,
 ) -> MlxArray {
     let mut res = MlxArray::empty();
-    let opt_base = match base {
-        Some(_b) => {
-            // Extract scalar float from the base array
-            let val = _b.item_f32();
-            ffi::mlx_optional_float {
-                value: val,
-                has_value: true,
-            }
-        }
-        None => ffi::mlx_optional_float {
-            value: 0.0,
-            has_value: false,
-        },
+    let opt_base = ffi::mlx_optional_float {
+        value: base.unwrap_or(0.0),
+        has_value: base.is_some(),
     };
     let freqs_ptr: ffi::mlx_array = std::ptr::null_mut(); // no custom freqs
     check(unsafe {
