@@ -47,6 +47,7 @@ struct Args {
 }
 
 fn main() -> anyhow::Result<()> {
+    qwen3_tts_rs::init_cli_logging();
     let args = Args::parse();
     let model_path = &args.model_path;
     let ref_audio_path = &args.ref_audio;

@@ -6,12 +6,12 @@
 //! This module implements the core neural network layers used by the
 //! TTS model, including attention, MLP, normalization, and vocoder layers.
 
-use std::collections::HashMap;
-use crate::tensor::{Tensor, Device, DType};
-#[cfg(feature = "tch-backend")]
-use tch::nn;
 #[cfg(feature = "mlx")]
 use crate::backend::mlx;
+use crate::tensor::{DType, Device, Tensor};
+use std::collections::HashMap;
+#[cfg(feature = "tch-backend")]
+use tch::nn;
 
 #[cfg(feature = "tch-backend")]
 mod int8;
@@ -170,12 +170,12 @@ impl RMSNorm {
         // Use MLX fused RMS norm kernel for better performance on Apple Silicon
         #[cfg(feature = "mlx")]
         {
-            return Tensor::from_mlx(mlx::ops::fast_rms_norm(
+            Tensor::from_mlx(mlx::ops::fast_rms_norm(
                 x.to_dtype(DType::Float32).as_mlx(),
                 self.weight.as_mlx(),
                 self.eps as f32,
             ))
-            .to_dtype(x.kind());
+            .to_dtype(x.kind())
         }
         #[cfg(not(feature = "mlx"))]
         {
@@ -357,7 +357,7 @@ impl RotaryEmbedding {
                 offset as i32,
             ));
 
-            return (q_rope, k_rope);
+            (q_rope, k_rope)
         }
         #[cfg(not(feature = "mlx"))]
         {
@@ -589,7 +589,7 @@ impl Attention {
                 normalized * q_norm
             } else {
                 // Unknown shape, skip norm
-                println!("Warning: Unexpected q_norm shape {:?}", q_norm_shape);
+                tracing::warn!("Unexpected q_norm shape {:?}", q_norm_shape);
                 normalized
             }
         } else {
@@ -611,7 +611,7 @@ impl Attention {
                 normalized * k_norm
             } else {
                 // Unknown shape, skip norm
-                println!("Warning: Unexpected k_norm shape {:?}", k_norm_shape);
+                tracing::warn!("Unexpected k_norm shape {:?}", k_norm_shape);
                 normalized
             }
         } else {
@@ -700,12 +700,7 @@ impl Attention {
 
         let check_nan = |name: &str, t: &Tensor| {
             let mean: f64 = t.as_tch().mean(Kind::Float).try_into().unwrap_or(f64::NAN);
-            println!(
-                "      attn {}: mean={:.6} nan={}",
-                name,
-                mean,
-                mean.is_nan()
-            );
+            tracing::debug!("attn {}: mean={:.6} nan={}", name, mean, mean.is_nan());
         };
 
         let size = hidden_states.size();
@@ -1024,7 +1019,7 @@ impl TransformerLayer {
                 .try_into()
                 .unwrap_or(f64::NAN);
             let has_nan = mean.is_nan();
-            println!("    {}: mean={:.6} nan={}", name, mean, has_nan);
+            tracing::debug!("{}: mean={:.6} nan={}", name, mean, has_nan);
         };
 
         check_nan("input", hidden_states);
@@ -1190,9 +1185,17 @@ mod tests {
         ] {
             let separate = run(precision, false);
             let packed = run(precision, true);
+            // One packed product and three separate ones can round differently in
+            // reduced precision (one FP16 step on MLX). Allow the same budget
+            // there as against the FP32 reference.
+            let packing = if precision == Precision::Fp32 {
+                1e-5
+            } else {
+                atol
+            };
             for ((actual, original), expected) in packed.iter().zip(&separate).zip(&reference) {
                 assert!(
-                    (actual - original).abs() < 1e-5,
+                    (actual - original).abs() < packing,
                     "{precision}: {actual} vs {original}"
                 );
                 assert!(
@@ -1255,6 +1258,8 @@ mod tests {
 
     #[test]
     fn test_snake_activation() {
+        // MLX needs a device before the first tensor. A no-op on libtorch.
+        Device::select("cpu").unwrap();
         let x = Tensor::from_slice_f32(&[0.0f32, 1.0, 2.0]);
         let alpha = Tensor::from_slice_f32(&[1.0f32, 1.0, 1.0]);
 

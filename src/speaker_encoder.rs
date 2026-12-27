@@ -9,8 +9,8 @@
 
 use crate::config::SpeakerEncoderConfig;
 use crate::error::{Qwen3TTSError, Result};
+use crate::tensor::{DType, Device, Tensor};
 use std::collections::HashMap;
-use crate::tensor::{Tensor, Device, DType};
 
 // Mel spectrogram parameters (from Qwen3 TTS Python reference)
 const MEL_N_FFT: i64 = 1024;
@@ -49,7 +49,14 @@ impl Conv1d {
         // Apply reflect padding first, then convolution with no padding
         // This matches Python's nn.Conv1d(padding="same", padding_mode="reflect")
         let padded = x.reflection_pad1d(&[padding, padding]);
-        padded.conv1d(&self.weight, Some(&self.bias), &[1], &[0], &[dilation], groups)
+        padded.conv1d(
+            &self.weight,
+            Some(&self.bias),
+            &[1],
+            &[0],
+            &[dilation],
+            groups,
+        )
     }
 
     fn forward_no_pad(&self, x: &Tensor) -> Tensor {
@@ -201,8 +208,8 @@ impl Asp {
 
         // Weighted statistics
         let weighted_mean = (x * &attn).sum_dim(&[2i64], false); // [B, C]
-        let weighted_var = ((x - &weighted_mean.unsqueeze(2)).pow_scalar(2.0) * &attn)
-            .sum_dim(&[2i64], false); // [B, C]
+        let weighted_var =
+            ((x - &weighted_mean.unsqueeze(2)).pow_scalar(2.0) * &attn).sum_dim(&[2i64], false); // [B, C]
         let weighted_std = (weighted_var + 1e-6).sqrt();
 
         // Concatenate mean and std → [B, 2C]
@@ -232,11 +239,11 @@ impl SpeakerEncoder {
         config: &SpeakerEncoderConfig,
         device: Device,
     ) -> Result<Self> {
-        println!("Loading SpeakerEncoder...");
+        tracing::debug!("Loading SpeakerEncoder...");
 
         // Load initial convolution
         let initial_conv = Conv1d::load(weights, "speaker_encoder.blocks.0.conv", device)?;
-        println!("  Loaded initial conv");
+        tracing::debug!("Loaded initial conv");
 
         // Load SE-Res2Net blocks (blocks 1, 2, 3)
         let mut se_res2net_blocks = Vec::new();
@@ -254,19 +261,19 @@ impl SpeakerEncoder {
             )?;
             se_res2net_blocks.push(block);
         }
-        println!("  Loaded {} SE-Res2Net blocks", se_res2net_blocks.len());
+        tracing::debug!("Loaded {} SE-Res2Net blocks", se_res2net_blocks.len());
 
         // Load MFA convolution
         let mfa_conv = Conv1d::load(weights, "speaker_encoder.mfa.conv", device)?;
-        println!("  Loaded MFA conv");
+        tracing::debug!("Loaded MFA conv");
 
         // Load Asp
         let asp = Asp::load(weights, "speaker_encoder.asp", device)?;
-        println!("  Loaded Asp");
+        tracing::debug!("Loaded Asp");
 
         // Load final FC
         let fc = Conv1d::load(weights, "speaker_encoder.fc", device)?;
-        println!("  Loaded FC");
+        tracing::debug!("Loaded FC");
 
         // Pre-compute mel filterbank and Hann window
         let mel_basis = create_mel_filterbank(
@@ -279,7 +286,7 @@ impl SpeakerEncoder {
         );
         let hann_window = Tensor::hann_window(MEL_WIN_SIZE, device);
 
-        println!("SpeakerEncoder loaded successfully");
+        tracing::debug!("SpeakerEncoder loaded successfully");
 
         Ok(Self {
             initial_conv,

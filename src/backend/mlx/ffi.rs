@@ -89,7 +89,23 @@ pub struct mlx_optional_float {
     pub has_value: bool,
 }
 
+/// Receives the message of a failed mlx-c call.
+pub type mlx_error_handler_func =
+    Option<unsafe extern "C" fn(msg: *const c_char, data: *mut c_void)>;
+
 extern "C" {
+    // -----------------------------------------------------------------------
+    // Errors (error.h)
+    // -----------------------------------------------------------------------
+
+    /// Replace the process-wide error handler. A null handler restores the
+    /// default, which prints the message and exits the process.
+    pub fn mlx_set_error_handler(
+        handler: mlx_error_handler_func,
+        data: *mut c_void,
+        dtor: Option<unsafe extern "C" fn(*mut c_void)>,
+    );
+
     // -----------------------------------------------------------------------
     // Array lifecycle
     // -----------------------------------------------------------------------
@@ -224,12 +240,7 @@ extern "C" {
         s: mlx_stream,
     ) -> c_int;
 
-    pub fn mlx_expand_dims(
-        res: *mut mlx_array,
-        a: mlx_array,
-        axis: c_int,
-        s: mlx_stream,
-    ) -> c_int;
+    pub fn mlx_expand_dims(res: *mut mlx_array, a: mlx_array, axis: c_int, s: mlx_stream) -> c_int;
 
     pub fn mlx_squeeze_axes(
         res: *mut mlx_array,
@@ -393,19 +404,9 @@ extern "C" {
     ) -> c_int;
 
     // Reduction (all axes)
-    pub fn mlx_sum(
-        res: *mut mlx_array,
-        a: mlx_array,
-        keepdims: bool,
-        s: mlx_stream,
-    ) -> c_int;
+    pub fn mlx_sum(res: *mut mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) -> c_int;
 
-    pub fn mlx_mean(
-        res: *mut mlx_array,
-        a: mlx_array,
-        keepdims: bool,
-        s: mlx_stream,
-    ) -> c_int;
+    pub fn mlx_mean(res: *mut mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) -> c_int;
 
     pub fn mlx_argmax_axis(
         res: *mut mlx_array,
@@ -455,12 +456,7 @@ extern "C" {
     pub fn mlx_less(res: *mut mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) -> c_int;
     pub fn mlx_greater(res: *mut mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) -> c_int;
     pub fn mlx_equal(res: *mut mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) -> c_int;
-    pub fn mlx_logical_or(
-        res: *mut mlx_array,
-        a: mlx_array,
-        b: mlx_array,
-        s: mlx_stream,
-    ) -> c_int;
+    pub fn mlx_logical_or(res: *mut mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) -> c_int;
     pub fn mlx_logical_not(res: *mut mlx_array, a: mlx_array, s: mlx_stream) -> c_int;
 
     // Triangular
@@ -477,26 +473,12 @@ extern "C" {
     ) -> c_int;
 
     // Sort / argsort
-    pub fn mlx_sort(
-        res: *mut mlx_array,
-        a: mlx_array,
-        axis: c_int,
-        s: mlx_stream,
-    ) -> c_int;
-    pub fn mlx_argsort_axis(
-        res: *mut mlx_array,
-        a: mlx_array,
-        axis: c_int,
-        s: mlx_stream,
-    ) -> c_int;
+    pub fn mlx_sort(res: *mut mlx_array, a: mlx_array, axis: c_int, s: mlx_stream) -> c_int;
+    pub fn mlx_argsort_axis(res: *mut mlx_array, a: mlx_array, axis: c_int, s: mlx_stream)
+        -> c_int;
 
     // Type conversion
-    pub fn mlx_astype(
-        res: *mut mlx_array,
-        a: mlx_array,
-        dtype: mlx_dtype,
-        s: mlx_stream,
-    ) -> c_int;
+    pub fn mlx_astype(res: *mut mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream) -> c_int;
 
     // Convolution
     pub fn mlx_conv1d(
@@ -658,9 +640,7 @@ extern "C" {
         value: *mut mlx_array,
         it: mlx_map_string_to_array_iterator,
     ) -> c_int;
-    pub fn mlx_map_string_to_array_iterator_free(
-        it: mlx_map_string_to_array_iterator,
-    ) -> c_int;
+    pub fn mlx_map_string_to_array_iterator_free(it: mlx_map_string_to_array_iterator) -> c_int;
 
     pub fn mlx_map_string_to_string_new() -> mlx_map_string_to_string;
     pub fn mlx_map_string_to_string_free(map: mlx_map_string_to_string) -> c_int;

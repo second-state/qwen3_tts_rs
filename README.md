@@ -384,6 +384,19 @@ narration controls, style instructions or expressive mode with an unsupported
 model or an `audio_sample` request. Voice cloning and 0.6B preset voices can use
 `max_pause_ms` independently.
 
+**Errors:** The server returns HTTP 400 with an OpenAI-style error body for an
+unknown `voice` or `language` (the message lists the available names) and for a
+reference recording with no audio. A failure inside the model returns HTTP 500
+with the backend's message, and the server keeps serving later requests.
+
+**Sampling:** Speech tokens are sampled (temperature 0.9, top-k 50) on both
+backends, so the same request produces slightly different audio each time.
+
+**Logging:** The server logs one line when a speech request arrives and one
+when it completes. Set `RUST_LOG=debug` for per-step detail. `tts` and
+`voice_clone` print their own progress and show library warnings on stderr;
+`RUST_LOG=debug` works there too.
+
 **Streaming:** When `stream: true` and `response_format: "pcm"`, the server returns Server-Sent Events with base64-encoded PCM chunks:
 
 ```
@@ -420,6 +433,10 @@ and print time to first PCM with the local 1.7B model, run
 `cargo test --release --test incremental -- --ignored --nocapture`.
 
 **Voice cloning via API:**
+
+The API clones with any model that includes `speech_tokenizer/`, CustomVoice
+models included (0.6B and 1.7B). A model without a speaker encoder uses a zero
+speaker embedding. The `voice_clone` CLI needs a Base model.
 
 ```bash
 # Encode reference audio as base64

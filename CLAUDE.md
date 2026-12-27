@@ -13,9 +13,11 @@ The crate supports two computation backends:
 
 | Model | Capability | Notes |
 |-------|-----------|-------|
-| `Qwen3-TTS-12Hz-0.6B-CustomVoice` | Preset speaker voices | 9 built-in speakers |
+| `Qwen3-TTS-12Hz-0.6B-CustomVoice` | Preset speaker voices | 9 built-in speakers. Talker hidden size 1024 |
 | `Qwen3-TTS-12Hz-0.6B-Base` | Voice cloning (ICL) | Has speaker encoder weights |
-| `Qwen3-TTS-12Hz-1.7B-CustomVoice` | Preset voices + voice instruction control | Supports style instructions like "Speak urgently" |
+| `Qwen3-TTS-12Hz-1.7B-CustomVoice` | Preset voices + voice instruction control | Supports style instructions like "Speak urgently". Talker hidden size 2048 |
+
+The release workflow also packages tokenizers for `Qwen3-TTS-12Hz-1.7B-Base` and `Qwen3-TTS-12Hz-1.7B-VoiceDesign`. Neither is covered by the integration tests.
 
 Available speakers: `serena`, `vivian`, `uncle_fu`, `ryan`, `aiden`, `ono_anna`, `sohee`, `eric`, `dylan`.
 
@@ -80,7 +82,7 @@ Library root. Declares all public modules, enforces mutual exclusivity of backen
 
 ### `src/tensor.rs`
 
-Unified tensor API — the main backend abstraction layer. Wraps either `tch::Tensor` or `MlxArray` behind cfg gates. Exposes a common interface for creation, arithmetic, indexing, reshaping, and extraction that all model code uses.
+Unified tensor API — the main backend abstraction layer. Wraps either `tch::Tensor` or `MlxArray` behind cfg gates. Exposes a common interface for creation, arithmetic, indexing, reshaping, and extraction that all model code uses. Also defines `Device` (`Device::select` parses `auto`, `cpu`, `cuda`, `cuda:N`, `metal`) and `Precision` (`fp32`, `fp16`, `bf16`, `int8`), which back the `--device` and `--precision` options of every binary.
 
 ### `src/config.rs`
 
@@ -104,11 +106,19 @@ High-level model API (`Qwen3TTSModel`). Provides `generate_custom_voice()`, `gen
 
 ### `src/inference.rs`
 
-Core inference engine (`TTSInference`). Loads transformer weights from safetensors, implements autoregressive token generation with KV cache, top-k/temperature sampling, repetition penalty, and codec token extraction. Provides `generate_with_params()`, `generate_with_instruct()`, and `generate_with_icl()`.
+Core inference engine (`TTSInference`). Loads transformer weights from safetensors, implements autoregressive token generation with KV cache, top-k/temperature sampling, and codec token extraction. Provides `generate_with_params()`, `generate_with_instruct()`, `generate_with_xvector()`, and `generate_with_icl()`. The two voice cloning entry points return an error when the speaker embedding length differs from the Talker hidden size. Speaker and language names resolve through `lookup_id()`, which rejects a name the model does not list; `validate_voice()` and `validate_language()` expose that check. Diagnostics go through `tracing` (debug level), not stdout.
+
+| Submodule | Description |
+|-----------|-------------|
+| `inference/penalty.rs` | Per-utterance Talker repetition penalty (1.05). On a GPU it is applied with device masks, falling back to the host once one ID repeats more than 8 times. |
+| `inference/profile.rs` | `InferenceProfile`: per-stage wall-clock times for one preset synthesis call, used by `generate_profiled()` and the benchmark example. |
+| `inference/stream.rs` | `stream_with_instruct()`: generates a preset voice and hands 24 kHz PCM to a callback every N codec frames. Backs `stream_frames` in the API. |
 
 ### `src/layers.rs`
 
 Neural network layer implementations: `RMSNorm`, `Linear`, `Embedding`, `Conv1d`, `ConvTranspose1d`, `Snake` activation. All backend-agnostic using the unified `Tensor` type.
+
+`src/layers/int8.rs` holds the weight-only INT8 linear layers selected by `--precision int8` (libtorch CPU only).
 
 ### `src/weights.rs`
 
@@ -118,9 +128,13 @@ Weight management. Loads `.safetensors` files from model directories, provides t
 
 BigVGAN vocoder that converts codec token embeddings to audio waveforms. Implements `ResBlock`, `AMPBlock`, upsampling layers with Snake activation, and the full BigVGAN generator architecture.
 
+`src/vocoder/stream.rs` keeps the per-utterance state (`VocoderStream`) that lets the causal decoder emit audio batch by batch for frame streaming.
+
 ### `src/audio.rs`
 
 Audio I/O and processing utilities. WAV file reading/writing (via `hound`), resampling (via `rubato`), base64 decoding, URL detection, peak normalization, and `AudioInput` parsing.
+
+`src/audio/analysis.rs` provides `SpeechMetrics`: timing, level and approximate pitch measured on mono 24 kHz samples. Used for `prosody_reference` and the quality example.
 
 ### `src/audio_encoder.rs`
 
@@ -136,17 +150,21 @@ ECAPA-TDNN speaker encoder that extracts x-vector speaker embeddings from refere
 |------|-------------|
 | `mod.rs` | Module declaration. |
 | `types.rs` | Request/response types: `SpeechRequest`, `SseAudioDelta`, `SseAudioDone`, `ApiError`, `HealthResponse`, `ModelsResponse`. Maps OpenAI voice names (alloy→serena, echo→ryan, etc.) to Qwen3 speakers. |
-| `routes.rs` | Axum route handlers. `POST /v1/audio/speech` dispatches to `speech_full` (returns complete audio in any format) or `speech_stream` (SSE with base64 PCM chunks). Voice cloning always uses ICL mode. `CloneData` stores speaker embedding as `Vec<f32>` for thread safety. |
+| `routes.rs` | Axum route handlers. `POST /v1/audio/speech` dispatches to `speech_full` (returns complete audio in any format) or `speech_stream` (SSE with base64 PCM chunks; `stream_frames` sends PCM every N codec frames). Voice cloning always uses ICL mode. `CloneData` stores speaker embedding as `Vec<f32>` for thread safety. `zero_speaker_embedding()` supplies the stand-in embedding for models without a speaker encoder. Rejects unknown voices and languages and empty reference audio with HTTP 400. `lock_models()` and `task_error()` keep the server usable after a request panics. Logs one info line per request and one on completion. |
 | `encode.rs` | Audio encoding for multiple output formats. `encode_audio()` dispatches to format-specific encoders: WAV (via `write_wav_bytes`), raw PCM (16-bit LE), MP3 (128 kbps CBR, resampled to 44.1 kHz), FLAC (lossless 16-bit), OGG Opus (resampled to 48 kHz, 20ms frames, RFC 7845 headers). |
 | `chunking.rs` | Text chunking. `chunk_text_streaming()` splits aggressively at clause boundaries (≤60 chars) for first chunk, then sentence boundaries for rest. `chunk_text()` convenience wrapper uses uniform sentence-level splitting for non-streaming paths (CLI and API full responses). |
+| `prosody.rs` | `Prosody` options shared by the `tts` CLI and the API: `expressive` (a delivery instruction per sentence, 1.7B CustomVoice only) and `max_pause_ms` (shortens long pauses). Turns text into `Utterance { text, instruction }` items. |
+| `narration.rs` | `Narration` options shared by the `tts` CLI and the API: `emotions`, `emphasis`, `pace`, and measurements from a `prosody_reference` WAV. Converts them into style instructions per paragraph. |
 
 ### `src/bin/` — Binary Targets
 
 | File | Description |
 |------|-------------|
-| `tts.rs` | CLI for preset-voice speech generation. Args: `<model_path> <text> <speaker> <language> [instruction]`. Chunks long text at sentence boundaries (~400 chars), generates per chunk, concatenates waveforms. |
-| `voice_clone.rs` | CLI for ICL voice cloning. Args: `<model_path> <reference.wav> <text> <language> <reference_transcript>`. Chunks synthesis text (not reference text), reuses pre-computed reference data across chunks. |
-| `api_server.rs` | Axum HTTP server. Loads model, optional speaker encoder, optional audio encoder. Serves `/health`, `/v1/models`, `/v1/audio/speech`. |
+| `tts.rs` | CLI for preset-voice speech generation. Args: `<model_path> [text] [speaker] [language] [instruction]`, plus `--output`, `--expressive`, `--max-pause-ms`, `--emotion`, `--emphasis`, `--pace`, `--prosody-reference`. Chunks long text at sentence boundaries (~400 chars), generates per chunk, concatenates waveforms. |
+| `voice_clone.rs` | CLI for voice cloning. Args: `<model_path> <reference.wav> [text] [language] [reference_transcript]`. Uses ICL mode when the transcript is given and x-vector-only mode otherwise. Requires the speaker encoder, so it needs a Base model. Chunks synthesis text (not reference text), reuses pre-computed reference data across chunks. Writes `output_voice_clone.wav`. |
+| `api_server.rs` | Axum HTTP server. Loads model, optional speaker encoder, optional audio encoder. Serves `/health`, `/v1/models`, `/v1/audio/speech`. Options: `--host`, `--port`. No authentication. |
+
+All three binaries accept `--device` and `--precision`.
 
 ### `src/backend/` — MLX Backend (only compiled with `--features mlx`)
 
@@ -154,28 +172,51 @@ ECAPA-TDNN speaker encoder that extracts x-vector speaker embeddings from refere
 |------|-------------|
 | `mod.rs` | Backend module root. |
 | `mlx/ffi.rs` | Raw `extern "C"` FFI bindings to the mlx-c library. |
+| `mlx/error.rs` | Replaces mlx-c's error handler, which exits the process, with one that records the message. `check()` turns a failed call into a Rust panic carrying that message. |
 | `mlx/array.rs` | `MlxArray` type with RAII (Drop), Clone, creation helpers, metadata accessors, and eval. |
 | `mlx/ops.rs` | Safe Rust wrappers around FFI operations (matmul, conv, softmax, etc.). |
 | `mlx/stream.rs` | Default Metal/CPU stream management and MLX initialization. |
 | `mlx/io.rs` | Safetensors weight loading via mlx-c (must use CPU stream). |
 | `mlx/signal.rs` | STFT implementation for the vocoder's audio processing. |
 
-### `examples/test_weights.rs`
+### `examples/`
 
-Diagnostic tool that loads model weights and prints tensor shapes, counts, and basic statistics. Useful for verifying model files are intact.
+| File | Description |
+|------|-------------|
+| `test_weights.rs` | Diagnostic tool that loads model weights and prints tensor shapes, counts, and basic statistics. Useful for verifying model files are intact. |
+| `benchmark.rs` | Measures end-to-end synthesis separately from model loading: per-stage profile, time to first audio, CPU thread counts, and precision comparisons. |
+| `quality.rs` | Greedy FP32 vs INT8 speech checks. Writes paired WAV files and a report for human review. |
+
+### `tests/` — Opt-in Integration Tests
+
+All are `#[ignore]` and need `models/Qwen3-TTS-12Hz-1.7B-CustomVoice`. Run with `cargo test --release --test <name> -- --ignored`.
+
+| File | Description |
+|------|-------------|
+| `expressive.rs` | End-to-end preset speech through the API handler (WAV and stream) on CPU. tch backend only. `QWEN3_TTS_TEST_PRECISION` selects `fp16`, `bf16` or `int8`. |
+| `incremental.rs` | Time to first audio and greedy waveform parity for frame streaming on CPU. tch backend only. |
+| `profile.rs` | Checks that profiling preserves greedy audio and counts actual steps. `QWEN3_TTS_TEST_DEVICE` selects `cuda:0` or `metal`. |
+
+### `skills/`
+
+Agent skill packaging (`SKILL.md`, `install.md`, `bootstrap.sh`) for using the released binaries from an AI agent.
 
 ---
 
-## Voice Cloning: ICL-Only Architecture
+## Voice Cloning: ICL Architecture
 
-All voice cloning (both CLI and API server) uses **ICL (In-Context Learning)** mode:
+The API server always clones with **ICL (In-Context Learning)** mode:
 
 1. The **audio encoder** (`speech_tokenizer/model.safetensors`) encodes reference audio into codec tokens
 2. The reference text transcript is tokenized alongside the codec tokens
 3. The transformer generates target speech conditioned on both the reference audio and text
-4. `audio_sample_text` (reference transcript) is **required** for all voice cloning requests
+4. `audio_sample_text` (reference transcript) is **required** for all API voice cloning requests
 
-When the speaker encoder is available (Base models), it extracts an x-vector embedding from the reference audio. When absent (CustomVoice models), a **zero embedding** is used as a fallback. This allows voice cloning to work with any model that has an audio encoder.
+When the speaker encoder is available (Base models), it extracts an x-vector embedding from the reference audio. When absent (CustomVoice models), the API server uses a **zero embedding** as a fallback. This allows API voice cloning to work with any model that has an audio encoder.
+
+**The zero embedding must have the Talker hidden size** (`talker_config.hidden_size`: 1024 for 0.6B, 2048 for 1.7B), because the Talker concatenates it with its codec embeddings. Do not size it from `speaker_encoder_config.enc_dim`: CustomVoice configs have no `speaker_encoder_config` section, so that field is only a 1024 default and is wrong for 1.7B. `generate_with_icl()` and `generate_with_xvector()` reject an embedding of any other length with an error.
+
+**The `voice_clone` CLI differs from the API.** It always loads the speaker encoder and fails without one, so it needs a Base model. It uses ICL mode when a reference transcript is given and x-vector-only mode otherwise.
 
 **API server note:** `CloneData` stores speaker embeddings as `Vec<f32>` instead of `Tensor` because tch's raw C pointers are not `Send + Sync`, which is required by `tokio::task::spawn_blocking`. The tensor is reconstructed via `Tensor::from_slice_f32()` inside the blocking task.
 
@@ -271,21 +312,33 @@ MLX convolutions use channels-last (`[N, L, C]`) vs PyTorch channels-first (`[N,
 | `expand()` / `broadcast_to` | Accepts `-1` (keep dim) | Does not accept `-1` | Replace `-1` with actual dim size |
 | Scalar extraction | `tensor.int64_value(&[i, j])` indexes directly | `item_i64()` only on scalar arrays | Slice first, then `item_i64()` |
 | `multinomial` / `random_categorical` | Returns `[..., num_samples]` | Drops last dimension | `expand_dims(&result, &[-1])` after call |
+| `topk` | Values largest first | Values in ascending order | Sort the negated input and take the first k (see `Tensor::topk`) |
+| Errors | Tensor operations panic | mlx-c calls a handler that exits, then returns a status | Install a recording handler and panic on a non-zero status (`mlx/error.rs`) |
 
-### Repetition Penalty (Critical for MLX)
+### Repetition Penalty
 
-Both backends degenerate into infinite repetition with greedy decoding. With stochastic sampling the tch backend escapes randomly, but MLX often gets stuck due to small numerical differences producing lower EOS logits.
+Both backends degenerate into infinite repetition with greedy decoding. Stochastic sampling escapes it.
 
-**Fix**: Apply `repetition_penalty` (default 1.05 from `generation_config.json`):
+Apply `repetition_penalty` (default 1.05 from `generation_config.json`):
 - Positive logits: divide by penalty factor
 - Negative logits: multiply by penalty factor
 
-This is **essential** for convergence on MLX.
+**History:** MLX used to get stuck far more often than tch, and this was blamed on numerical differences in the logits. The real cause was that MLX decoded greedily: `topk` returned its values in ascending order, the sampler read the maximum as the top-k threshold, and every other token was masked out. See lesson 14.
+
+### Error Handling
+
+mlx-c catches each C++ exception, calls a process-wide handler and returns a non-zero status. Its default handler calls `exit(-1)`. `mlx/error.rs` installs a handler that records the message per thread, and every wrapper in `ops.rs`, `array.rs` and `stream.rs` passes its status to `check()`, which panics with the message. This matches tch, whose tensor operations panic on error.
+
+- Wrap every new status-returning FFI call in `check(unsafe { ... })`. An unchecked failure leaves an empty array that fails later with a misleading message.
+- `default_stream()` installs the handler, so it is in place before any operation. Code that calls FFI without a stream (`io.rs`) installs it itself.
+- The API server runs inference inside `spawn_blocking`. A panic there becomes HTTP 500 with the message (`task_error` in `routes.rs`), and `lock_models` recovers the poisoned lock so later requests still work.
+- mlx-c appends ` at <file>:<line>` of its own wrapper source to each message. It is removed, because it is a build-machine path that would reach API clients.
 
 ### Debugging Tips
 
 - Add debug prints comparing tch vs MLX outputs at each pipeline step to find divergence points
-- When MLX generates forever (no EOS), check: (1) repetition penalty implemented? (2) numerical differences in logits?
+- When MLX generates forever (no EOS), check: (1) repetition penalty implemented? (2) is sampling really stochastic? Generate the same input twice; byte-identical audio means greedy decoding. (3) numerical differences in logits?
+- Set `RUST_LOG=debug` to see the per-step progress lines of the library. The binaries only show warnings by default.
 - Use `MlxArray::eval()` explicitly to inspect intermediate values
 - Compare shapes aggressively — many bugs manifest as shape mismatches in matmul or broadcast
 
@@ -318,13 +371,17 @@ tok.backend_tokenizer.save('models/Qwen3-TTS-12Hz-0.6B-CustomVoice/tokenizer.jso
 - **1.1** `cargo build --release` — library + binaries (`tts`, `voice_clone`, `api_server`)
 - **1.2** `cargo build --examples --release` — `test_weights` example
 - **1.3** `cargo fmt --check` — no formatting issues
-- **1.4** `cargo clippy --release -- -D warnings` — no lint warnings
+- **1.4** `cargo clippy --release --all-targets -- -D warnings` — no lint warnings. Run it for both backends; some code only compiles under one feature.
+
+For the MLX backend add `--no-default-features --features mlx` to each command. If `xcode-select -p` points at the Command Line Tools, the Metal compiler is missing; set `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer` for the build.
 
 ### 2. Unit Tests
 
 `cargo test --release` — no model weights required.
 
-Tests cover: core types (Language, Speaker, AudioInput), audio utilities (URL detection, base64 detection, normalization), configuration (defaults, serialization), tokenizer config, model params builder, Snake activation, vocoder config defaults, text chunking strategies.
+Tests cover: core types (Language, Speaker, AudioInput), audio utilities (URL detection, base64 detection, normalization), configuration (defaults, serialization), tokenizer config, model params builder, Snake activation, vocoder config defaults, text chunking strategies, the `topk` ordering contract, voice and language lookup, lock recovery after a panicking request, and (MLX only) error reporting.
+
+Run the unit tests under both backends. Tests that create tensors must call `Device::select("cpu")` first, because MLX has no device until one is selected.
 
 ### 3. Integration Tests (Require Model Weights)
 
@@ -336,6 +393,7 @@ Tests cover: core types (Language, Speaker, AudioInput), audio utilities (URL de
 | 3.4 Alternate speaker | 0.6B CustomVoice | `tts <model> "..." Ryan english` | Valid WAV (also used as reference for 3.5) |
 | 3.5 Voice clone CLI | 0.6B Base | `voice_clone <model> ref.wav "..." english "ref text"` | ICL mode, valid WAV |
 | 3.6 Voice clone API | 0.6B CustomVoice | `curl -d @clone_request.json` | HTTP 200, valid WAV, works without speaker encoder |
+| 3.6b Voice clone API (1.7B) | 1.7B CustomVoice | `curl -d @clone_request.json` | HTTP 200, valid WAV, server still answers `/health` afterwards. Not in the integration workflow; run it by hand |
 | 3.7 Instruction (urgent) | 1.7B CustomVoice | `tts <model> "..." Vivian english "Speak urgently"` | Valid WAV with urgent style |
 | 3.8 Instruction (happy) | 1.7B CustomVoice | `tts <model> "..." Vivian english "Speak happily"` | Valid WAV with happy style |
 
@@ -361,9 +419,11 @@ Voice clone requests use `curl -d @clone_request.json` (file-based payload) to a
 
 ### 6. CI Structure
 
-- **`.github/workflows/ci.yml`** — Build-only, triggered on push/PR. Compiles library + binaries + examples on all 3 platforms. No model downloads or inference.
-- **`.github/workflows/integration.yml`** — Full integration tests, manual `workflow_dispatch` only. Downloads models, generates tokenizer, runs all integration tests including API server tests (WAV, MP3, streaming PCM, voice clone).
-- **`.github/workflows/release.yml`** — Release packaging, triggered on GitHub release publish. Builds for 5 targets (Linux x86_64, x86_64 CUDA, ARM64, ARM64 CUDA, macOS ARM64). Packages `tts`, `voice_clone`, `api_server` binaries with pre-generated tokenizers and platform-specific runtime (libtorch or MLX metallib).
+All three workflows are manual (`workflow_dispatch`). Nothing runs automatically on push or pull request, so run the build and unit tests locally before merging.
+
+- **`.github/workflows/ci.yml`** — Build-only. Compiles library + binaries + examples on all 3 platforms. No model downloads or inference.
+- **`.github/workflows/integration.yml`** — Full integration tests. Downloads models, generates tokenizer, runs all integration tests including API server tests (WAV, MP3, streaming PCM, voice clone).
+- **`.github/workflows/release.yml`** — Release packaging. Takes the release tag as an input and uploads assets to that existing release. Builds for 5 targets (Linux x86_64, x86_64 CUDA, ARM64, ARM64 CUDA, macOS ARM64). Packages `tts`, `voice_clone`, `api_server` binaries with pre-generated tokenizers and platform-specific runtime (libtorch or MLX metallib).
 
 ---
 
@@ -375,7 +435,7 @@ Voice clone requests use `curl -d @clone_request.json` (file-based payload) to a
 
 3. **ICL-only voice cloning simplifies the architecture.** Rather than maintaining separate x-vector-only and ICL code paths, using ICL universally with a zero-embedding fallback when the speaker encoder is absent keeps the code clean and works with all model variants.
 
-4. **MLX numerical differences matter.** Small logit differences between backends cause the MLX backend to get stuck in repetition loops. Repetition penalty is essential, not optional.
+4. **Keep the repetition penalty.** Greedy decoding loops on both backends, and the penalty helps the sampler leave a loop. (This lesson originally blamed MLX's repetition loops on numerical differences. See lesson 14 for the actual cause.)
 
 5. **First-chunk-fast streaming.** Splitting the first text chunk at clause boundaries (≤60 chars) rather than sentence boundaries dramatically reduces time-to-first-audio in the streaming API.
 
@@ -390,3 +450,13 @@ Voice clone requests use `curl -d @clone_request.json` (file-based payload) to a
 10. **MP3 requires MPEG-1 standard sample rates.** The model outputs 24 kHz audio, but MPEG-1 Layer III only supports 32/44.1/48 kHz. Resampling to 44.1 kHz before encoding is mandatory for maximum player compatibility.
 
 11. **Long text chunking must be consistent across all paths.** CLI binaries, API non-streaming, and API streaming all need chunking to avoid `max_codes` truncation. The streaming path already had it; adding it to the other three paths required careful reuse of the same `chunk_text` infrastructure.
+
+12. **mlx-c's default error handler ends the process.** It prints the message and calls `exit(-1)`. The wrappers used to ignore status codes, so on the API server one bad tensor shape, or an empty reference recording, took down the whole server. `mlx/error.rs` now records the message and the wrappers panic, which the server turns into HTTP 500. Every new FFI call must go through `check()`.
+
+13. **Serde defaults can hide a missing config section.** `speaker_encoder_config.enc_dim` deserializes to 1024 when the section is absent. The zero-embedding fallback used it and worked on 0.6B only by coincidence; on 1.7B CustomVoice it produced a 1024 wide embedding for a 2048 wide Talker and crashed the server on every voice cloning request.
+
+14. **Check that sampling is random.** MLX's `topk` returns values in ascending order and PyTorch's in descending order. The sampler read index `k - 1` as the k-th largest logit, which on MLX was the maximum, so MLX silently decoded greedily and `temperature` and `top_k` did nothing. The symptom was byte-identical audio for the same input on every run. When wrapping a backend operation, pin its ordering and shape contract with a test that runs on both backends.
+
+15. **A poisoned lock outlives the request that caused it.** The models sit behind one `std::sync::Mutex`. A panic while it is held poisons it, and `lock().map_err(..)` then fails every later request until restart. Generation only reads the models, so recovering the guard is safe.
+
+16. **Fallback IDs hide typos.** An unknown speaker or language used to map to codec ID 0, so a misspelled name returned audio in an unintended voice or language setting. Models that list voices or languages now reject other names (HTTP 400 in the API). `auto` and models without such a table still use ID 0; `auto` is not implemented as a real language-free prompt.

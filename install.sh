@@ -122,7 +122,7 @@ download_release() {
     unzip -q "${temp_dir}/${zip_name}" -d "${temp_dir}"
 
     cp -r "${temp_dir}/${ASSET_NAME}/"* "${INSTALL_DIR}/"
-    chmod +x "${INSTALL_DIR}/tts" "${INSTALL_DIR}/voice_clone"
+    chmod +x "${INSTALL_DIR}/tts" "${INSTALL_DIR}/voice_clone" "${INSTALL_DIR}/api_server"
 
     rm -rf "$temp_dir"
     ok "Binaries installed to ${INSTALL_DIR}/"
@@ -147,7 +147,7 @@ download_models() {
         MODEL_SIZE="0.6B"
         CUSTOM_VOICE_MODEL="Qwen3-TTS-12Hz-0.6B-CustomVoice"
     fi
-    # Base model is always 0.6B (no 1.7B Base exists)
+    # Voice cloning always uses the 0.6B Base model, whichever size was selected.
     BASE_MODEL="Qwen3-TTS-12Hz-0.6B-Base"
 
     local models_dir="${INSTALL_DIR}/models"

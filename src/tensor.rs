@@ -93,7 +93,13 @@ impl Precision {
                     && ffi::mlx_matmul(&mut y.ptr, x.ptr, x.ptr, stream) == 0
                     && ffi::mlx_array_eval(y.ptr) == 0
             };
-            if !ok || y.dtype() != dtype.into() {
+            if !ok {
+                // The probe reads the status itself. Drop the recorded message.
+                let reason = crate::backend::mlx::error::take();
+                tracing::debug!("MLX dtype probe failed: {reason:?}");
+                return Err(unsupported("MLX rejected the requested dtype"));
+            }
+            if y.dtype() != dtype.into() {
                 return Err(unsupported("MLX rejected the requested dtype"));
             }
         }
@@ -236,7 +242,7 @@ impl Device {
                 if name != "auto" {
                     anyhow::bail!("Cannot load libtorch_cuda.so: {e}");
                 }
-                eprintln!("Cannot load libtorch_cuda.so, falling back to CPU: {e}");
+                tracing::warn!("Cannot load libtorch_cuda.so, falling back to CPU: {e}");
                 return Ok(Self::Cpu);
             }
         }
@@ -253,7 +259,7 @@ impl Device {
             if name != "auto" {
                 anyhow::bail!("Cannot initialize CUDA device {index}: {e}");
             }
-            eprintln!("CUDA initialization failed, falling back to CPU: {e}");
+            tracing::warn!("CUDA initialization failed, falling back to CPU: {e}");
             return Ok(Self::Cpu);
         }
         Ok(Self::Gpu(index))
@@ -416,8 +422,8 @@ impl Tensor {
     }
 
     pub fn arange(start: i64, end: i64, device: Device) -> Self {
-        let t = tch::Tensor::arange(end - start, (tch::Kind::Int64, tch::Device::from(device)))
-            + start;
+        let t =
+            tch::Tensor::arange(end - start, (tch::Kind::Int64, tch::Device::from(device))) + start;
         Tensor::from_tch(t)
     }
 
@@ -709,6 +715,7 @@ impl Tensor {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn conv_transpose1d(
         &self,
         weight: &Tensor,
@@ -739,6 +746,7 @@ impl Tensor {
         Tensor::from_tch(self.inner.reflection_pad1d(pad))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn stft(
         &self,
         n_fft: i64,
@@ -837,8 +845,7 @@ impl Tensor {
         let flat = self.inner.view(-1);
         let numel = flat.numel();
         let mut result = vec![0.0f32; numel];
-        flat.to_kind(tch::Kind::Float)
-            .copy_data(&mut result, numel);
+        flat.to_kind(tch::Kind::Float).copy_data(&mut result, numel);
         result
     }
 
@@ -951,7 +958,7 @@ impl Tensor {
     /// Load tensors from a safetensors file.
     pub fn load_safetensors(path: &Path) -> crate::error::Result<Vec<(String, Tensor)>> {
         let map = crate::backend::mlx::io::load_safetensors(path)
-            .map_err(|e| crate::error::Qwen3TTSError::ModelLoad(e))?;
+            .map_err(crate::error::Qwen3TTSError::ModelLoad)?;
         Ok(map
             .into_iter()
             .map(|(name, arr)| (name, Tensor::from_mlx(arr)))
@@ -1004,10 +1011,7 @@ impl Tensor {
         } else {
             dim
         } as i32;
-        Tensor::from_mlx(crate::backend::mlx::ops::expand_dims(
-            &self.inner,
-            &[dim],
-        ))
+        Tensor::from_mlx(crate::backend::mlx::ops::expand_dims(&self.inner, &[dim]))
     }
 
     pub fn squeeze_dim(&self, dim: i64) -> Self {
@@ -1021,29 +1025,14 @@ impl Tensor {
 
     pub fn transpose(&self, dim0: i64, dim1: i64) -> Self {
         let ndim = self.inner.ndim();
-        let dim0 = if dim0 < 0 {
-            ndim as i64 + dim0
-        } else {
-            dim0
-        } as i32;
-        let dim1 = if dim1 < 0 {
-            ndim as i64 + dim1
-        } else {
-            dim1
-        } as i32;
-        Tensor::from_mlx(crate::backend::mlx::ops::swapaxes(
-            &self.inner,
-            dim0,
-            dim1,
-        ))
+        let dim0 = if dim0 < 0 { ndim as i64 + dim0 } else { dim0 } as i32;
+        let dim1 = if dim1 < 0 { ndim as i64 + dim1 } else { dim1 } as i32;
+        Tensor::from_mlx(crate::backend::mlx::ops::swapaxes(&self.inner, dim0, dim1))
     }
 
     pub fn permute(&self, dims: &[i64]) -> Self {
         let dims_i32: Vec<i32> = dims.iter().map(|&d| d as i32).collect();
-        Tensor::from_mlx(crate::backend::mlx::ops::transpose(
-            &self.inner,
-            &dims_i32,
-        ))
+        Tensor::from_mlx(crate::backend::mlx::ops::transpose(&self.inner, &dims_i32))
     }
 
     pub fn expand(&self, size: &[i64], _implicit: bool) -> Self {
@@ -1052,13 +1041,7 @@ impl Tensor {
         let shape_i32: Vec<i32> = size
             .iter()
             .enumerate()
-            .map(|(i, &s)| {
-                if s == -1 {
-                    current[i]
-                } else {
-                    s as i32
-                }
-            })
+            .map(|(i, &s)| if s == -1 { current[i] } else { s as i32 })
             .collect();
         Tensor::from_mlx(crate::backend::mlx::ops::broadcast_to(
             &self.inner,
@@ -1191,9 +1174,16 @@ impl Tensor {
     // -- Reduction --
 
     pub fn mean_dim(&self, dims: &[i64], keepdim: bool) -> Self {
-        let dims_i32: Vec<i32> = dims.iter().map(|&d| {
-            if d < 0 { self.inner.ndim() as i32 + d as i32 } else { d as i32 }
-        }).collect();
+        let dims_i32: Vec<i32> = dims
+            .iter()
+            .map(|&d| {
+                if d < 0 {
+                    self.inner.ndim() + d as i32
+                } else {
+                    d as i32
+                }
+            })
+            .collect();
         Tensor::from_mlx(crate::backend::mlx::ops::mean(
             &self.inner,
             &dims_i32,
@@ -1202,9 +1192,16 @@ impl Tensor {
     }
 
     pub fn sum_dim(&self, dims: &[i64], keepdim: bool) -> Self {
-        let dims_i32: Vec<i32> = dims.iter().map(|&d| {
-            if d < 0 { self.inner.ndim() as i32 + d as i32 } else { d as i32 }
-        }).collect();
+        let dims_i32: Vec<i32> = dims
+            .iter()
+            .map(|&d| {
+                if d < 0 {
+                    self.inner.ndim() + d as i32
+                } else {
+                    d as i32
+                }
+            })
+            .collect();
         Tensor::from_mlx(crate::backend::mlx::ops::sum(
             &self.inner,
             &dims_i32,
@@ -1214,9 +1211,16 @@ impl Tensor {
 
     pub fn var_dim(&self, dims: &[i64], unbiased: bool, keepdim: bool) -> Self {
         let ddof = if unbiased { 1 } else { 0 };
-        let dims_i32: Vec<i32> = dims.iter().map(|&d| {
-            if d < 0 { self.inner.ndim() as i32 + d as i32 } else { d as i32 }
-        }).collect();
+        let dims_i32: Vec<i32> = dims
+            .iter()
+            .map(|&d| {
+                if d < 0 {
+                    self.inner.ndim() + d as i32
+                } else {
+                    d as i32
+                }
+            })
+            .collect();
         Tensor::from_mlx(crate::backend::mlx::ops::var(
             &self.inner,
             &dims_i32,
@@ -1266,27 +1270,27 @@ impl Tensor {
         Tensor::from_mlx(crate::backend::mlx::ops::argmin(&self.inner, dim, keepdim))
     }
 
+    /// The k largest values along `dim`, largest first, with their indices.
+    /// This is the order of PyTorch's `topk` with `sorted = true`.
     pub fn topk(&self, k: i64, dim: i64, _largest: bool, _sorted: bool) -> (Self, Self) {
+        use crate::backend::mlx::ops;
         let dim = if dim < 0 {
             self.inner.ndim() as i64 + dim
         } else {
             dim
         } as i32;
-        // MLX topk returns the k largest values. For smallest, negate first.
-        let values = crate::backend::mlx::ops::topk(&self.inner, k as i32, dim);
-        // MLX topk doesn't return indices separately; use argsort to get them.
-        let sorted_idx = crate::backend::mlx::ops::argsort(&self.inner, dim);
-        // Take the last k indices (largest)
-        let n = self.inner.shape_dim(dim);
-        // For topk, we need to extract the top-k indices from argsort
-        // Take last k elements along the sorted dimension
+        // MLX's own topk returns its values in ascending order, so the entry
+        // at k - 1 is the maximum and not the k-th largest. Sort the negated
+        // input instead: its first k positions are the largest, in order.
+        let order = ops::argsort(&ops::negative(&self.inner), dim);
         let ndim = self.inner.ndim() as usize;
-        let mut top_starts = vec![0i32; ndim];
-        let top_stops = self.inner.shape();
-        let top_strides = vec![1i32; ndim];
-        top_starts[dim as usize] = n - k as i32;
-        let top_indices = crate::backend::mlx::ops::slice(&sorted_idx, &top_starts, &top_stops, &top_strides);
-        (Tensor::from_mlx(values), Tensor::from_mlx(top_indices))
+        let starts = vec![0i32; ndim];
+        let mut stops = self.inner.shape();
+        stops[dim as usize] = k as i32;
+        let strides = vec![1i32; ndim];
+        let indices = ops::slice(&order, &starts, &stops, &strides);
+        let values = ops::take_along_axis(&self.inner, &indices, dim);
+        (Tensor::from_mlx(values), Tensor::from_mlx(indices))
     }
 
     pub fn multinomial(&self, num_samples: i64, _replacement: bool) -> Self {
@@ -1315,17 +1319,11 @@ impl Tensor {
     }
 
     pub fn triu(&self, diagonal: i64) -> Self {
-        Tensor::from_mlx(crate::backend::mlx::ops::triu(
-            &self.inner,
-            diagonal as i32,
-        ))
+        Tensor::from_mlx(crate::backend::mlx::ops::triu(&self.inner, diagonal as i32))
     }
 
     pub fn tril(&self, diagonal: i64) -> Self {
-        Tensor::from_mlx(crate::backend::mlx::ops::tril(
-            &self.inner,
-            diagonal as i32,
-        ))
+        Tensor::from_mlx(crate::backend::mlx::ops::tril(&self.inner, diagonal as i32))
     }
 
     // -- Comparison --
@@ -1369,7 +1367,7 @@ impl Tensor {
         // PyTorch expects input [N, C_in, L], weight [C_out, C_in, K]
         // We need to transpose input and weight, then transpose output back.
         let input_t = self.transpose(1, 2); // [N, C_in, L] -> [N, L, C_in]
-        // Weight transpose: [C_out, C_in, K] -> [C_out, K, C_in]
+                                            // Weight transpose: [C_out, C_in, K] -> [C_out, K, C_in]
         let weight_t = weight.transpose(1, 2);
         let result = crate::backend::mlx::ops::conv1d(
             &input_t.inner,
@@ -1389,6 +1387,7 @@ impl Tensor {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn conv_transpose1d(
         &self,
         weight: &Tensor,
@@ -1440,6 +1439,7 @@ impl Tensor {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn stft(
         &self,
         n_fft: i64,
@@ -1562,7 +1562,9 @@ impl Tensor {
     }
 
     pub fn to_vec_f32(&self) -> Vec<f32> {
-        let f32_arr = self.inner.astype(crate::backend::mlx::ffi::mlx_dtype::MLX_FLOAT32);
+        let f32_arr = self
+            .inner
+            .astype(crate::backend::mlx::ffi::mlx_dtype::MLX_FLOAT32);
         f32_arr.to_vec_f32()
     }
 
@@ -1580,9 +1582,13 @@ impl std::ops::Add<&Tensor> for &Tensor {
     type Output = Tensor;
     fn add(self, rhs: &Tensor) -> Tensor {
         #[cfg(feature = "tch-backend")]
-        { Tensor::from_tch(&self.inner + &rhs.inner) }
+        {
+            Tensor::from_tch(&self.inner + &rhs.inner)
+        }
         #[cfg(feature = "mlx")]
-        { Tensor::from_mlx(crate::backend::mlx::ops::add(&self.inner, &rhs.inner)) }
+        {
+            Tensor::from_mlx(crate::backend::mlx::ops::add(&self.inner, &rhs.inner))
+        }
     }
 }
 
@@ -1612,7 +1618,9 @@ impl std::ops::Add<f64> for &Tensor {
     type Output = Tensor;
     fn add(self, rhs: f64) -> Tensor {
         #[cfg(feature = "tch-backend")]
-        { Tensor::from_tch(&self.inner + rhs) }
+        {
+            Tensor::from_tch(&self.inner + rhs)
+        }
         #[cfg(feature = "mlx")]
         {
             let scalar = crate::backend::mlx::array::MlxArray::scalar_f32(rhs as f32);
@@ -1633,9 +1641,13 @@ impl std::ops::Sub<&Tensor> for &Tensor {
     type Output = Tensor;
     fn sub(self, rhs: &Tensor) -> Tensor {
         #[cfg(feature = "tch-backend")]
-        { Tensor::from_tch(&self.inner - &rhs.inner) }
+        {
+            Tensor::from_tch(&self.inner - &rhs.inner)
+        }
         #[cfg(feature = "mlx")]
-        { Tensor::from_mlx(crate::backend::mlx::ops::subtract(&self.inner, &rhs.inner)) }
+        {
+            Tensor::from_mlx(crate::backend::mlx::ops::subtract(&self.inner, &rhs.inner))
+        }
     }
 }
 
@@ -1665,9 +1677,13 @@ impl std::ops::Mul<&Tensor> for &Tensor {
     type Output = Tensor;
     fn mul(self, rhs: &Tensor) -> Tensor {
         #[cfg(feature = "tch-backend")]
-        { Tensor::from_tch(&self.inner * &rhs.inner) }
+        {
+            Tensor::from_tch(&self.inner * &rhs.inner)
+        }
         #[cfg(feature = "mlx")]
-        { Tensor::from_mlx(crate::backend::mlx::ops::multiply(&self.inner, &rhs.inner)) }
+        {
+            Tensor::from_mlx(crate::backend::mlx::ops::multiply(&self.inner, &rhs.inner))
+        }
     }
 }
 
@@ -1697,7 +1713,9 @@ impl std::ops::Mul<f64> for &Tensor {
     type Output = Tensor;
     fn mul(self, rhs: f64) -> Tensor {
         #[cfg(feature = "tch-backend")]
-        { Tensor::from_tch(&self.inner * rhs) }
+        {
+            Tensor::from_tch(&self.inner * rhs)
+        }
         #[cfg(feature = "mlx")]
         {
             let scalar = crate::backend::mlx::array::MlxArray::scalar_f32(rhs as f32);
@@ -1733,9 +1751,13 @@ impl std::ops::Div<&Tensor> for &Tensor {
     type Output = Tensor;
     fn div(self, rhs: &Tensor) -> Tensor {
         #[cfg(feature = "tch-backend")]
-        { Tensor::from_tch(&self.inner / &rhs.inner) }
+        {
+            Tensor::from_tch(&self.inner / &rhs.inner)
+        }
         #[cfg(feature = "mlx")]
-        { Tensor::from_mlx(crate::backend::mlx::ops::divide(&self.inner, &rhs.inner)) }
+        {
+            Tensor::from_mlx(crate::backend::mlx::ops::divide(&self.inner, &rhs.inner))
+        }
     }
 }
 
@@ -1765,7 +1787,9 @@ impl std::ops::Div<f64> for &Tensor {
     type Output = Tensor;
     fn div(self, rhs: f64) -> Tensor {
         #[cfg(feature = "tch-backend")]
-        { Tensor::from_tch(&self.inner / rhs) }
+        {
+            Tensor::from_tch(&self.inner / rhs)
+        }
         #[cfg(feature = "mlx")]
         {
             let scalar = crate::backend::mlx::array::MlxArray::scalar_f32(rhs as f32);
@@ -1797,6 +1821,18 @@ impl std::ops::AddAssign<Tensor> for Tensor {
 #[cfg(test)]
 mod tests {
     use super::{Device, Precision, Tensor};
+
+    // The sampler reads the k-th largest logit at index k - 1, so both
+    // backends must return the largest values first.
+    #[test]
+    fn topk_returns_the_largest_values_first_with_their_indices() {
+        Device::select("cpu").unwrap();
+        let x = Tensor::from_slice_f32(&[1., 5., 3., 9., 7., 2.]).view(&[1, 6]);
+        let (values, indices) = x.topk(3, -1, true, true);
+        assert_eq!(values.size(), vec![1, 3]);
+        assert_eq!(values.to_vec_f32(), vec![9., 7., 5.]);
+        assert_eq!(indices.to_vec_i64(), vec![3, 4, 1]);
+    }
 
     #[test]
     fn int8_is_only_available_on_libtorch_cpu() {

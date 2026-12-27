@@ -68,11 +68,14 @@ async fn main() -> anyhow::Result<()> {
         let se_config = inference.config().speaker_encoder_config.clone();
         match SpeakerEncoder::load(inference.weights(), &se_config, device) {
             Ok(se) => {
-                tracing::info!("Speaker encoder loaded (voice cloning enabled)");
+                tracing::info!("Speaker encoder loaded (voice cloning uses x-vectors)");
                 Some(se)
             }
             Err(e) => {
-                tracing::warn!("Speaker encoder not available: {} (voice cloning disabled)", e);
+                // Expected for CustomVoice models, which have no speaker encoder.
+                tracing::info!(
+                    "No speaker encoder ({e}). Voice cloning uses a zero speaker embedding"
+                );
                 None
             }
         }

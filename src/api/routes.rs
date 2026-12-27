@@ -19,7 +19,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine};
 use std::convert::Infallible;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// Shared application state containing loaded models.
 pub struct Models {
@@ -33,6 +33,49 @@ pub struct Models {
 
 /// Thread-safe shared state type.
 pub type AppState = Arc<Mutex<Models>>;
+
+/// Lock the models, also after an earlier request panicked while holding the
+/// lock. Generation only reads the models and keeps its caches per call, so a
+/// poisoned lock still guards valid state. Refusing it would fail every later
+/// request until the server restarts.
+fn lock_models<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Report a failed blocking task as HTTP 500. A backend failure, such as an
+/// MLX or libtorch error, panics inside the task. Pass its message on.
+fn task_error(error: tokio::task::JoinError) -> ApiError {
+    let message = match error.try_into_panic() {
+        Ok(panic) => panic
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+            .unwrap_or_else(|| "Inference task panicked".to_owned()),
+        Err(error) => format!("Task join error: {error}"),
+    };
+    tracing::error!("Speech request failed: {message}");
+    ApiError::internal(message)
+}
+
+#[tokio::test]
+async fn a_panicking_request_becomes_an_error_and_leaves_the_lock_usable() {
+    let state = Arc::new(Mutex::new(0));
+    let shared = state.clone();
+    let error = tokio::task::spawn_blocking(move || {
+        let _guard = shared.lock().unwrap();
+        panic!("MLX error: shapes do not match");
+    })
+    .await
+    .map_err(task_error)
+    .unwrap_err();
+    assert_eq!(error.status, 500);
+    assert_eq!(error.message, "MLX error: shapes do not match");
+
+    // The next request must not see a poisoned lock.
+    assert!(state.is_poisoned());
+    *lock_models(&state) += 1;
+    assert_eq!(*lock_models(&state), 1);
+}
 
 /// GET /health
 pub async fn health() -> Json<HealthResponse> {
@@ -112,12 +155,20 @@ pub async fn speech(
         ));
     }
     validate_incremental(&req)?;
+    tracing::info!(
+        chars = req.input.chars().count(),
+        voice = %req.voice,
+        format = %format,
+        stream = req.stream,
+        clone = req.audio_sample.is_some(),
+        "Speech request"
+    );
     let streaming = req.stream;
     let frames = req.stream_frames;
     let speed = req.speed;
     let (speech, chunks) = tokio::task::spawn_blocking(move || Speech::prepare(state, req))
         .await
-        .map_err(|e| ApiError::internal(format!("Task join error: {e}")))??;
+        .map_err(task_error)??;
 
     if streaming {
         speech_stream(speech, chunks, speed, frames).await
@@ -133,6 +184,7 @@ async fn speech_full(
     speed: f32,
     format: &str,
 ) -> Result<Response, ApiError> {
+    let started = std::time::Instant::now();
     let (waveform, sample_rate) = tokio::task::spawn_blocking(move || {
         let mut audio = Vec::new();
         let mut rate = crate::DEFAULT_SAMPLE_RATE;
@@ -144,8 +196,13 @@ async fn speech_full(
         Ok::<_, ApiError>((audio, rate))
     })
     .await
-    .map_err(|e| ApiError::internal(format!("Task join error: {e}")))??;
+    .map_err(task_error)??;
 
+    tracing::info!(
+        "Generated {:.2}s of audio in {:.2}s",
+        waveform.len() as f64 / sample_rate as f64,
+        started.elapsed().as_secs_f64()
+    );
     let waveform = apply_speed(&waveform, speed);
     let (encoded, content_type) = encode_audio(&waveform, sample_rate, format)
         .map_err(|e| ApiError::internal(format!("Audio encoding error: {e}")))?;
@@ -211,6 +268,7 @@ async fn speech_stream(
     frames: Option<usize>,
 ) -> Result<Response, ApiError> {
     let speech = Arc::new(speech);
+    let started = std::time::Instant::now();
     let stream = async_stream::stream! {
         for chunk in chunks {
             let speech = speech.clone();
@@ -227,7 +285,7 @@ async fn speech_stream(
                 yield Ok::<_, Infallible>(Event::default().data(data));
             }
             let result = worker.await
-                .map_err(|e| ApiError::internal(format!("Task join error: {e}")))
+                .map_err(task_error)
                 .and_then(|result| result);
             if let Err(e) = result {
                 let err_event = SseError { event_type: "error", error: e.message };
@@ -239,6 +297,7 @@ async fn speech_stream(
             }
         }
 
+        tracing::info!("Finished stream in {:.2}s", started.elapsed().as_secs_f64());
         // Final "done" event
         let done = SseAudioDone {
             event_type: "speech.audio.done",
@@ -261,6 +320,25 @@ struct CloneData {
     speaker_embedding_data: Vec<f32>,
     ref_codes: Vec<Vec<i64>>,
     ref_text: String,
+}
+
+/// Stand-in speaker embedding for models without a speaker encoder.
+///
+/// The Talker places this vector between codec embeddings in its prompt, so it
+/// must have the Talker hidden size (1024 for 0.6B, 2048 for 1.7B). CustomVoice
+/// configs have no `speaker_encoder_config`, so `enc_dim` is only a default there.
+fn zero_speaker_embedding(config: &crate::config::Qwen3TTSConfig) -> Vec<f32> {
+    vec![0.0; config.talker_config.hidden_size]
+}
+
+#[test]
+fn zero_speaker_embedding_matches_talker_width_without_speaker_encoder_config() {
+    // 1.7B CustomVoice: a 2048 wide Talker and no speaker encoder section.
+    let config: crate::config::Qwen3TTSConfig =
+        serde_json::from_value(serde_json::json!({"talker_config": {"hidden_size": 2048}}))
+            .unwrap();
+    assert_eq!(config.speaker_encoder_config.enc_dim, 1024);
+    assert_eq!(zero_speaker_embedding(&config).len(), 2048);
 }
 
 /// Prepare voice cloning data using ICL mode.
@@ -288,6 +366,10 @@ fn prepare_clone_data(models: &Models, req: &SpeechRequest) -> Result<CloneData,
     // Load WAV and resample to 24kHz
     let (samples, sr) = load_wav_bytes(&audio_bytes)
         .map_err(|e| ApiError::bad_request(format!("Failed to decode audio_sample WAV: {}", e)))?;
+    // The audio encoder cannot convolve an empty signal.
+    if samples.is_empty() {
+        return Err(ApiError::bad_request("audio_sample contains no audio"));
+    }
 
     let se_sr = models.inference.config().speaker_encoder_config.sample_rate;
     let samples = if sr != se_sr {
@@ -304,8 +386,7 @@ fn prepare_clone_data(models: &Models, req: &SpeechRequest) -> Result<CloneData,
         })?;
         emb.to_vec_f32()
     } else {
-        let enc_dim = models.inference.config().speaker_encoder_config.enc_dim;
-        vec![0.0f32; enc_dim]
+        zero_speaker_embedding(models.inference.config())
     };
 
     // Encode reference audio to codec tokens
@@ -333,9 +414,15 @@ impl Speech {
     fn prepare(state: AppState, req: SpeechRequest) -> Result<(Self, Vec<Utterance>), ApiError> {
         let instruction = req.instructions.as_deref().unwrap_or_default();
         let clone_data = {
-            let models = state
-                .lock()
-                .map_err(|e| ApiError::internal(e.to_string()))?;
+            let models = lock_models(&state);
+            // Reject a misspelled language or voice before generating audio.
+            // A cloning request does not use the preset voice.
+            models
+                .inference
+                .validate_language(req.language.as_deref().unwrap_or("english"))?;
+            if req.audio_sample.is_none() {
+                models.inference.validate_voice(map_voice(&req.voice))?;
+            }
             if req.stream_frames.is_some() {
                 models
                     .inference
@@ -399,10 +486,7 @@ impl Speech {
             let _ = tx.try_send(samples_to_pcm_bytes(&apply_speed(&waveform, speed)));
             return Ok(());
         };
-        let models = self
-            .state
-            .lock()
-            .map_err(|e| ApiError::internal(e.to_string()))?;
+        let models = lock_models(&self.state);
         if tx.is_closed() {
             return Ok(());
         }
@@ -425,10 +509,7 @@ impl Speech {
     }
 
     fn generate(&self, chunk: Utterance) -> Result<(Vec<f32>, u32), ApiError> {
-        let models = self
-            .state
-            .lock()
-            .map_err(|e| ApiError::internal(e.to_string()))?;
+        let models = lock_models(&self.state);
         let (mut samples, sr) = if let Some(cd) = &self.clone_data {
             let embedding = Tensor::from_slice_f32(&cd.speaker_embedding_data);
             models.inference.generate_with_icl(

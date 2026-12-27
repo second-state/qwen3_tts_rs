@@ -28,7 +28,7 @@ pub struct SpeechRequest {
     #[serde(default)]
     pub model: Option<String>,
 
-    /// Output audio format: "wav" (default) or "pcm".
+    /// Output audio format: "wav" (default), "pcm", "mp3", "flac", "ogg" or "opus".
     #[serde(default = "default_response_format")]
     pub response_format: String,
 
@@ -204,6 +204,10 @@ impl IntoResponse for ApiError {
 
 impl From<crate::error::Qwen3TTSError> for ApiError {
     fn from(e: crate::error::Qwen3TTSError) -> Self {
-        ApiError::internal(e.to_string())
+        // A rejected request value is the caller's to correct.
+        match e {
+            crate::error::Qwen3TTSError::InvalidInput(_) => ApiError::bad_request(e.to_string()),
+            _ => ApiError::internal(e.to_string()),
+        }
     }
 }
