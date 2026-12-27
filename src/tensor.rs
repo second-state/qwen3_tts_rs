@@ -861,6 +861,9 @@ impl Tensor {
         Device::from(self.inner.device())
     }
 
+    /// libtorch runs every operation as it is issued, so there is nothing to start.
+    pub fn start(_tensors: &[&Tensor]) {}
+
     pub fn shallow_clone(&self) -> Self {
         Tensor::from_tch(self.inner.shallow_clone())
     }
@@ -911,6 +914,14 @@ impl Tensor {
     /// Get the underlying MlxArray reference.
     pub fn as_mlx(&self) -> &crate::backend::mlx::array::MlxArray {
         &self.inner
+    }
+
+    /// Start computing the tensors without waiting for them. MLX builds a
+    /// graph and only runs it when asked, so this lets the GPU work while
+    /// the caller builds the next part of the graph.
+    pub fn start(tensors: &[&Tensor]) {
+        let arrays: Vec<_> = tensors.iter().map(|t| &t.inner).collect();
+        crate::backend::mlx::array::MlxArray::async_eval(&arrays);
     }
 
     // -- Creation --

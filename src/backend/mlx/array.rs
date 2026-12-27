@@ -218,6 +218,18 @@ impl MlxArray {
         check(unsafe { ffi::mlx_array_eval(self.ptr) });
     }
 
+    /// Start evaluating the arrays and return at once. A later read of any
+    /// of them, or of an array that depends on them, waits for the result.
+    pub fn async_eval(arrays: &[&Self]) {
+        let outputs = unsafe { ffi::mlx_vector_array_new() };
+        for array in arrays {
+            check(unsafe { ffi::mlx_vector_array_append_value(outputs, array.ptr) });
+        }
+        let status = unsafe { ffi::mlx_async_eval(outputs) };
+        unsafe { ffi::mlx_vector_array_free(outputs) };
+        check(status);
+    }
+
     /// Evaluate and return the array in row-major storage. A slice, a
     /// transpose or a no-op cast can leave a strided view of other storage,
     /// which must not be read as if it were packed.

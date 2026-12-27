@@ -865,14 +865,15 @@ impl TalkerModel {
         input_embeddings
     }
 
-    /// Predict code 0 from normed hidden states at the last position.
-    fn predict_code_0(
+    /// Sample code 0 from normed hidden states at the last position. On MLX
+    /// the result is not computed until it is read.
+    fn sample_code_0(
         &self,
         normed_hidden: &Tensor,
         sampling: Sampling,
         penalty: &mut RepetitionPenalty,
         trace: &mut impl Trace,
-    ) -> (Tensor, i64) {
+    ) -> Tensor {
         let last_hidden = normed_hidden.select(1, normed_hidden.size()[1] - 1);
         let mut logits = self.codec_head.forward(&last_hidden);
         let stage = if penalty.is_empty() {
@@ -887,10 +888,7 @@ impl TalkerModel {
             trace.mark(Stage::RepetitionPenalty, &[&logits]);
         }
 
-        let token = sample(logits, sampling.temperature, sampling.top_k).to_dtype(DType::Int64);
-        let code = token.int64_value(&[0]);
-        trace.mark(Stage::Sampling, &[]);
-        (token, code)
+        sample(logits, sampling.temperature, sampling.top_k).to_dtype(DType::Int64)
     }
 
     /// Generate all codes (code 0 from codec_head, codes 1-15 from code predictor).
@@ -938,20 +936,33 @@ impl TalkerModel {
             let normed_hidden = decoder.forward(input);
 
             // Predict code 0 from main model (with repetition penalty)
-            let (token, code_0) =
-                self.predict_code_0(&normed_hidden, sampling, &mut penalty, trace);
+            let token = self.sample_code_0(&normed_hidden, sampling, &mut penalty, trace);
 
-            // Check EOS on code 0 only
-            if code_0 == eos_code {
-                tracing::debug!("EOS detected at step {}", step);
-                break;
+            // MLX only computes a graph when asked. Start the Talker step
+            // now and build the predictor graph for this frame while the GPU
+            // works, instead of leaving the GPU idle during graph building.
+            // The frame is discarded if code 0 turns out to be EOS.
+            let ahead = cfg!(feature = "mlx") && trace.runs_ahead();
+            let mut known = None;
+            if ahead {
+                Tensor::start(&[&token]);
+            } else {
+                let code_0 = token.int64_value(&[0]);
+                trace.mark(Stage::Sampling, &[]);
+                if code_0 == eos_code {
+                    tracing::debug!("EOS detected at step {}", step);
+                    break;
+                }
+                known = Some(code_0);
             }
 
-            penalty.record(code_0);
-
-            // The EOS check already materialized this ID. Slice the row
-            // directly instead of uploading a new one-element index tensor.
-            let code_0_embed = self.codec_embedding.narrow(0, code_0, 1).unsqueeze(0);
+            let code_0_embed = match known {
+                // The EOS check already materialized this ID. Slice the row
+                // directly instead of uploading a new one-element index tensor.
+                Some(code_0) => self.codec_embedding.narrow(0, code_0, 1),
+                None => self.codec_embedding.index_select(0, &token),
+            }
+            .unsqueeze(0);
             let (mut codes, sum) = predictor.generate_frame(
                 &mut predictor_decoder,
                 &normed_hidden,
@@ -959,9 +970,24 @@ impl TalkerModel {
                 sampling,
                 trace,
             );
-            codes.insert(0, token);
+            codes.insert(0, token.shallow_clone());
             let frame = Tensor::cat(&codes, 0);
-            input = &sum + tts_pad_embed;
+            let next_input = &sum + tts_pad_embed;
+
+            let code_0 = match known {
+                Some(code_0) => code_0,
+                None => {
+                    Tensor::start(&[&next_input, &frame]);
+                    let code_0 = token.int64_value(&[0]);
+                    if code_0 == eos_code {
+                        tracing::debug!("EOS detected at step {}", step);
+                        break;
+                    }
+                    code_0
+                }
+            };
+            penalty.record(code_0);
+            input = next_input;
             trace.mark(Stage::FrameComplete, &[&input, &frame]);
             all_codes.push(frame);
             if !trace.on_frame(&all_codes) {

@@ -699,7 +699,14 @@ extern "C" {
     // Memory management
     // -----------------------------------------------------------------------
 
-    pub fn mlx_get_active_memory() -> usize;
-    pub fn mlx_get_peak_memory() -> usize;
+    pub fn mlx_get_active_memory(res: *mut usize) -> c_int;
+    pub fn mlx_get_peak_memory(res: *mut usize) -> c_int;
     pub fn mlx_clear_cache() -> c_int;
+    pub fn mlx_set_wired_limit(res: *mut usize, limit: usize) -> c_int;
+
+    // -----------------------------------------------------------------------
+    // Transforms (transforms.h)
+    // -----------------------------------------------------------------------
+
+    pub fn mlx_async_eval(outputs: mlx_vector_array) -> c_int;
 }
