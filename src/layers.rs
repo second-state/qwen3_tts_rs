@@ -25,6 +25,8 @@ pub(crate) struct WeightLoader<'a> {
     pack_projections: bool,
     #[cfg(feature = "tch-backend")]
     quantizer: Option<int8::Quantizer>,
+    #[cfg(feature = "mlx")]
+    quantize: bool,
 }
 
 impl<'a> WeightLoader<'a> {
@@ -36,6 +38,8 @@ impl<'a> WeightLoader<'a> {
             pack_projections: matches!(device, Device::Gpu(_)),
             #[cfg(feature = "tch-backend")]
             quantizer: None,
+            #[cfg(feature = "mlx")]
+            quantize: false,
         }
     }
 
@@ -51,6 +55,8 @@ impl<'a> WeightLoader<'a> {
             } else {
                 None
             },
+            #[cfg(feature = "mlx")]
+            quantize: precision == crate::tensor::Precision::Int8,
             ..Self::new(tensors, device, precision.dtype())
         })
     }
@@ -93,6 +99,30 @@ impl<'a> WeightLoader<'a> {
         if let Some(quantizer) = &self.quantizer {
             return Linear {
                 weight: LinearWeight::Int8(Box::new(quantizer.quantize(source))),
+                bias,
+            };
+        }
+        #[cfg(feature = "mlx")]
+        if self.quantize && source.size()[1] % QUANT_GROUP == 0 {
+            // Quantize from FP32 values. Scales and biases take the activation
+            // type, so that the product does not promote its input.
+            let (weight, scales, biases) = mlx::ops::quantize(
+                source.to_dtype(DType::Float32).as_mlx(),
+                QUANT_GROUP as i32,
+                QUANT_BITS,
+            );
+            let weight = Tensor::from_mlx(weight);
+            let scales = Tensor::from_mlx(scales).to_dtype(self.dtype);
+            let biases = Tensor::from_mlx(biases).to_dtype(self.dtype);
+            for part in [&weight, &scales, &biases] {
+                part.as_mlx().eval();
+            }
+            return Linear {
+                weight: LinearWeight::Quantized {
+                    weight,
+                    scales,
+                    biases,
+                },
                 bias,
             };
         }
@@ -236,7 +266,20 @@ enum LinearWeight {
     Dense(Tensor),
     #[cfg(feature = "tch-backend")]
     Int8(Box<int8::Int8Weight>),
+    /// 8-bit affine weights for MLX's quantized matrix product.
+    #[cfg(feature = "mlx")]
+    Quantized {
+        weight: Tensor,
+        scales: Tensor,
+        biases: Tensor,
+    },
 }
+
+/// MLX quantizes each row in groups of this many columns.
+#[cfg(feature = "mlx")]
+const QUANT_GROUP: i64 = 64;
+#[cfg(feature = "mlx")]
+const QUANT_BITS: i32 = 8;
 
 /// Linear layer with optional bias.
 pub struct Linear {
@@ -286,6 +329,19 @@ impl Linear {
             LinearWeight::Dense(weight) => x.matmul(&weight.tr()),
             #[cfg(feature = "tch-backend")]
             LinearWeight::Int8(weight) => weight.forward(x),
+            #[cfg(feature = "mlx")]
+            LinearWeight::Quantized {
+                weight,
+                scales,
+                biases,
+            } => Tensor::from_mlx(mlx::ops::quantized_matmul(
+                x.as_mlx(),
+                weight.as_mlx(),
+                scales.as_mlx(),
+                biases.as_mlx(),
+                QUANT_GROUP as i32,
+                QUANT_BITS,
+            )),
         };
         if let Some(ref bias) = self.bias {
             &out + bias
@@ -1256,6 +1312,44 @@ mod tests {
         assert!(matches!(biased.weight, LinearWeight::Int8(_)));
         assert_eq!(biased.forward(&x).to_vec_f32(), [254.5, -125.5]);
         assert_eq!(weight.to_vec_f32(), [127., 0., 0., -127.]);
+    }
+
+    #[test]
+    #[cfg(feature = "mlx")]
+    fn quantized_linear_stays_close_to_the_dense_one() {
+        let device = Device::select("cpu").unwrap();
+        let matrix = |rows: i64, cols: i64| {
+            let data: Vec<f32> = (0..rows * cols)
+                .map(|i| (i as f32 * 0.37).sin() * 0.1)
+                .collect();
+            Tensor::from_slice_f32(&data).view(&[rows, cols])
+        };
+        let weights: HashMap<String, Tensor> = [("wide", 128), ("narrow", 48)]
+            .map(|(name, cols)| (format!("{name}.weight"), matrix(24, cols)))
+            .into_iter()
+            .collect();
+        let dense = WeightLoader::new(&weights, device, DType::Float32);
+        let mut quantized = WeightLoader::new(&weights, device, DType::Float32);
+        quantized.quantize = true;
+
+        let input: Vec<f32> = (0..2 * 128).map(|i| (i as f32 * 0.11).cos()).collect();
+        let input = Tensor::from_slice_f32(&input).view(&[1, 2, 128]);
+        let bias = || Some(Tensor::from_slice_f32(&[0.25; 24]));
+        let exact = dense.linear_with_bias("wide.weight", bias()).unwrap();
+        let approximate = quantized.linear_with_bias("wide.weight", bias()).unwrap();
+        assert!(matches!(approximate.weight, LinearWeight::Quantized { .. }));
+        let exact = exact.forward(&input).to_vec_f32();
+        let approximate = approximate.forward(&input).to_vec_f32();
+        assert_eq!(exact.len(), 2 * 24);
+        let scale = exact.iter().fold(0f32, |m, v| m.max(v.abs()));
+        // 8-bit rounding noise sums to under 1% here. A wrong layout would be off by the full scale.
+        for (a, b) in exact.iter().zip(&approximate) {
+            assert!((a - b).abs() < 0.02 * scale, "{a} vs {b}");
+        }
+
+        // MLX quantizes in groups of 64 columns. Other widths stay dense.
+        let narrow = quantized.linear("narrow.weight").unwrap();
+        assert!(matches!(narrow.weight, LinearWeight::Dense(_)));
     }
 
     #[test]

@@ -45,6 +45,8 @@ impl Precision {
     /// `auto` must be resolved first; unresolved it means FP32.
     pub(crate) fn dtype(self) -> DType {
         match self {
+            // MLX keeps BF16 activations beside its 8-bit weights.
+            Self::Int8 if cfg!(feature = "mlx") => DType::BFloat16,
             Self::Auto | Self::Fp32 | Self::Int8 => DType::Float32,
             Self::Fp16 => DType::Float16,
             Self::Bf16 => DType::BFloat16,
@@ -58,12 +60,15 @@ impl Precision {
         if this != self {
             return this.check(device);
         }
-        if self == Self::Int8 {
+        // MLX runs INT8 weights with BF16 activations on the GPU, so that
+        // case continues to the half-precision probe below.
+        let mlx_gpu = cfg!(feature = "mlx") && matches!(device, Device::Gpu(_));
+        if self == Self::Int8 && !mlx_gpu {
             if cfg!(feature = "tch-backend") && device == Device::Cpu {
                 return Ok(());
             }
             return Err(crate::error::Qwen3TTSError::Unsupported(
-                "INT8 requires the libtorch backend and --device cpu. Use --precision fp32 on other devices.".into(),
+                "INT8 requires libtorch with --device cpu, or MLX with --device metal. Use --precision fp32 on other devices.".into(),
             ));
         }
         #[cfg(feature = "mlx")]
@@ -1972,13 +1977,17 @@ mod tests {
     }
 
     #[test]
-    fn int8_is_only_available_on_libtorch_cpu() {
+    fn int8_is_available_on_libtorch_cpu_and_the_mlx_gpu() {
+        // libtorch keeps FP32 activations, MLX keeps BF16 ones.
+        let (on_cpu, activations) = if cfg!(feature = "mlx") {
+            (false, super::DType::BFloat16)
+        } else {
+            (true, super::DType::Float32)
+        };
+        assert_eq!(Precision::Int8.check(Device::Cpu).is_ok(), on_cpu);
+        assert_eq!(Precision::Int8.dtype(), activations);
+        #[cfg(feature = "tch-backend")]
         assert!(Precision::Int8.check(Device::gpu()).is_err());
-        assert_eq!(
-            Precision::Int8.check(Device::Cpu).is_ok(),
-            cfg!(feature = "tch-backend")
-        );
-        assert_eq!(Precision::Int8.dtype(), super::DType::Float32);
     }
 
     #[test]
