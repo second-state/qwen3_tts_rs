@@ -42,8 +42,10 @@ impl History {
         #[cfg(feature = "mlx")]
         {
             let tail = x.index_select(2, &Tensor::arange(n - left, n, x.device()));
-            // Materialize the gather so the lazy graph can release its input.
-            tail.as_mlx().eval();
+            // Compute the gather now so the lazy graph can release its
+            // input. Starting it is enough; waiting for it here stalls the
+            // GPU once per layer and made a batch a third slower.
+            Tensor::start(&[&tail]);
             tail
         }
     }

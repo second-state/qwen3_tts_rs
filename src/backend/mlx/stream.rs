@@ -108,3 +108,29 @@ pub fn synchronize() {
     let stream = default_stream();
     check(unsafe { ffi::mlx_synchronize(stream) });
 }
+
+/// MLX's own account of its memory, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryUse {
+    /// Held by live arrays.
+    pub active: usize,
+    /// Freed buffers kept for reuse.
+    pub cache: usize,
+    /// Highest `active` since the last call to [`memory_use`].
+    pub peak: usize,
+}
+
+/// Read MLX's memory counters and restart the peak measurement.
+pub fn memory_use() -> MemoryUse {
+    error::install();
+    let (mut active, mut cache, mut peak) = (0usize, 0usize, 0usize);
+    check(unsafe { ffi::mlx_get_active_memory(&mut active) });
+    check(unsafe { ffi::mlx_get_cache_memory(&mut cache) });
+    check(unsafe { ffi::mlx_get_peak_memory(&mut peak) });
+    check(unsafe { ffi::mlx_reset_peak_memory() });
+    MemoryUse {
+        active,
+        cache,
+        peak,
+    }
+}

@@ -11,7 +11,9 @@
 
 use crate::config::{Qwen3TTSConfig, TalkerCodePredictorConfig, TalkerConfig};
 use crate::error::{Qwen3TTSError, Result};
-use crate::layers::{KvCache, Linear, RMSNorm, RotaryEmbedding, TransformerLayer, WeightLoader};
+use crate::layers::{
+    Checkpoint, KvCache, Linear, RMSNorm, RotaryEmbedding, TransformerLayer, WeightLoader,
+};
 use crate::tensor::{DType, Device, Precision, Tensor};
 use crate::vocoder::{load_vocoder_weights, Vocoder, VocoderConfig};
 use std::collections::HashMap;
@@ -21,6 +23,8 @@ use tokenizers::Tokenizer;
 mod penalty;
 mod profile;
 mod stream;
+#[cfg(feature = "mlx")]
+mod text_table;
 use penalty::RepetitionPenalty;
 pub use profile::InferenceProfile;
 use profile::{Profiler, Stage, Trace};
@@ -356,6 +360,11 @@ impl CodePredictor {
 pub struct TalkerModel {
     /// Text embedding layer [151936, 2048]
     text_embedding: Tensor,
+    /// The same table in the checkpoint file. When set, rows are read from
+    /// there and `text_embedding`, which MLX loads lazily, is never
+    /// evaluated and holds no memory.
+    #[cfg(feature = "mlx")]
+    text_file: Option<text_table::TextTable>,
     text_proj_fc1: Linear,
     text_proj_fc2: Linear,
     /// Main codec embedding [3072, 1024]
@@ -383,11 +392,11 @@ impl TalkerModel {
         config: &TalkerConfig,
         device: Device,
     ) -> Result<Self> {
-        Self::load_with_precision(weights, config, device, Precision::Fp32)
+        Self::load_with_precision(Checkpoint::Shared(weights), config, device, Precision::Fp32)
     }
 
     fn load_with_precision(
-        weights: &HashMap<String, Tensor>,
+        weights: Checkpoint<'_>,
         config: &TalkerConfig,
         device: Device,
         precision: Precision,
@@ -413,7 +422,7 @@ impl TalkerModel {
         );
 
         let checkpoint = weights;
-        let weights = &WeightLoader::for_inference(checkpoint, device, precision)?;
+        let weights = &WeightLoader::from_checkpoint(checkpoint, device, precision)?;
         let required = |key: &str| {
             weights
                 .get(key)
@@ -431,7 +440,6 @@ impl TalkerModel {
             checkpoint
                 .get(key)
                 .ok_or_else(|| Qwen3TTSError::ModelLoad(format!("Missing {key}")))?
-                .shallow_clone()
         } else {
             required(key)?
         };
@@ -482,6 +490,8 @@ impl TalkerModel {
 
         Ok(Self {
             text_embedding,
+            #[cfg(feature = "mlx")]
+            text_file: None,
             text_proj_fc1,
             text_proj_fc2,
             codec_embedding,
@@ -495,12 +505,44 @@ impl TalkerModel {
         })
     }
 
+    /// Read the text table's rows from the checkpoint file at `path` from
+    /// now on, if the file stores it in a form the reader serves.
+    #[cfg(feature = "mlx")]
+    fn read_text_rows_from(&mut self, path: &Path) {
+        let key = "talker.model.text_embedding.weight";
+        match text_table::TextTable::open(path, key) {
+            Ok(Some(table)) if table.shape().as_slice() == self.text_embedding.size() => {
+                self.text_file = Some(table);
+            }
+            Ok(_) => tracing::debug!("Keeping the text table in memory"),
+            Err(e) => tracing::warn!("Keeping the text table in memory: {e}"),
+        }
+    }
+
+    /// Rows of the text table, `[N, 2048]`, in the table's own values.
+    fn text_rows(&self, token_ids: &[i64]) -> Tensor {
+        #[cfg(feature = "mlx")]
+        if let Some(table) = &self.text_file {
+            match table.rows(token_ids) {
+                Ok(rows) => {
+                    let width = table.shape()[1];
+                    return Tensor::from_slice_f32(&rows)
+                        .view(&[token_ids.len() as i64, width])
+                        .to_device(self.device);
+                }
+                // The file was fine at load. Fall back to the tensor, which
+                // reports an id outside the table the way it always did.
+                Err(e) => tracing::warn!("Reading text embeddings from the checkpoint: {e}"),
+            }
+        }
+        let ids = Tensor::from_slice_i64(token_ids).to_device(self.device);
+        self.text_embedding.index_select(0, &ids)
+    }
+
     /// Embed text token IDs through text_embedding → text_projection (2048 → 1024).
     fn embed_text(&self, token_ids: &[i64]) -> Tensor {
-        let ids = Tensor::from_slice_i64(token_ids).to_device(self.device);
         let embedded = self
-            .text_embedding
-            .index_select(0, &ids)
+            .text_rows(token_ids)
             .to_dtype(self.codec_embedding.kind());
 
         // Text projection: FC1(2048→2048) with GELU, then FC2(2048→1024)
@@ -1003,10 +1045,48 @@ impl TalkerModel {
     }
 }
 
-/// Freed buffers MLX may keep for reuse. Decoding is as fast with 256 MB
-/// as with no limit; 1 GB leaves room for the vocoder's larger buffers.
+/// Codec frames the vocoder decodes at a time on MLX (12 frames are 0.96 s
+/// of audio). See [`decode_in_segments`].
 #[cfg(feature = "mlx")]
-const MLX_BUFFER_CACHE_BYTES: usize = 1 << 30;
+const VOCODER_SEGMENT_FRAMES: i64 = 12;
+
+/// Decode `codes` (`[batch, quantizers, frames]`) a segment at a time.
+///
+/// One pass over a whole utterance holds about 290 MB of intermediate
+/// buffers per second of audio, 1.8 GB and more for anything over six
+/// seconds. The causal decoder gives the same samples batch by batch (at most
+/// one 16-bit step apart), so working memory stays at 0.4 GB whatever the
+/// length. Each segment is read while the next one computes.
+#[cfg(feature = "mlx")]
+fn decode_in_segments(vocoder: &Vocoder, codes: &Tensor) -> Vec<f32> {
+    let frames = codes.size()[2];
+    let mut stream = crate::vocoder::VocoderStream::new(vocoder);
+    let mut waveform = Vec::new();
+    let mut pending: Option<Tensor> = None;
+    let mut start = 0;
+    while start < frames {
+        let length = (frames - start).min(VOCODER_SEGMENT_FRAMES);
+        let pcm = stream
+            .decode(&codes.narrow(2, start, length))
+            .to_dtype(DType::Float32)
+            .contiguous();
+        Tensor::start(&[&pcm]);
+        if let Some(previous) = pending.replace(pcm) {
+            waveform.extend(previous.to_vec_f32());
+        }
+        start += length;
+    }
+    if let Some(last) = pending {
+        waveform.extend(last.to_vec_f32());
+    }
+    waveform
+}
+
+/// Freed buffers MLX may keep for reuse. The frame loop and the vocoder's
+/// segments ask for the same sizes again and again, and 256 MB holds them:
+/// decoding is within 2% of its speed with no limit.
+#[cfg(feature = "mlx")]
+const MLX_BUFFER_CACHE_BYTES: usize = 256 << 20;
 
 /// TTS Inference engine.
 pub struct TTSInference {
@@ -1109,26 +1189,37 @@ impl TTSInference {
         let tensors = Tensor::load_safetensors(&weights_path)?;
         // Each layer moves its own weights to the compute device. Keep the
         // source map on the host to avoid a second copy of the model in VRAM.
-        #[cfg_attr(not(feature = "mlx"), allow(unused_mut))]
-        let mut weights: HashMap<String, Tensor> = tensors.into_iter().collect();
+        let weights: HashMap<String, Tensor> = tensors.into_iter().collect();
 
         tracing::debug!("Loaded {} weight tensors", weights.len());
 
-        // Load the Talker model
-        let talker =
-            TalkerModel::load_with_precision(&weights, &config.talker_config, device, precision)?;
-        // MLX INT8 built its own quantized matrices. Release the BF16 ones:
-        // the Talker holds what it still uses, such as the embedding tables.
+        // MLX keeps freed buffers for reuse, by default almost without
+        // limit. Requests differ in length, so few are reused and a server
+        // grew by gigabytes per request. Set the limit before loading, which
+        // frees a lot.
+        #[cfg(feature = "mlx")]
+        crate::backend::mlx::stream::set_cache_limit(MLX_BUFFER_CACHE_BYTES);
+
+        // Load the Talker model. MLX INT8 builds its own quantized matrices
+        // and takes each BF16 one out of the map as it goes.
+        let weights = std::cell::RefCell::new(weights);
+        #[cfg_attr(not(feature = "mlx"), allow(unused_mut))]
+        let mut talker = TalkerModel::load_with_precision(
+            Checkpoint::Releasing(&weights),
+            &config.talker_config,
+            device,
+            precision,
+        )?;
+        #[cfg_attr(not(feature = "mlx"), allow(unused_mut))]
+        let mut weights = weights.into_inner();
         #[cfg(feature = "mlx")]
         {
+            // The Talker holds what it still uses of its own tensors.
             if precision == Precision::Int8 {
                 weights.retain(|name, _| !name.starts_with("talker."));
             }
+            talker.read_text_rows_from(&weights_path);
             crate::backend::mlx::stream::clear_cache();
-            // MLX keeps freed buffers for reuse, by default almost without
-            // limit. Requests differ in length, so few are reused and a
-            // server grew by gigabytes per request.
-            crate::backend::mlx::stream::set_cache_limit(MLX_BUFFER_CACHE_BYTES);
         }
 
         // Try to load vocoder
@@ -1203,16 +1294,18 @@ impl TTSInference {
         tracing::debug!("Decoding audio with vocoder...");
         tracing::debug!("Codes tensor shape: {:?}", codes_tensor.size());
 
-        // Decode with vocoder
-        let audio_tensor = vocoder.decode(&codes_tensor);
-        tracing::debug!("Vocoder output shape: {:?}", audio_tensor.size());
-
-        // Convert tensor to Vec<f32>
-        let audio_len = audio_tensor.numel();
-        let waveform = audio_tensor
-            .view(&[audio_len])
-            .to_dtype(DType::Float32)
-            .to_vec_f32();
+        #[cfg(feature = "tch-backend")]
+        let waveform = {
+            let audio_tensor = vocoder.decode(&codes_tensor);
+            tracing::debug!("Vocoder output shape: {:?}", audio_tensor.size());
+            let audio_len = audio_tensor.numel();
+            audio_tensor
+                .view(&[audio_len])
+                .to_dtype(DType::Float32)
+                .to_vec_f32()
+        };
+        #[cfg(feature = "mlx")]
+        let waveform = decode_in_segments(vocoder, &codes_tensor);
 
         tracing::debug!("Decoded {} audio samples", waveform.len());
 

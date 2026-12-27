@@ -42,6 +42,21 @@ fn lock_models<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
     state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Log MLX's memory counters after a request (debug level). A figure that
+/// keeps rising from request to request is a leak; see `MemoryUse`.
+fn log_memory() {
+    #[cfg(feature = "mlx")]
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        let use_ = crate::backend::mlx::stream::memory_use();
+        tracing::debug!(
+            active_mb = use_.active >> 20,
+            cache_mb = use_.cache >> 20,
+            peak_mb = use_.peak >> 20,
+            "MLX memory"
+        );
+    }
+}
+
 /// Report a failed blocking task as HTTP 500. A backend failure, such as an
 /// MLX or libtorch error, panics inside the task. Pass its message on.
 fn task_error(error: tokio::task::JoinError) -> ApiError {
@@ -203,6 +218,7 @@ async fn speech_full(
         waveform.len() as f64 / sample_rate as f64,
         started.elapsed().as_secs_f64()
     );
+    log_memory();
     let waveform = apply_speed(&waveform, speed);
     let (encoded, content_type) = encode_audio(&waveform, sample_rate, format)
         .map_err(|e| ApiError::internal(format!("Audio encoding error: {e}")))?;
@@ -298,6 +314,7 @@ async fn speech_stream(
         }
 
         tracing::info!("Finished stream in {:.2}s", started.elapsed().as_secs_f64());
+        log_memory();
         // Final "done" event
         let done = SseAudioDone {
             event_type: "speech.audio.done",

@@ -9,6 +9,7 @@
 #[cfg(feature = "mlx")]
 use crate::backend::mlx;
 use crate::tensor::{DType, Device, Tensor};
+use std::cell::RefCell;
 use std::collections::HashMap;
 #[cfg(feature = "tch-backend")]
 use tch::nn;
@@ -16,10 +17,38 @@ use tch::nn;
 #[cfg(feature = "tch-backend")]
 mod int8;
 
+/// Where a [`WeightLoader`] reads checkpoint tensors from.
+#[derive(Clone, Copy)]
+pub(crate) enum Checkpoint<'a> {
+    /// The tensors stay in the map.
+    Shared(&'a HashMap<String, Tensor>),
+    /// A matrix leaves the map once a layer holds its own quantized copy.
+    /// MLX keeps an evaluated tensor's data for as long as the map refers to
+    /// it, so INT8 loading otherwise holds the whole BF16 model next to the
+    /// 8-bit one until it is done.
+    Releasing(&'a RefCell<HashMap<String, Tensor>>),
+}
+
+impl Checkpoint<'_> {
+    pub(crate) fn get(&self, name: &str) -> Option<Tensor> {
+        match self {
+            Checkpoint::Shared(map) => map.get(name).map(Tensor::shallow_clone),
+            Checkpoint::Releasing(map) => map.borrow().get(name).map(Tensor::shallow_clone),
+        }
+    }
+
+    #[cfg(feature = "mlx")]
+    fn release(&self, name: &str) {
+        if let Checkpoint::Releasing(map) = self {
+            map.borrow_mut().remove(name);
+        }
+    }
+}
+
 /// Prepare each parameter directly from the checkpoint, without first
 /// building a full FP32 model on the accelerator.
 pub(crate) struct WeightLoader<'a> {
-    tensors: &'a HashMap<String, Tensor>,
+    tensors: Checkpoint<'a>,
     pub(crate) device: Device,
     dtype: DType,
     pack_projections: bool,
@@ -31,6 +60,10 @@ pub(crate) struct WeightLoader<'a> {
 
 impl<'a> WeightLoader<'a> {
     pub(crate) fn new(tensors: &'a HashMap<String, Tensor>, device: Device, dtype: DType) -> Self {
+        Self::reading(Checkpoint::Shared(tensors), device, dtype)
+    }
+
+    fn reading(tensors: Checkpoint<'a>, device: Device, dtype: DType) -> Self {
         Self {
             tensors,
             device,
@@ -43,8 +76,8 @@ impl<'a> WeightLoader<'a> {
         }
     }
 
-    pub(crate) fn for_inference(
-        tensors: &'a HashMap<String, Tensor>,
+    pub(crate) fn from_checkpoint(
+        tensors: Checkpoint<'a>,
         device: Device,
         precision: crate::tensor::Precision,
     ) -> crate::error::Result<Self> {
@@ -57,7 +90,7 @@ impl<'a> WeightLoader<'a> {
             },
             #[cfg(feature = "mlx")]
             quantize: precision == crate::tensor::Precision::Int8,
-            ..Self::new(tensors, device, precision.dtype())
+            ..Self::reading(tensors, device, precision.dtype())
         })
     }
 
@@ -83,14 +116,26 @@ impl<'a> WeightLoader<'a> {
     }
 
     pub(crate) fn linear_with_bias(&self, name: &str, bias: Option<Tensor>) -> Option<Linear> {
-        Some(self.prepare_linear(self.matrix(name)?, bias))
+        let linear = self.prepare_linear(&self.matrix(name)?, bias);
+        self.release_quantized(name, &linear);
+        Some(linear)
     }
 
-    fn matrix(&self, name: &str) -> Option<&Tensor> {
+    fn matrix(&self, name: &str) -> Option<Tensor> {
         let weight = self.tensors.get(name)?;
         match weight.size().as_slice() {
             [rows, cols] if *rows > 0 && *cols > 0 => Some(weight),
             _ => None,
+        }
+    }
+
+    /// Drop the checkpoint's copy of a matrix that `linear` replaced with
+    /// quantized data of its own.
+    #[cfg_attr(not(feature = "mlx"), allow(unused_variables))]
+    fn release_quantized(&self, name: &str, linear: &Linear) {
+        #[cfg(feature = "mlx")]
+        if matches!(linear.weight, LinearWeight::Quantized { .. }) {
+            self.tensors.release(name);
         }
     }
 
@@ -134,11 +179,12 @@ impl<'a> WeightLoader<'a> {
         prefix: &str,
         names: [&str; N],
     ) -> Option<Projections<N>> {
-        let mut sources = Vec::with_capacity(N);
-        for name in names {
-            sources.push(self.matrix(&format!("{prefix}.{name}.weight"))?);
+        let keys = names.map(|name| format!("{prefix}.{name}.weight"));
+        let mut owned = Vec::with_capacity(N);
+        for key in &keys {
+            owned.push(self.matrix(key)?);
         }
-        let sources: [&Tensor; N] = sources.try_into().ok()?;
+        let sources: [&Tensor; N] = owned.iter().collect::<Vec<_>>().try_into().ok()?;
         let prepare = |w: &Tensor| self.prepare_linear(w, None);
         // Pack before transfer so CUDA only allocates the combined matrix.
         // Keep sharing checkpoint storage when no conversion is needed,
@@ -169,7 +215,11 @@ impl<'a> WeightLoader<'a> {
                 linear: prepare(&packed),
             })
         } else {
-            Some(Projections::Separate(sources.map(prepare)))
+            let linears = sources.map(prepare);
+            for (key, linear) in keys.iter().zip(&linears) {
+                self.release_quantized(key, linear);
+            }
+            Some(Projections::Separate(linears))
         }
     }
 }
@@ -1292,7 +1342,12 @@ mod tests {
             .map(|name| (format!("test.{name}.weight"), weight.shallow_clone()))
             .into_iter()
             .collect();
-        let loader = WeightLoader::for_inference(&weights, Device::Cpu, Precision::Int8).unwrap();
+        let loader = WeightLoader::from_checkpoint(
+            Checkpoint::Shared(&weights),
+            Device::Cpu,
+            Precision::Int8,
+        )
+        .unwrap();
         let group = loader
             .projections("test", ["gate_proj", "up_proj"])
             .unwrap();
@@ -1350,6 +1405,52 @@ mod tests {
         // MLX quantizes in groups of 64 columns. Other widths stay dense.
         let narrow = quantized.linear("narrow.weight").unwrap();
         assert!(matches!(narrow.weight, LinearWeight::Dense(_)));
+    }
+
+    #[test]
+    #[cfg(feature = "mlx")]
+    fn quantizing_takes_the_matrix_out_of_a_releasing_checkpoint() {
+        let device = Device::select("cpu").unwrap();
+        let matrix =
+            |cols: i64| Tensor::from_slice_f32(&vec![0.5; 8 * cols as usize]).view(&[8, cols]);
+        let names = ["q_proj", "k_proj", "narrow"];
+        let weights: HashMap<String, Tensor> = names
+            .into_iter()
+            .zip([64, 128, 48])
+            .map(|(name, cols)| (format!("layer.{name}.weight"), matrix(cols)))
+            .collect();
+        let has = |map: &RefCell<HashMap<String, Tensor>>, name: &str| {
+            map.borrow().contains_key(&format!("layer.{name}.weight"))
+        };
+
+        // A shared checkpoint keeps everything.
+        let loader =
+            WeightLoader::from_checkpoint(Checkpoint::Shared(&weights), device, Precision::Int8)
+                .unwrap();
+        loader.linear("layer.q_proj.weight").unwrap();
+        assert_eq!(weights.len(), 3);
+
+        let weights = RefCell::new(weights);
+        let checkpoint = Checkpoint::Releasing(&weights);
+        let loader = WeightLoader::from_checkpoint(checkpoint, device, Precision::Int8).unwrap();
+        let linear = loader.linear("layer.q_proj.weight").unwrap();
+        assert!(matches!(linear.weight, LinearWeight::Quantized { .. }));
+        assert!(!has(&weights, "q_proj"));
+        // The layer works without the source.
+        let x = Tensor::from_slice_f32(&[1.0; 64]).view(&[1, 1, 64]);
+        assert!((linear.forward(&x).to_vec_f32()[0] - 32.0).abs() < 0.5);
+
+        // 48 columns stay dense and share the checkpoint's tensor: keep it.
+        loader.linear("layer.narrow.weight").unwrap();
+        assert!(has(&weights, "narrow"));
+        // Projection groups release each member they quantized.
+        loader.projections("layer", ["k_proj"]).unwrap();
+        assert!(!has(&weights, "k_proj"));
+
+        // Without INT8 nothing is quantized, so nothing leaves.
+        let loader = WeightLoader::from_checkpoint(checkpoint, device, Precision::Bf16).unwrap();
+        loader.linear("layer.narrow.weight").unwrap();
+        assert!(has(&weights, "narrow"));
     }
 
     #[test]
