@@ -158,27 +158,28 @@ Pass the ID as the `speaker` argument of `tts` or as `voice` in the API. IDs are
 not case sensitive (`Vivian` and `vivian` are the same voice). An unknown ID is
 rejected with a list of the valid ones.
 
-| Voice ID | How it sounds | Native language | Median pitch | OpenAI alias |
+| Voice ID | How it sounds | Native language | Typical pitch | OpenAI alias |
 |----------|---------------|-----------------|--------------|--------------|
-| `vivian` | Bright, slightly edgy young female voice | Chinese | 245–255 Hz | `fable` |
-| `serena` | Warm, gentle young female voice | Chinese | 240–255 Hz | `alloy` |
-| `uncle_fu` | Seasoned male voice with a low, mellow timbre | Chinese | 120–145 Hz | — |
-| `dylan` | Youthful Beijing male voice with a clear, natural timbre | Chinese (Beijing dialect) | 110–130 Hz | — |
-| `eric` | Lively Chengdu male voice with a slightly husky brightness | Chinese (Sichuan dialect) | 155–165 Hz | `onyx` |
-| `ryan` | Dynamic male voice with strong rhythmic drive | English | 135–150 Hz | `echo` |
-| `aiden` | Sunny American male voice with a clear midrange | English | 120–135 Hz | — |
-| `ono_anna` | Playful Japanese female voice with a light, nimble timbre | Japanese | 290–350 Hz | `nova` |
-| `sohee` | Warm Korean female voice with rich emotion | Korean | 210–215 Hz | `shimmer` |
+| `vivian` | Bright, slightly edgy young female voice | Chinese | about 235 Hz | `fable` |
+| `serena` | Warm, gentle young female voice | Chinese | about 255 Hz | `alloy` |
+| `uncle_fu` | Seasoned male voice with a low, mellow timbre | Chinese | about 150 Hz | — |
+| `dylan` | Youthful Beijing male voice with a clear, natural timbre | Chinese (Beijing dialect) | about 150 Hz | — |
+| `eric` | Lively Chengdu male voice with a slightly husky brightness | Chinese (Sichuan dialect) | about 180 Hz | `onyx` |
+| `ryan` | Dynamic male voice with strong rhythmic drive | English | about 130 Hz | `echo` |
+| `aiden` | Sunny American male voice with a clear midrange | English | about 140 Hz | — |
+| `ono_anna` | Playful Japanese female voice with a light, nimble timbre | Japanese | about 275 Hz | `nova` |
+| `sohee` | Warm Korean female voice with rich emotion | Korean | about 215 Hz | `shimmer` |
 
 - **How it sounds** and **Native language** are the descriptions published by
   the Qwen team in the model card. Each voice can speak every supported
   language, but sounds best in its native one.
-- **Median pitch** is a rough measurement, not a specification. It is the
-  median fundamental frequency of one English sentence generated with each of
-  the two models on the MLX backend (the range is the 0.6B and 1.7B results).
-  Speech is sampled, so pitch changes from run to run, and it changes with
-  language: the Chinese samples of `dylan` and `uncle_fu` measured up to about
-  225 Hz. Use the numbers only to tell the lower voices from the higher ones.
+- **Typical pitch** is a rough measurement, not a specification: the median
+  fundamental frequency over 8 to 14 English clips per voice, generated with
+  both models on the MLX backend and measured with a simple autocorrelation
+  pitch tracker. Speech is sampled, so every clip differs. The four female
+  voices stayed within about 30 Hz of the value shown. The male voices varied
+  much more, with single clips measuring anywhere from about 115 to 250 Hz.
+  Use the numbers only to tell the lower voices from the higher ones.
 - The voices themselves are the same in 0.6B and 1.7B. The difference between
   the models is that 1.7B also follows a style `instruction` (and `--expressive`,
   `--emotion`, `--pace`). 0.6B rejects those options with an error.
