@@ -350,7 +350,9 @@ impl SplitResidualVectorQuantizer {
 
 /// Causal 1D convolution with proper padding.
 pub struct CausalConv1d {
-    /// Convolution weight [out_channels, in_channels, kernel_size]
+    /// Convolution weight [out_channels, in_channels, kernel_size]. On MLX
+    /// it is stored as [out_channels, kernel_size, in_channels], the layout
+    /// MLX convolves with.
     weight: Tensor,
     /// Convolution bias [out_channels]
     bias: Option<Tensor>,
@@ -376,6 +378,8 @@ impl CausalConv1d {
         let kernel_size = weight.size()[2];
         let effective_kernel_size = (kernel_size - 1) * dilation + 1;
         let padding = effective_kernel_size - stride;
+        #[cfg(feature = "mlx")]
+        let weight = weight.transpose(1, 2).packed();
 
         Self {
             weight,
@@ -388,6 +392,40 @@ impl CausalConv1d {
     }
 
     /// Forward pass with causal padding.
+    ///
+    /// MLX convolves channels-last. The result is returned as a transposed
+    /// view of channels-last storage, and transposing such a view back costs
+    /// nothing, so a chain of these layers never copies to change layout.
+    #[cfg(feature = "mlx")]
+    pub fn forward(&self, x: &Tensor) -> Tensor {
+        let length = x.size()[2];
+        let x = x.transpose(1, 2);
+        let conv = |x: &Tensor, padding: i64| {
+            Tensor::from_mlx(crate::backend::mlx::ops::conv1d(
+                x.as_mlx(),
+                self.weight.as_mlx(),
+                self.stride as i32,
+                padding as i32,
+                self.dilation as i32,
+                self.groups as i32,
+            ))
+        };
+        let out = if self.stride == 1 {
+            // Padding both ends and keeping the first `length` outputs
+            // equals padding the left end only.
+            conv(&x, self.padding).narrow(1, 0, length)
+        } else {
+            conv(&x.constant_pad_nd(&[0, 0, self.padding, 0]), 0)
+        };
+        let out = match &self.bias {
+            Some(bias) => &out + bias,
+            None => out,
+        };
+        out.transpose(1, 2)
+    }
+
+    /// Forward pass with causal padding.
+    #[cfg(not(feature = "mlx"))]
     pub fn forward(&self, x: &Tensor) -> Tensor {
         // Apply causal padding (left-side only)
         let padded = x.constant_pad_nd(&[self.padding, 0]);
@@ -403,6 +441,16 @@ impl CausalConv1d {
     }
 }
 
+/// Add two [batch, channels, length] tensors. On MLX both are views of
+/// channels-last storage, and adding the views directly would go through the
+/// slow strided path and repack the result.
+fn add_residual(residual: &Tensor, hidden: &Tensor) -> Tensor {
+    #[cfg(feature = "mlx")]
+    return (&residual.transpose(1, 2) + &hidden.transpose(1, 2)).transpose(1, 2);
+    #[cfg(not(feature = "mlx"))]
+    return residual + hidden;
+}
+
 /// Causal transposed 1D convolution for upsampling.
 pub struct CausalTransConv1d {
     /// Convolution weight [in_channels, out_channels, kernel_size]
@@ -413,6 +461,79 @@ pub struct CausalTransConv1d {
     stride: i64,
     /// Right padding to trim (causal: no left trim)
     right_pad: i64,
+    /// The same filter as an ordinary convolution. See `Polyphase`.
+    #[cfg(feature = "mlx")]
+    polyphase: Option<Polyphase>,
+}
+
+/// A transposed convolution whose kernel is `taps * stride` long, written as
+/// an ordinary convolution over `taps` inputs that produces all `stride`
+/// output phases at once.
+///
+/// MLX computes a strided transposed convolution by inserting zeros between
+/// the inputs and running the whole kernel over them, so all but one in
+/// `stride` of its multiplications are by zero. Output `q * stride + p`
+/// only depends on inputs `q - taps + 1 ..= q`, through kernel taps
+/// `p + stride * (q - n)`. Collecting those taps per phase `p` gives a
+/// kernel of length `taps` with `stride * out_channels` outputs, and the
+/// phases land in the right order by reshaping the channels-last result.
+#[cfg(feature = "mlx")]
+struct Polyphase {
+    /// [stride * out_channels, taps, in_channels], the MLX layout.
+    weight: Tensor,
+    taps: i64,
+    out_channels: i64,
+}
+
+#[cfg(feature = "mlx")]
+impl Polyphase {
+    fn new(weight: &Tensor, stride: i64) -> Option<Self> {
+        let &[in_channels, out_channels, kernel] = weight.size().as_slice() else {
+            return None;
+        };
+        if stride < 2 || kernel % stride != 0 {
+            return None;
+        }
+        let taps = kernel / stride;
+        // Kernel tap `a * stride + p` multiplies the input `a` steps back,
+        // while a convolution reads its window oldest first: reverse `a`.
+        let newest_last: Vec<i64> = (0..taps).rev().collect();
+        let weight = weight
+            .view(&[in_channels, out_channels, taps, stride])
+            .index_select(2, &Tensor::from_slice_i64(&newest_last))
+            .permute(&[3, 1, 2, 0])
+            .reshape(&[stride * out_channels, taps, in_channels]);
+        weight.as_mlx().eval();
+        Some(Self {
+            weight,
+            taps,
+            out_channels,
+        })
+    }
+
+    /// [batch, in_channels, length] -> [batch, out_channels, length * stride]
+    fn forward(&self, x: &Tensor, bias: Option<&Tensor>) -> Tensor {
+        let size = x.size();
+        let (batch, length) = (size[0], size[2]);
+        // Padding both ends by taps - 1 and keeping the first `length`
+        // outputs is the causal window that ends at each input.
+        let phases = Tensor::from_mlx(crate::backend::mlx::ops::conv1d(
+            x.transpose(1, 2).as_mlx(),
+            self.weight.as_mlx(),
+            1,
+            (self.taps - 1) as i32,
+            1,
+            1,
+        ))
+        .narrow(1, 0, length);
+        let stride = phases.size()[2] / self.out_channels;
+        let out = phases.reshape(&[batch, length * stride, self.out_channels]);
+        match bias {
+            Some(bias) => &out + bias,
+            None => out,
+        }
+        .transpose(1, 2)
+    }
 }
 
 impl CausalTransConv1d {
@@ -422,6 +543,8 @@ impl CausalTransConv1d {
         let right_pad = kernel_size - stride;
 
         Self {
+            #[cfg(feature = "mlx")]
+            polyphase: Polyphase::new(&weight, stride),
             weight,
             bias,
             stride,
@@ -431,6 +554,10 @@ impl CausalTransConv1d {
 
     /// Forward pass with upsampling.
     pub fn forward(&self, x: &Tensor) -> Tensor {
+        #[cfg(feature = "mlx")]
+        if let Some(polyphase) = &self.polyphase {
+            return polyphase.forward(x, self.bias.as_ref());
+        }
         let out = x.conv_transpose1d(
             &self.weight,
             self.bias.as_ref(),
@@ -945,10 +1072,31 @@ impl SnakeBeta {
 
     /// Forward pass.
     pub fn forward(&self, x: &Tensor) -> Tensor {
-        let alpha = self.alpha.exp().unsqueeze(0).unsqueeze(-1);
-        let beta = self.beta.exp().unsqueeze(0).unsqueeze(-1);
+        // MLX: work on the channels-last storage behind the view, where the
+        // per-channel parameters broadcast along the last axis.
+        #[cfg(feature = "mlx")]
+        let (x, alpha, beta) = (&x.transpose(1, 2), self.alpha.exp(), self.beta.exp());
+        // On the GPU, one kernel replaces the five passes below.
+        #[cfg(feature = "mlx")]
+        if crate::backend::mlx::stream::using_gpu() && x.kind() == alpha.kind() {
+            let divisor = beta + 1e-9;
+            return Tensor::from_mlx(crate::backend::mlx::kernel::snake(
+                x.as_mlx(),
+                alpha.as_mlx(),
+                divisor.as_mlx(),
+            ))
+            .transpose(1, 2);
+        }
+        #[cfg(not(feature = "mlx"))]
+        let (alpha, beta) = (
+            self.alpha.exp().unsqueeze(0).unsqueeze(-1),
+            self.beta.exp().unsqueeze(0).unsqueeze(-1),
+        );
         let sin_term = (x * &alpha).sin();
-        x + (&sin_term * &sin_term) / (beta + 1e-9)
+        let out = x + (&sin_term * &sin_term) / (beta + 1e-9);
+        #[cfg(feature = "mlx")]
+        let out = out.transpose(1, 2);
+        out
     }
 }
 
@@ -1042,7 +1190,7 @@ impl ConvNeXtBlock {
         let hidden = hidden.matmul(&self.pwconv2_weight.transpose(0, 1)) + &self.pwconv2_bias;
         let hidden = &self.gamma * hidden;
         let hidden = hidden.transpose(1, 2);
-        residual + hidden
+        add_residual(residual, &hidden)
     }
 }
 
@@ -1109,7 +1257,7 @@ impl DecoderResidualUnit {
         let hidden = self.conv1.forward(&hidden);
         let hidden = self.act2.forward(&hidden);
         let hidden = self.conv2.forward(&hidden);
-        residual + hidden
+        add_residual(residual, &hidden)
     }
 }
 
@@ -1383,6 +1531,62 @@ pub fn load_vocoder_weights<P: AsRef<std::path::Path>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The definition: input n adds `x[n] * w[k]` to output `n * stride + k`,
+    /// and the last `kernel - stride` outputs are dropped.
+    fn upsample_by_definition(
+        x: &[f32],
+        w: &[f32],
+        (cin, cout, kernel): (usize, usize, usize),
+        stride: usize,
+    ) -> Vec<f32> {
+        let length = x.len() / cin;
+        let mut y = vec![0f32; cout * length * stride];
+        for i in 0..cin {
+            for o in 0..cout {
+                for n in 0..length {
+                    for k in 0..kernel {
+                        let m = n * stride + k;
+                        if m < length * stride {
+                            y[o * length * stride + m] +=
+                                x[i * length + n] * w[(i * cout + o) * kernel + k];
+                        }
+                    }
+                }
+            }
+        }
+        y
+    }
+
+    #[test]
+    fn causal_upsampling_matches_its_definition() {
+        crate::tensor::Device::select("cpu").unwrap();
+        let wave =
+            |n: usize, f: f32| -> Vec<f32> { (0..n).map(|i| (i as f32 * f).sin()).collect() };
+        let (cin, cout, length) = (3, 2, 5);
+        let x = wave(cin * length, 0.7);
+        // Kernels of one, two and three strides, and one that is no multiple.
+        for (kernel, stride) in [(4, 4), (6, 3), (16, 8), (9, 3), (5, 2)] {
+            let w = wave(cin * cout * kernel, 0.31);
+            let layer = CausalTransConv1d::from_weights(
+                Tensor::from_slice_f32(&w).view(&[cin as i64, cout as i64, kernel as i64]),
+                Some(Tensor::from_slice_f32(&[0.5, -0.25])),
+                stride as i64,
+            );
+            let input = Tensor::from_slice_f32(&x).view(&[1, cin as i64, length as i64]);
+            let output = layer.forward(&input);
+            assert_eq!(output.size(), [1, cout as i64, (length * stride) as i64]);
+            let expected = upsample_by_definition(&x, &w, (cin, cout, kernel), stride);
+            let per_channel = length * stride;
+            for (index, (got, want)) in output.to_vec_f32().iter().zip(&expected).enumerate() {
+                let want = want + [0.5, -0.25][index / per_channel];
+                assert!(
+                    (got - want).abs() < 1e-5,
+                    "kernel {kernel} stride {stride} at {index}: {got} vs {want}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn test_vocoder_config_default() {

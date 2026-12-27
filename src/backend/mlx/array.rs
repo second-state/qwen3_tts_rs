@@ -233,7 +233,7 @@ impl MlxArray {
     /// Evaluate and return the array in row-major storage. A slice, a
     /// transpose or a no-op cast can leave a strided view of other storage,
     /// which must not be read as if it were packed.
-    fn row_major(&self) -> Self {
+    pub(crate) fn row_major(&self) -> Self {
         let mut rows = Self::empty();
         check(unsafe { ffi::mlx_contiguous(&mut rows.ptr, self.ptr, false, default_stream()) });
         check(unsafe { ffi::mlx_array_eval(rows.ptr) });

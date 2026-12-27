@@ -41,6 +41,15 @@ pub type mlx_vector_array = *mut c_void;
 /// Opaque vector of ints handle.
 pub type mlx_vector_int = *mut c_void;
 
+/// Opaque vector of strings handle.
+pub type mlx_vector_string = *mut c_void;
+
+/// Opaque custom Metal kernel handle.
+pub type mlx_fast_metal_kernel = *mut c_void;
+
+/// Opaque custom Metal kernel configuration handle.
+pub type mlx_fast_metal_kernel_config = *mut c_void;
+
 /// Opaque MLX string handle.
 pub type mlx_string = *mut c_void;
 
@@ -703,6 +712,57 @@ extern "C" {
     pub fn mlx_get_peak_memory(res: *mut usize) -> c_int;
     pub fn mlx_clear_cache() -> c_int;
     pub fn mlx_set_wired_limit(res: *mut usize, limit: usize) -> c_int;
+
+    // -----------------------------------------------------------------------
+    // Custom Metal kernels (fast.h) and string vectors (vector.h)
+    // -----------------------------------------------------------------------
+
+    pub fn mlx_vector_string_new_data(data: *const *const c_char, size: usize)
+        -> mlx_vector_string;
+    pub fn mlx_vector_string_free(vec: mlx_vector_string) -> c_int;
+
+    pub fn mlx_fast_metal_kernel_config_new() -> mlx_fast_metal_kernel_config;
+    pub fn mlx_fast_metal_kernel_config_free(cls: mlx_fast_metal_kernel_config);
+    pub fn mlx_fast_metal_kernel_config_add_output_arg(
+        cls: mlx_fast_metal_kernel_config,
+        shape: *const c_int,
+        size: usize,
+        dtype: mlx_dtype,
+    ) -> c_int;
+    pub fn mlx_fast_metal_kernel_config_set_grid(
+        cls: mlx_fast_metal_kernel_config,
+        grid1: c_int,
+        grid2: c_int,
+        grid3: c_int,
+    ) -> c_int;
+    pub fn mlx_fast_metal_kernel_config_set_thread_group(
+        cls: mlx_fast_metal_kernel_config,
+        thread1: c_int,
+        thread2: c_int,
+        thread3: c_int,
+    ) -> c_int;
+    pub fn mlx_fast_metal_kernel_config_add_template_arg_dtype(
+        cls: mlx_fast_metal_kernel_config,
+        name: *const c_char,
+        dtype: mlx_dtype,
+    ) -> c_int;
+    pub fn mlx_fast_metal_kernel_new(
+        name: *const c_char,
+        input_names: mlx_vector_string,
+        output_names: mlx_vector_string,
+        source: *const c_char,
+        header: *const c_char,
+        ensure_row_contiguous: bool,
+        atomic_outputs: bool,
+    ) -> mlx_fast_metal_kernel;
+    pub fn mlx_fast_metal_kernel_free(cls: mlx_fast_metal_kernel);
+    pub fn mlx_fast_metal_kernel_apply(
+        outputs: *mut mlx_vector_array,
+        cls: mlx_fast_metal_kernel,
+        inputs: mlx_vector_array,
+        config: mlx_fast_metal_kernel_config,
+        stream: mlx_stream,
+    ) -> c_int;
 
     // -----------------------------------------------------------------------
     // Transforms (transforms.h)

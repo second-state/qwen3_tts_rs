@@ -916,6 +916,13 @@ impl Tensor {
         &self.inner
     }
 
+    /// Compute the tensor into storage of its own, in row-major order. A
+    /// transposed weight kept as a view is copied again by every operation
+    /// that needs it packed.
+    pub(crate) fn packed(&self) -> Self {
+        Tensor::from_mlx(self.inner.row_major())
+    }
+
     /// Start computing the tensors without waiting for them. MLX builds a
     /// graph and only runs it when asked, so this lets the GPU work while
     /// the caller builds the next part of the graph.
@@ -1466,14 +1473,14 @@ impl Tensor {
             dilation[0] as i32,
             groups as i32,
         );
-        // Transpose output back: [N, L_out, C_out] -> [N, C_out, L_out]
+        // Add the bias while the result is channels-last and packed, then
+        // transpose back: [N, L_out, C_out] -> [N, C_out, L_out]
         let out = Tensor::from_mlx(result);
-        let out = out.transpose(1, 2);
-        if let Some(b) = bias {
-            &out + &b.unsqueeze(-1)
-        } else {
-            out
-        }
+        let out = match bias {
+            Some(b) => &out + b,
+            None => out,
+        };
+        out.transpose(1, 2)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1502,13 +1509,12 @@ impl Tensor {
             groups as i32,
         );
         let out = Tensor::from_mlx(result);
+        let out = match bias {
+            Some(b) => &out + b,
+            None => out,
+        };
         // Output: [N, L, C] -> [N, C, L]
-        let out = out.transpose(1, 2);
-        if let Some(b) = bias {
-            &out + &b.unsqueeze(-1)
-        } else {
-            out
-        }
+        out.transpose(1, 2)
     }
 
     pub fn constant_pad_nd(&self, pad: &[i64]) -> Self {
