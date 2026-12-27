@@ -711,6 +711,7 @@ extern "C" {
     pub fn mlx_get_active_memory(res: *mut usize) -> c_int;
     pub fn mlx_get_peak_memory(res: *mut usize) -> c_int;
     pub fn mlx_clear_cache() -> c_int;
+    pub fn mlx_set_cache_limit(res: *mut usize, limit: usize) -> c_int;
     pub fn mlx_set_wired_limit(res: *mut usize, limit: usize) -> c_int;
 
     // -----------------------------------------------------------------------

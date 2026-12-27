@@ -1,0 +1,6 @@
+# Run tests one at a time. MLX 0.30 is not safe to evaluate from several
+# threads at once: its CPU backend registers per-stream state without a lock,
+# and the unit tests crashed with SIGSEGV in about one run in five when they
+# ran in parallel. The whole suite takes a fraction of a second either way.
+[env]
+RUST_TEST_THREADS = "1"

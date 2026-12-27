@@ -898,12 +898,18 @@ decoding; wall time over audio duration):
 | 0.6B CustomVoice | RTF 0.54 | RTF 0.32 | RTF 0.19 |
 | 1.7B CustomVoice | RTF 0.76 | RTF 0.42 | RTF 0.25 |
 
-**Memory** of the server process after two requests:
+**Memory** of the server process, at its highest over nine requests of
+different kinds (short and long sentences, streaming, voice cloning):
 
 | Model | Before (FP32) | Now, default (BF16) | Now, `--precision int8` |
 |-------|---------------|---------------------|-------------------------|
-| 0.6B CustomVoice | 18 GB | 6.5 GB | 5.9 GB |
-| 1.7B CustomVoice | 25 GB | 9.3 GB | 7.1 GB |
+| 0.6B CustomVoice | 49 GB, still growing | 5.6 GB | 5.2 GB |
+| 1.7B CustomVoice | 50 GB, still growing | 7.5 GB | 6.0 GB |
+
+MLX keeps the buffers it frees so it can reuse them, by default almost without
+limit. Requests differ in length, so few buffers fit the next request and the
+server grew by gigabytes with each one. The cache is now limited to 1 GB, which
+costs no measurable speed.
 
 **Speech checks.** Every clip of the server test was transcribed with Whisper
 large-v3-turbo and compared with its text. Speaker similarity is the cosine

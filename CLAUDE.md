@@ -358,7 +358,7 @@ Measured on an M4 Pro (64 GB), greedy decoding of 96 frames (7.7 s of audio), wh
 - **Sampling.** `random_categorical` takes logits (it adds Gumbel noise and takes the argmax), so no softmax or logarithm. The top-k threshold comes from `Tensor::kth_largest`.
 - **Asynchronous evaluation.** The frame loop starts the Talker step with `Tensor::start`, builds the predictor graph from the pending code 0, starts it, and only then reads code 0 for the EOS check. The GPU never waits for graph building. The profiler turns this off (`Trace::runs_ahead`).
 - **Vocoder.** Strided transposed convolutions as ordinary convolutions, channels-last storage throughout, Snake in one Metal kernel.
-- **Memory.** One `mlx_clear_cache` after loading. MLX otherwise keeps every buffer that loading freed.
+- **Memory.** One `mlx_clear_cache` after loading, then `mlx_set_cache_limit` at 1 GB (`MLX_BUFFER_CACHE_BYTES` in `inference.rs`). MLX otherwise keeps every freed buffer: a server went from 5 GB to 25 GB in nine requests of different lengths, and the FP32 build before this work reached 49 GB. With the limit it stays at 5 to 7 GB. Limits of 0, 256 MB and 1 GB all decode at the speed of no limit, with identical greedy audio.
 
 **Tried and rejected, with the measurement**
 
@@ -377,7 +377,7 @@ Measured on an M4 Pro (64 GB), greedy decoding of 96 frames (7.7 s of audio), wh
 | CodePredictor on the CPU stream | 4 to 17 times slower. |
 | FP16 vocoder convolutions | 10% on the convolutions, about 1% overall, and it lowers waveform precision. |
 | `mlx_compile` | Not built. Graph building measured 0.5 ms per frame and now overlaps GPU work; fusing elementwise operations gave nothing when tried by hand. |
-| `mlx_clear_cache` after every decode | Server memory 7 GB to 3 GB after a request, about 1% slower. Not enabled. |
+| `mlx_clear_cache` after every decode | About 1% slower. The cache limit bounds memory without that cost. |
 
 **How to measure**
 
@@ -435,6 +435,8 @@ For the MLX backend add `--no-default-features --features mlx` to each command. 
 Tests cover: core types (Language, Speaker, AudioInput), audio utilities (URL detection, base64 detection, normalization), configuration (defaults, serialization), tokenizer config, model params builder, Snake activation, vocoder config defaults, text chunking strategies, the `topk` ordering contract, the top-k threshold and sampling, host copies of strided tensors, the causal upsampling layer against its definition, voice and language lookup, lock recovery after a panicking request, and (MLX only) error reporting and the 8-bit linear layer.
 
 Run the unit tests under both backends. Tests that create tensors must call `Device::select("cpu")` first, because MLX has no device until one is selected.
+
+`.cargo/config.toml` sets `RUST_TEST_THREADS=1`. MLX 0.30 crashes (SIGSEGV) when several threads evaluate arrays at once, and parallel unit tests hit that in about one run in five. The API server is not affected: it runs one request at a time behind its model lock. Library users must not run MLX inference from two threads at once.
 
 ### 3. Integration Tests (Require Model Weights)
 
@@ -521,3 +523,8 @@ All three workflows are manual (`workflow_dispatch`). Nothing runs automatically
 19. **Reading a value forces the whole pending graph.** With MLX every host read (`int64_value`, `to_vec_*`) is a synchronization point, and the GPU idles while the next graph is built. Start work with `Tensor::start` before building what follows, and read last.
 
 20. **Lower precision needs a quality gate that can fail.** The check that passed BF16 and 8-bit weights rejected 4-bit weights clearly (word error 5-7%, voices drifting). Run it on both model sizes: the same change can pass on one and fail on the other.
+
+21. **Measure server memory over requests that differ.** Two identical short requests showed 7 GB. A long sentence, a stream and a voice clone took the same server to 25 GB, because MLX's buffer cache only reuses buffers of matching size. Measure after a mix of request kinds and lengths, and look at whether the figure is still rising.
+
+22. **A test that crashes one run in five still passes most of the time.** MLX's CPU backend is not safe to evaluate from several threads, and each added tensor test raised the odds of a parallel test run crashing (1 in 100 before, 1 in 5 after). Run a test suite repeatedly after adding tests that share a native library.
+

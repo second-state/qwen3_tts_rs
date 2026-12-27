@@ -1003,6 +1003,11 @@ impl TalkerModel {
     }
 }
 
+/// Freed buffers MLX may keep for reuse. Decoding is as fast with 256 MB
+/// as with no limit; 1 GB leaves room for the vocoder's larger buffers.
+#[cfg(feature = "mlx")]
+const MLX_BUFFER_CACHE_BYTES: usize = 1 << 30;
+
 /// TTS Inference engine.
 pub struct TTSInference {
     /// Text tokenizer
@@ -1120,6 +1125,10 @@ impl TTSInference {
                 weights.retain(|name, _| !name.starts_with("talker."));
             }
             crate::backend::mlx::stream::clear_cache();
+            // MLX keeps freed buffers for reuse, by default almost without
+            // limit. Requests differ in length, so few are reused and a
+            // server grew by gigabytes per request.
+            crate::backend::mlx::stream::set_cache_limit(MLX_BUFFER_CACHE_BYTES);
         }
 
         // Try to load vocoder

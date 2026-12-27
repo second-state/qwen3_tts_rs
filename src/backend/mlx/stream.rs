@@ -94,6 +94,15 @@ pub fn clear_cache() {
     check(unsafe { ffi::mlx_clear_cache() });
 }
 
+/// Limit how many bytes of freed buffers MLX keeps for reuse. Returns the
+/// previous limit.
+pub fn set_cache_limit(bytes: usize) -> usize {
+    error::install();
+    let mut previous = 0usize;
+    check(unsafe { ffi::mlx_set_cache_limit(&mut previous, bytes) });
+    previous
+}
+
 /// Synchronize the default stream (wait for all pending operations).
 pub fn synchronize() {
     let stream = default_stream();
