@@ -67,6 +67,11 @@ impl<'a> WeightLoader<'a> {
         self.get_as(name, DType::Float32)
     }
 
+    /// An RMSNorm layer set up for this loader's activation dtype.
+    pub(crate) fn rms_norm(&self, name: &str, eps: f64) -> Option<RMSNorm> {
+        Some(RMSNorm::from_weights(self.norm(name)?, eps).for_activations(self.dtype))
+    }
+
     pub(crate) fn linear(&self, name: &str) -> Option<Linear> {
         self.linear_with_bias(name, None)
     }
@@ -142,6 +147,9 @@ impl<'a> WeightLoader<'a> {
 /// RMS Normalization layer.
 pub struct RMSNorm {
     weight: Tensor,
+    /// The weight in a reduced activation dtype (MLX only). See `for_activations`.
+    #[cfg(feature = "mlx")]
+    reduced: Option<Tensor>,
     eps: f64,
 }
 
@@ -161,8 +169,28 @@ impl RMSNorm {
         // Convert to float32 for stable computation
         Self {
             weight: weight.to_dtype(DType::Float32),
+            #[cfg(feature = "mlx")]
+            reduced: None,
             eps,
         }
+    }
+
+    /// Prepare for inputs of `dtype`. The MLX kernel sums squares and scales
+    /// in FP32 whatever the input type, and writes the common type of input
+    /// and weight. With a weight of the input's type it reads and writes the
+    /// reduced type directly, which gives the same values as converting to
+    /// FP32 and back but without the two conversion kernels.
+    #[allow(unused_mut, unused_variables)]
+    pub(crate) fn for_activations(mut self, dtype: DType) -> Self {
+        #[cfg(feature = "mlx")]
+        if dtype != DType::Float32 {
+            let reduced = self.weight.to_dtype(dtype);
+            // Only when the weight survives the conversion unchanged.
+            if reduced.to_dtype(DType::Float32).to_vec_f32() == self.weight.to_vec_f32() {
+                self.reduced = Some(reduced);
+            }
+        }
+        self
     }
 
     /// Apply RMS normalization.
@@ -170,6 +198,13 @@ impl RMSNorm {
         // Use MLX fused RMS norm kernel for better performance on Apple Silicon
         #[cfg(feature = "mlx")]
         {
+            if let Some(weight) = self.reduced.as_ref().filter(|w| w.kind() == x.kind()) {
+                return Tensor::from_mlx(mlx::ops::fast_rms_norm(
+                    x.as_mlx(),
+                    weight.as_mlx(),
+                    self.eps as f32,
+                ));
+            }
             Tensor::from_mlx(mlx::ops::fast_rms_norm(
                 x.to_dtype(DType::Float32).as_mlx(),
                 self.weight.as_mlx(),
@@ -460,6 +495,42 @@ impl KvCache {
     }
 }
 
+/// Qwen3 normalizes queries and keys per head (RMS norm over `head_dim`).
+/// Takes (batch, seq, heads, head_dim) and returns FP32 whatever the input
+/// type. The weight has either one entry per position of a head, or one per
+/// position of every head.
+fn head_norm(x: Tensor, weight: Option<&Tensor>, heads: i64, head_dim: i64) -> Tensor {
+    const EPS: f64 = 1e-6;
+    let Some(weight) = weight else {
+        return x.to_dtype(DType::Float32);
+    };
+    let shape = weight.size();
+    let per_head = shape == [heads * head_dim];
+    // One fused kernel instead of seven elementwise ones. It computes in
+    // FP32 and returns the weight's type, so the input needs no conversion.
+    #[cfg(feature = "mlx")]
+    if shape == [head_dim] && !per_head {
+        return Tensor::from_mlx(mlx::ops::fast_rms_norm(
+            x.as_mlx(),
+            weight.as_mlx(),
+            EPS as f32,
+        ));
+    }
+    let x = x.to_dtype(DType::Float32);
+    let variance = x.pow_scalar(2.0).mean_dim(&[-1], true);
+    let rms = (variance + EPS).sqrt().clamp_min(1e-8);
+    let normalized = x / rms;
+    if per_head {
+        // Reshape from [heads * head_dim] to [1, 1, heads, head_dim]
+        normalized * weight.view(&[1, 1, heads, head_dim])
+    } else if shape == [head_dim] {
+        normalized * weight
+    } else {
+        tracing::warn!("Unexpected q/k norm shape {shape:?}");
+        normalized
+    }
+}
+
 /// Multi-Head Attention with Grouped Query Attention (GQA) support.
 pub struct Attention {
     qkv: Projections<3>,
@@ -555,68 +626,22 @@ impl Attention {
         let seq_len = size[1];
 
         // Project Q, K, V
-        // Square and rotate in FP32. FP16 can overflow before the RMS reduction.
+        // Normalize and rotate in FP32. FP16 can overflow before the RMS reduction.
         let [query, key, value] = self.qkv.forward(hidden_states);
-        let query = query.to_dtype(DType::Float32);
-        let key = key.to_dtype(DType::Float32);
 
-        // Reshape to (batch, heads, seq, head_dim)
-        let query = query
-            .view(&[batch_size, seq_len, self.num_heads, self.head_dim])
-            .transpose(1, 2);
-        let key = key
-            .view(&[batch_size, seq_len, self.num_kv_heads, self.head_dim])
-            .transpose(1, 2);
-        let value = value
-            .view(&[batch_size, seq_len, self.num_kv_heads, self.head_dim])
-            .transpose(1, 2);
+        // Split into heads: (batch, seq, heads, head_dim)
+        let query = query.view(&[batch_size, seq_len, self.num_heads, self.head_dim]);
+        let key = key.view(&[batch_size, seq_len, self.num_kv_heads, self.head_dim]);
+        let value = value.view(&[batch_size, seq_len, self.num_kv_heads, self.head_dim]);
 
-        // Apply Q/K normalization if present (RMS norm per head)
-        // Qwen3 QK norm weights have shape [num_heads, head_dim] and need to be reshaped
-        let query = if let Some(ref q_norm) = self.q_norm {
-            let eps = 1e-6;
-            let variance = query.pow_scalar(2.0).mean_dim(&[-1], true);
-            let rms = (variance + eps).sqrt().clamp_min(1e-8);
-            let normalized = query / rms;
-            // q_norm is [num_heads * head_dim], reshape to [1, num_heads, 1, head_dim] for broadcasting
-            let q_norm_shape = q_norm.size();
-            if q_norm_shape.len() == 1 && q_norm_shape[0] == self.num_heads * self.head_dim {
-                // Reshape from [num_heads * head_dim] to [1, num_heads, 1, head_dim]
-                let q_norm_reshaped = q_norm.view(&[1, self.num_heads, 1, self.head_dim]);
-                normalized * q_norm_reshaped
-            } else if q_norm_shape.len() == 1 && q_norm_shape[0] == self.head_dim {
-                // Shape is [head_dim], broadcast directly
-                normalized * q_norm
-            } else {
-                // Unknown shape, skip norm
-                tracing::warn!("Unexpected q_norm shape {:?}", q_norm_shape);
-                normalized
-            }
-        } else {
-            query
-        };
-        let key = if let Some(ref k_norm) = self.k_norm {
-            let eps = 1e-6;
-            let variance = key.pow_scalar(2.0).mean_dim(&[-1], true);
-            let rms = (variance + eps).sqrt().clamp_min(1e-8);
-            let normalized = key / rms;
-            // k_norm might be [num_kv_heads * head_dim] for GQA
-            let k_norm_shape = k_norm.size();
-            if k_norm_shape.len() == 1 && k_norm_shape[0] == self.num_kv_heads * self.head_dim {
-                // Reshape from [num_kv_heads * head_dim] to [1, num_kv_heads, 1, head_dim]
-                let k_norm_reshaped = k_norm.view(&[1, self.num_kv_heads, 1, self.head_dim]);
-                normalized * k_norm_reshaped
-            } else if k_norm_shape.len() == 1 && k_norm_shape[0] == self.head_dim {
-                // Shape is [head_dim], broadcast directly
-                normalized * k_norm
-            } else {
-                // Unknown shape, skip norm
-                tracing::warn!("Unexpected k_norm shape {:?}", k_norm_shape);
-                normalized
-            }
-        } else {
-            key
-        };
+        // Apply Q/K normalization if present (RMS norm per head), while the
+        // projection output is still contiguous, then move heads forward:
+        // (batch, heads, seq, head_dim)
+        let query =
+            head_norm(query, self.q_norm.as_ref(), self.num_heads, self.head_dim).transpose(1, 2);
+        let key =
+            head_norm(key, self.k_norm.as_ref(), self.num_kv_heads, self.head_dim).transpose(1, 2);
+        let value = value.transpose(1, 2);
 
         let offset = cache.as_ref().map_or(0, |c| c.len);
         let (query, key) = rotary_emb.forward_at(&query, &key, seq_len, offset);
@@ -956,18 +981,15 @@ impl TransformerLayer {
             head_dim,
         )?;
         let mlp = MLP::load(weights, &format!("{prefix}.mlp"))?;
-        let input_layernorm_weight = weights.norm(&format!("{prefix}.input_layernorm.weight"))?;
-        let post_attention_layernorm_weight =
-            weights.norm(&format!("{prefix}.post_attention_layernorm.weight"))?;
-
         Some(Self {
             self_attn,
             mlp,
-            input_layernorm: RMSNorm::from_weights(input_layernorm_weight, rms_norm_eps),
-            post_attention_layernorm: RMSNorm::from_weights(
-                post_attention_layernorm_weight,
+            input_layernorm: weights
+                .rms_norm(&format!("{prefix}.input_layernorm.weight"), rms_norm_eps)?,
+            post_attention_layernorm: weights.rms_norm(
+                &format!("{prefix}.post_attention_layernorm.weight"),
                 rms_norm_eps,
-            ),
+            )?,
         })
     }
 

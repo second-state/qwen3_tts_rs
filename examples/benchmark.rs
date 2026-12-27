@@ -183,7 +183,7 @@ struct Measurement {
 }
 
 fn load_model(args: &Args, device: Device, precision: Precision) -> anyhow::Result<TTSInference> {
-    println!("Device: {device}, precision: {precision}");
+    println!("Device: {device}, precision: {}", precision.resolve(device));
     let start = Instant::now();
     let model = TTSInference::new_with_precision(&args.model_path, device, precision)?;
     anyhow::ensure!(

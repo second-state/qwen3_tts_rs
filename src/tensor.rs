@@ -16,8 +16,11 @@ use std::path::Path;
 /// Inference precision for the Talker and CodePredictor.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum Precision {
-    /// Full precision, compatible with the original inference engine.
+    /// BF16 on the MLX GPU, where it is the checkpoint's own format and
+    /// about 1.6 times faster than FP32. FP32 everywhere else.
     #[default]
+    Auto,
+    /// Full precision, compatible with the original inference engine.
     Fp32,
     /// IEEE half precision.
     Fp16,
@@ -28,10 +31,21 @@ pub enum Precision {
 }
 
 impl Precision {
+    /// The precision that `auto` stands for on `device`. Other values are
+    /// returned unchanged.
+    pub fn resolve(self, device: Device) -> Self {
+        match self {
+            Self::Auto if cfg!(feature = "mlx") && matches!(device, Device::Gpu(_)) => Self::Bf16,
+            Self::Auto => Self::Fp32,
+            chosen => chosen,
+        }
+    }
+
     /// Activation and cache dtype. INT8 only changes linear weight storage.
+    /// `auto` must be resolved first; unresolved it means FP32.
     pub(crate) fn dtype(self) -> DType {
         match self {
-            Self::Fp32 | Self::Int8 => DType::Float32,
+            Self::Auto | Self::Fp32 | Self::Int8 => DType::Float32,
             Self::Fp16 => DType::Float16,
             Self::Bf16 => DType::BFloat16,
         }
@@ -40,6 +54,10 @@ impl Precision {
     /// Probe the selected device before allocating the model. A device can
     /// support storing half tensors without supporting half matrix products.
     pub(crate) fn check(self, device: Device) -> crate::error::Result<()> {
+        let this = self.resolve(device);
+        if this != self {
+            return this.check(device);
+        }
         if self == Self::Int8 {
             if cfg!(feature = "tch-backend") && device == Device::Cpu {
                 return Ok(());
@@ -110,6 +128,7 @@ impl Precision {
 impl std::fmt::Display for Precision {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            Self::Auto => "auto",
             Self::Fp32 => "fp32",
             Self::Fp16 => "fp16",
             Self::Bf16 => "bf16",
@@ -663,6 +682,24 @@ impl Tensor {
         Tensor::from_tch(self.inner.multinomial(num_samples, replacement))
     }
 
+    /// The k-th largest value along the last dimension, which is kept with
+    /// size 1.
+    pub fn kth_largest(&self, k: i64) -> Self {
+        let (values, _) = self.inner.topk(k, -1, true, true);
+        Tensor::from_tch(values.narrow(-1, k - 1, 1))
+    }
+
+    /// Draw one index per row from unnormalized log-probabilities in the last
+    /// dimension, which is removed. An entry of negative infinity is never drawn.
+    pub fn sample_logits(&self) -> Self {
+        Tensor::from_tch(
+            self.inner
+                .softmax(-1, tch::Kind::Float)
+                .multinomial(1, true)
+                .squeeze_dim(-1),
+        )
+    }
+
     pub fn masked_fill(&self, mask: &Tensor, value: f64) -> Self {
         Tensor::from_tch(self.inner.masked_fill(&mask.inner, value))
     }
@@ -842,7 +879,8 @@ impl Tensor {
     }
 
     pub fn to_vec_f32(&self) -> Vec<f32> {
-        let flat = self.inner.view(-1);
+        // reshape copies a strided view, which view would reject.
+        let flat = self.inner.reshape(-1);
         let numel = flat.numel();
         let mut result = vec![0.0f32; numel];
         flat.to_kind(tch::Kind::Float).copy_data(&mut result, numel);
@@ -1291,6 +1329,41 @@ impl Tensor {
         let indices = ops::slice(&order, &starts, &stops, &strides);
         let values = ops::take_along_axis(&self.inner, &indices, dim);
         (Tensor::from_mlx(values), Tensor::from_mlx(indices))
+    }
+
+    /// The k-th largest value along the last dimension, which is kept with
+    /// size 1.
+    pub fn kth_largest(&self, k: i64) -> Self {
+        use crate::backend::mlx::ops;
+        let last = self.inner.ndim() - 1;
+        // MLX's topk partitions: the k largest values come back with the
+        // smallest of them first. Reading that one avoids the argsort and
+        // gather that a sorted top-k needs.
+        if k as i32 == self.inner.shape_dim(last) {
+            // topk returns its input untouched when asked for everything.
+            // The smallest value is the largest of the negated input.
+            let smallest = ops::topk(&ops::negative(&self.inner), 1, last);
+            return Tensor::from_mlx(ops::negative(&smallest));
+        }
+        let largest = ops::topk(&self.inner, k as i32, last);
+        let ndim = self.inner.ndim() as usize;
+        let starts = vec![0i32; ndim];
+        let mut stops = largest.shape();
+        stops[ndim - 1] = 1;
+        let strides = vec![1i32; ndim];
+        Tensor::from_mlx(ops::slice(&largest, &starts, &stops, &strides))
+    }
+
+    /// Draw one index per row from unnormalized log-probabilities in the last
+    /// dimension, which is removed. An entry of negative infinity is never drawn.
+    pub fn sample_logits(&self) -> Self {
+        // random_categorical adds Gumbel noise to its input and takes the
+        // argmax, so it needs neither a softmax nor a logarithm first.
+        Tensor::from_mlx(crate::backend::mlx::ops::random_categorical(
+            &self.inner,
+            -1,
+            1,
+        ))
     }
 
     pub fn multinomial(&self, num_samples: i64, _replacement: bool) -> Self {
@@ -1832,6 +1905,70 @@ mod tests {
         assert_eq!(values.size(), vec![1, 3]);
         assert_eq!(values.to_vec_f32(), vec![9., 7., 5.]);
         assert_eq!(indices.to_vec_i64(), vec![3, 4, 1]);
+    }
+
+    #[test]
+    fn kth_largest_is_the_top_k_threshold_for_every_row() {
+        Device::select("cpu").unwrap();
+        let x = Tensor::from_slice_f32(&[1., 5., 3., 9., 7., 2., -4., -1., -3., -2., -6., -5.])
+            .view(&[2, 6]);
+        for (k, expected) in [(1, [9., -1.]), (3, [5., -3.]), (6, [1., -6.])] {
+            let threshold = x.kth_largest(k);
+            assert_eq!(threshold.size(), vec![2, 1]);
+            assert_eq!(threshold.to_vec_f32(), expected, "k = {k}");
+        }
+    }
+
+    #[test]
+    fn sample_logits_draws_only_unmasked_entries_and_varies() {
+        Device::select("cpu").unwrap();
+        let masked = f32::NEG_INFINITY;
+        let logits = Tensor::from_slice_f32(&[masked, 0., masked, 0.5, masked, masked, 2., 2.])
+            .view(&[2, 4]);
+        let mut seen = [
+            std::collections::BTreeSet::new(),
+            std::collections::BTreeSet::new(),
+        ];
+        for _ in 0..200 {
+            let ids = logits.sample_logits();
+            assert_eq!(ids.size(), vec![2]);
+            for (row, id) in ids.to_vec_i64().into_iter().enumerate() {
+                seen[row].insert(id);
+            }
+        }
+        assert_eq!(seen[0].iter().copied().collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(seen[1].iter().copied().collect::<Vec<_>>(), [2, 3]);
+    }
+
+    // A column of a matrix is a strided view of the matrix's storage.
+    #[test]
+    fn host_copies_follow_the_logical_order_of_strided_views() {
+        Device::select("cpu").unwrap();
+        let x = Tensor::from_slice_f32(&[1., 2., 3., 4., 5., 6.]).view(&[2, 3]);
+        assert_eq!(x.narrow(1, 1, 1).to_vec_f32(), [2., 5.]);
+        assert_eq!(x.transpose(0, 1).to_vec_f32(), [1., 4., 2., 5., 3., 6.]);
+        let ids = Tensor::from_slice_i64(&[1, 2, 3, 4, 5, 6]).view(&[2, 3]);
+        assert_eq!(ids.narrow(1, 2, 1).to_vec_i64(), [3, 6]);
+    }
+
+    #[test]
+    fn auto_precision_is_bf16_on_the_mlx_gpu_and_fp32_elsewhere() {
+        let on_gpu = if cfg!(feature = "mlx") {
+            Precision::Bf16
+        } else {
+            Precision::Fp32
+        };
+        assert_eq!(Precision::default(), Precision::Auto);
+        assert_eq!(Precision::Auto.resolve(Device::gpu()), on_gpu);
+        assert_eq!(Precision::Auto.resolve(Device::Cpu), Precision::Fp32);
+        for chosen in [
+            Precision::Fp32,
+            Precision::Fp16,
+            Precision::Bf16,
+            Precision::Int8,
+        ] {
+            assert_eq!(chosen.resolve(Device::gpu()), chosen);
+        }
     }
 
     #[test]

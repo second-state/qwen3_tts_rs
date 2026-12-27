@@ -218,12 +218,26 @@ impl MlxArray {
         check(unsafe { ffi::mlx_array_eval(self.ptr) });
     }
 
-    /// Read float32 data. Calls eval automatically.
+    /// Evaluate and return the array in row-major storage. A slice, a
+    /// transpose or a no-op cast can leave a strided view of other storage,
+    /// which must not be read as if it were packed.
+    fn row_major(&self) -> Self {
+        let mut rows = Self::empty();
+        check(unsafe { ffi::mlx_contiguous(&mut rows.ptr, self.ptr, false, default_stream()) });
+        check(unsafe { ffi::mlx_array_eval(rows.ptr) });
+        rows
+    }
+
+    /// Read float32 data in logical row-major order, including strided views.
     pub fn to_vec_f32(&self) -> Vec<f32> {
-        self.eval();
         let size = self.size() as usize;
-        let ptr = unsafe { ffi::mlx_array_data_float32(self.ptr) };
+        if size == 0 {
+            return Vec::new();
+        }
+        let rows = self.row_major();
+        let ptr = unsafe { ffi::mlx_array_data_float32(rows.ptr) };
         assert!(!ptr.is_null(), "data pointer is null after eval");
+        // SAFETY: rows owns the evaluated contiguous f32 storage until the copy completes.
         unsafe { std::slice::from_raw_parts(ptr, size).to_vec() }
     }
 
@@ -234,24 +248,23 @@ impl MlxArray {
         if size == 0 {
             return Vec::new();
         }
-
-        // A no-op cast can retain zero strides or column-major storage.
-        // Require row-major layout before reading the logical element count.
-        let mut rows = Self::empty();
-        check(unsafe { ffi::mlx_contiguous(&mut rows.ptr, self.ptr, false, default_stream()) });
-        check(unsafe { ffi::mlx_array_eval(rows.ptr) });
+        let rows = self.row_major();
         let ptr = unsafe { ffi::mlx_array_data_int64(rows.ptr) };
         assert!(!ptr.is_null(), "data pointer is null after eval");
         // SAFETY: rows owns the evaluated contiguous i64 storage until the copy completes.
         unsafe { std::slice::from_raw_parts(ptr, size).to_vec() }
     }
 
-    /// Read int32 data. Calls eval automatically.
+    /// Read int32 data in logical row-major order, including strided views.
     pub fn to_vec_i32(&self) -> Vec<i32> {
-        self.eval();
         let size = self.size() as usize;
-        let ptr = unsafe { ffi::mlx_array_data_int32(self.ptr) };
+        if size == 0 {
+            return Vec::new();
+        }
+        let rows = self.row_major();
+        let ptr = unsafe { ffi::mlx_array_data_int32(rows.ptr) };
         assert!(!ptr.is_null(), "data pointer is null after eval");
+        // SAFETY: rows owns the evaluated contiguous i32 storage until the copy completes.
         unsafe { std::slice::from_raw_parts(ptr, size).to_vec() }
     }
 

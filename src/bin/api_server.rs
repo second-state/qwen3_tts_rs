@@ -57,7 +57,10 @@ async fn main() -> anyhow::Result<()> {
     let model_path = Path::new(&args.model_path);
 
     let device = Device::select(&args.device)?;
-    tracing::info!("Device: {device}, precision: {}", args.precision);
+    tracing::info!(
+        "Device: {device}, precision: {}",
+        args.precision.resolve(device)
+    );
 
     // Load main inference model
     tracing::info!("Loading TTS model from: {}", model_path.display());

@@ -65,7 +65,10 @@ fn main() -> anyhow::Result<()> {
     println!();
 
     let device = Device::select(&args.device)?;
-    println!("Device: {device}, precision: {}", args.precision);
+    println!(
+        "Device: {device}, precision: {}",
+        args.precision.resolve(device)
+    );
 
     // Step 1: Load model
     println!("Loading model from: {}", model_path);

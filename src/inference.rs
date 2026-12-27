@@ -83,12 +83,10 @@ fn sample(logits: Tensor, temperature: f64, top_k: i64) -> Tensor {
     let mut logits = logits.to_dtype(DType::Float32) / temperature;
     if top_k > 0 {
         let k = top_k.min(logits.size()[logits.dim() - 1]);
-        let (values, _) = logits.topk(k, -1, true, true);
-        let threshold = values.select(-1, k - 1);
-        let mask = logits.lt_tensor(&threshold.unsqueeze(-1));
+        let mask = logits.lt_tensor(&logits.kth_largest(k));
         logits = logits.masked_fill(&mask, f64::NEG_INFINITY);
     }
-    logits.softmax(-1).multinomial(1, true).squeeze_dim(-1)
+    logits.sample_logits()
 }
 
 /// Only callers requesting raw codes need the IDs on the host.
@@ -246,10 +244,9 @@ impl CodePredictor {
         tracing::debug!("Loaded {} code_predictor layers", layers.len());
 
         // Load final norm
-        let norm_weight = weights
-            .norm("talker.code_predictor.model.norm.weight")
+        let norm = weights
+            .rms_norm("talker.code_predictor.model.norm.weight", rms_norm_eps)
             .ok_or_else(|| Qwen3TTSError::ModelLoad("Missing code_predictor norm.weight".into()))?;
-        let norm = RMSNorm::from_weights(norm_weight, rms_norm_eps);
 
         // Load LM heads (15 for codes 1-15)
         let mut lm_heads = Vec::new();
@@ -468,10 +465,9 @@ impl TalkerModel {
         tracing::debug!("Loaded {} transformer layers", layers.len());
 
         // Load final layer norm
-        let norm_weight = weights
-            .norm("talker.model.norm.weight")
+        let norm = weights
+            .rms_norm("talker.model.norm.weight", rms_norm_eps)
             .ok_or_else(|| Qwen3TTSError::ModelLoad("Missing norm.weight".into()))?;
-        let norm = RMSNorm::from_weights(norm_weight, rms_norm_eps);
         let codec_head = required_linear("talker.codec_head.weight", None)?;
         let code_predictor = CodePredictor::load_prepared(weights, &config.code_predictor_config)?;
         tracing::debug!("Loaded code_predictor");
@@ -1036,7 +1032,7 @@ fn lookup_id_rejects_unknown_names_only_when_the_model_lists_choices() {
 impl TTSInference {
     /// Create an inference engine with the original FP32 computation.
     pub fn new(model_path: &Path, device: Device) -> Result<Self> {
-        Self::new_with_precision(model_path, device, Precision::Fp32)
+        Self::new_with_precision(model_path, device, Precision::default())
     }
 
     /// Set the Talker and CodePredictor precision. The vocoder and voice
@@ -1046,6 +1042,7 @@ impl TTSInference {
         device: Device,
         precision: Precision,
     ) -> Result<Self> {
+        let precision = precision.resolve(device);
         precision.check(device)?;
         // Load tokenizer
         let tokenizer_path = model_path.join("tokenizer.json");
