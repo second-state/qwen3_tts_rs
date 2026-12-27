@@ -147,6 +147,52 @@ matrix multiplication. The CPU decoder uses AVX2 and FMA when available on x86-6
 and a portable implementation elsewhere. It takes its worker count from
 libtorch when loading the model. Compare audio and speed on your own CPU.
 
+### Preset voices (speaker IDs)
+
+`Qwen3-TTS-12Hz-0.6B-CustomVoice` and `Qwen3-TTS-12Hz-1.7B-CustomVoice` contain
+the same nine preset voices. The IDs below come from `talker_config.spk_id` in
+each model's `config.json` and are identical in both models. Base models have no
+preset voices; they are for voice cloning.
+
+Pass the ID as the `speaker` argument of `tts` or as `voice` in the API. IDs are
+not case sensitive (`Vivian` and `vivian` are the same voice). An unknown ID is
+rejected with a list of the valid ones.
+
+| Voice ID | How it sounds | Native language | Median pitch | OpenAI alias |
+|----------|---------------|-----------------|--------------|--------------|
+| `vivian` | Bright, slightly edgy young female voice | Chinese | 245–255 Hz | `fable` |
+| `serena` | Warm, gentle young female voice | Chinese | 240–255 Hz | `alloy` |
+| `uncle_fu` | Seasoned male voice with a low, mellow timbre | Chinese | 120–145 Hz | — |
+| `dylan` | Youthful Beijing male voice with a clear, natural timbre | Chinese (Beijing dialect) | 110–130 Hz | — |
+| `eric` | Lively Chengdu male voice with a slightly husky brightness | Chinese (Sichuan dialect) | 155–165 Hz | `onyx` |
+| `ryan` | Dynamic male voice with strong rhythmic drive | English | 135–150 Hz | `echo` |
+| `aiden` | Sunny American male voice with a clear midrange | English | 120–135 Hz | — |
+| `ono_anna` | Playful Japanese female voice with a light, nimble timbre | Japanese | 290–350 Hz | `nova` |
+| `sohee` | Warm Korean female voice with rich emotion | Korean | 210–215 Hz | `shimmer` |
+
+- **How it sounds** and **Native language** are the descriptions published by
+  the Qwen team in the model card. Each voice can speak every supported
+  language, but sounds best in its native one.
+- **Median pitch** is a rough measurement, not a specification. It is the
+  median fundamental frequency of one English sentence generated with each of
+  the two models on the MLX backend (the range is the 0.6B and 1.7B results).
+  Speech is sampled, so pitch changes from run to run, and it changes with
+  language: the Chinese samples of `dylan` and `uncle_fu` measured up to about
+  225 Hz. Use the numbers only to tell the lower voices from the higher ones.
+- The voices themselves are the same in 0.6B and 1.7B. The difference between
+  the models is that 1.7B also follows a style `instruction` (and `--expressive`,
+  `--emotion`, `--pace`). 0.6B rejects those options with an error.
+
+**Languages.** Both models accept `chinese`, `english`, `japanese`, `korean`,
+`german`, `french`, `russian`, `portuguese`, `spanish` and `italian`, plus
+`beijing_dialect` and `sichuan_dialect`. The two dialects are meant for `dylan`
+and `eric`. This crate does not switch to the dialect by itself, so name it:
+
+```bash
+./tts models/Qwen3-TTS-12Hz-0.6B-CustomVoice "今天天气很好，我们一起去公园散步吧。" dylan beijing_dialect
+./tts models/Qwen3-TTS-12Hz-0.6B-CustomVoice "今天天气很好，我们一起去公园散步吧。" eric sichuan_dialect
+```
+
 ### `tts` — Text-to-Speech
 
 ```
@@ -157,14 +203,14 @@ tts [--device DEVICE] [--precision PRECISION] [--output PATH] [--expressive] [--
 |----------|---------|-------------|
 | `model_path` | (required) | Path to model directory |
 | `text` | "Hello! This is a test..." | Text to synthesize (max ~4096 chars) |
-| `speaker` | Vivian | Speaker name (see below) |
-| `language` | english | Language: `english`, `chinese`, `japanese`, `korean` |
+| `speaker` | Vivian | Voice ID (see [Preset voices](#preset-voices-speaker-ids)) |
+| `language` | english | Language name, for example `english`, `chinese`, `japanese`, `korean` (full list under [Preset voices](#preset-voices-speaker-ids)) |
 | `instruction` | (empty) | Voice style instruction (1.7B models only) |
 | `--expressive` | off | Use sentence-specific delivery with 1.7B CustomVoice |
 | `--max-pause-ms` | 350 with `--expressive`, otherwise 0 | Limit long pauses at the original playback speed. Set 0 to disable. |
 | `--output` | `output.wav` | Destination WAV file (24 kHz, 16-bit PCM) |
 
-**Available speakers** (CustomVoice models): Vivian, Serena, Ryan, Aiden, Uncle_fu, Ono_anna, Sohee, Eric, Dylan
+**Available speakers** (CustomVoice models): `vivian`, `serena`, `uncle_fu`, `dylan`, `eric`, `ryan`, `aiden`, `ono_anna`, `sohee`. See [Preset voices](#preset-voices-speaker-ids) for how each one sounds.
 
 **Instruction examples** (1.7B CustomVoice only):
 - `"Speak in an urgent and excited voice"`
@@ -345,7 +391,7 @@ api_server [--device DEVICE] [--precision PRECISION] <model_path> [--host 127.0.
 | nova | ono_anna |
 | shimmer | sohee |
 
-You can also pass Qwen3 speaker names directly (e.g., `"voice": "vivian"`).
+You can also pass Qwen3 voice IDs directly (e.g., `"voice": "vivian"`). `uncle_fu`, `dylan` and `aiden` have no OpenAI alias and are only reachable by ID. See [Preset voices](#preset-voices-speaker-ids) for all nine voices.
 
 #### Expressive speech via API
 
