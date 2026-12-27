@@ -74,6 +74,10 @@ curl -X POST http://localhost:8080/v1/audio/speech \
   -o output.wav
 ```
 
+On an Apple Silicon Mac, `deploy/create.sh` packs the server, a model and
+start/stop scripts into one folder. See
+[Deploy a self-contained server](#deploy-a-self-contained-server-apple-silicon).
+
 ## Reference
 
 ### Compute device
@@ -658,6 +662,128 @@ let model = TTSInference::new_with_precision(path, Device::select("auto")?, Prec
 assert_eq!(model.precision(), Precision::Bf16);
 ```
 
+## Deploy a self-contained server (Apple Silicon)
+
+`deploy/create.sh` builds the MLX backend and assembles one folder that holds
+everything the API server needs: the binaries, the Metal library, one model,
+and scripts that start, stop and check the server in the background. The
+folder does not depend on the repository afterwards and can be copied to
+another Apple Silicon Mac as a whole.
+
+### Create the folder
+
+You need Xcode (for the Metal compiler), CMake, Rust, and a downloaded model
+with its `tokenizer.json` (see
+[Download models and generate tokenizer](#download-models-and-generate-tokenizer)).
+
+```bash
+git clone --recursive https://github.com/second-state/qwen3_tts_rs.git
+cd qwen3_tts_rs
+# download the model and generate tokenizer.json, then:
+deploy/create.sh ~/tts-server models/Qwen3-TTS-12Hz-1.7B-CustomVoice --port 8002
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `<destination>` | (required) | Folder to create or update |
+| `<model directory>` | (required) | Model to include. One model per folder |
+| `--port N` | 8080 | Port the server listens on |
+| `--precision P` | `int8` | `int8`, `bf16`, `fp16`, `fp32` or `auto`. See [Inference precision](#inference-precision) |
+| `--link-model` | off | Symlink the model instead of copying it. Saves 2.5 to 4.5 GB of disk; the folder then needs the original model directory |
+| `--no-build` | off | Use the binaries already in `target/release` |
+
+The script stops with a message when the model directory is incomplete, when
+`target/release` holds a libtorch build, or when the destination's server is
+running. The result:
+
+```
+~/tts-server/
+├── bin/
+│   ├── api_server            the API server
+│   ├── tts, voice_clone      command-line tools
+│   └── mlx.metallib          must stay beside the binaries
+├── models/Qwen3-TTS-12Hz-1.7B-CustomVoice/
+├── start.sh  stop.sh  status.sh
+├── settings.sh               read by the scripts
+├── server.env                HOST, PORT, PRECISION, MODEL
+├── README.md                 usage notes for this folder
+├── logs/api_server.log
+└── run/api_server.pid
+```
+
+The scripts themselves are in [`deploy/`](deploy/): `start.sh`, `stop.sh`,
+`status.sh`, `settings.sh`, and the template of the folder's README.
+
+### Run the server
+
+```bash
+cd ~/tts-server
+./start.sh     # starts in the background and returns when the API answers
+./status.sh    # running? healthy? how much memory?
+./stop.sh
+```
+
+```
+$ ./start.sh
+Qwen3 TTS API server is up (pid 87458)
+  Base URL : http://127.0.0.1:8002/v1
+  API key  : none required (send an empty key)
+  Model    : Qwen3-TTS-12Hz-1.7B-CustomVoice
+  Precision: int8
+  Log      : /Users/you/tts-server/logs/api_server.log
+$ ./status.sh
+Process : running (pid 87458)
+Memory  : 2662 MB
+Health  : ok at http://127.0.0.1:8002/v1
+```
+
+The server keeps running after the terminal closes. It does not start again
+after a reboot. It listens on `127.0.0.1` only and has no authentication, so
+any client can use an empty API key:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:8002/v1", api_key="")
+client.audio.speech.create(
+    model="qwen3-tts", voice="vivian", input="Hello from Qwen3 TTS."
+).write_to_file("hello.wav")
+```
+
+`server.env` holds the settings. Edit it to change them for good, or override
+one for a single start:
+
+```bash
+PRECISION=bf16 ./start.sh     # the weights exactly as shipped
+PORT=9000 ./start.sh
+HOST=0.0.0.0 ./start.sh       # reachable from the network, still without authentication
+```
+
+`start.sh` refuses to start when the port is taken or a required file is
+missing, and prints the end of the log when the server exits during startup.
+`stop.sh` only signals the process it started.
+
+### Update the folder
+
+Stop the server and run `deploy/create.sh` again with the same destination.
+It rebuilds, replaces the binaries, scripts and the folder's README, and
+keeps `server.env`, the logs and the model. Pass `--port` or `--precision` to
+change a setting at the same time.
+
+### Speed and memory to expect
+
+Measured on an M4 Pro; details in [MLX performance](#mlx-performance-apple-m4-pro).
+
+| Model | Setting | Time per second of audio | Memory at rest | Peak memory |
+|-------|---------|--------------------------|----------------|-------------|
+| 0.6B CustomVoice | `int8` | 0.19 s | 1.9 GB | 2.4 GB |
+| 0.6B CustomVoice | `bf16` | 0.29 s | 2.4 GB | 3.0 GB |
+| 1.7B CustomVoice | `int8` | 0.25 s | 2.9 GB | 3.5 GB |
+| 1.7B CustomVoice | `bf16` | 0.40 s | 4.3 GB | 4.8 GB |
+
+Memory stays level with use: over 2,000 requests per model the footprint
+moved by less than 0.5 MB per 100 requests.
+
 ## Benchmark inference
 
 The Talker caches attention keys and values for one synthesis call. After the
@@ -882,10 +1008,10 @@ call including the vocoder, best of nine runs):
 
 | Model | Before (FP32) | Now, default (BF16) | Now, `--precision int8` |
 |-------|---------------|---------------------|-------------------------|
-| 0.6B CustomVoice | 3.81 s, RTF 0.50 | 2.05 s, RTF 0.27 | 1.31 s, RTF 0.17 |
-| 1.7B CustomVoice | 5.41 s, RTF 0.71 | 2.85 s, RTF 0.37 | 1.77 s, RTF 0.23 |
+| 0.6B CustomVoice | 3.83 s, RTF 0.50 | 2.11 s, RTF 0.27 | 1.36 s, RTF 0.18 |
+| 1.7B CustomVoice | 5.43 s, RTF 0.71 | 2.91 s, RTF 0.38 | 1.83 s, RTF 0.24 |
 
-At the same precision the new code is 11 to 15% faster in FP32 and 17 to 22%
+At the same precision the new code is 10 to 14% faster in FP32 and 15 to 19%
 faster in BF16. The rest of the gain comes from reading fewer weight bytes.
 
 **API server** (34 requests per pass on 0.6B and 36 on 1.7B: ten English and
@@ -895,21 +1021,66 @@ decoding; wall time over audio duration):
 
 | Model | Before (FP32) | Now, default (BF16) | Now, `--precision int8` |
 |-------|---------------|---------------------|-------------------------|
-| 0.6B CustomVoice | RTF 0.54 | RTF 0.32 | RTF 0.19 |
-| 1.7B CustomVoice | RTF 0.76 | RTF 0.42 | RTF 0.25 |
+| 0.6B CustomVoice | RTF 0.54 | RTF 0.29 | RTF 0.19 |
+| 1.7B CustomVoice | RTF 0.76 | RTF 0.40 | RTF 0.25 |
 
-**Memory** of the server process, at its highest over nine requests of
-different kinds (short and long sentences, streaming, voice cloning):
+**Memory** of the whole server process over 200 to 300 requests of different
+kinds (short and long sentences, streaming, voice cloning, several output
+formats). "At rest" is between requests once it has settled; "peak" is the
+highest at any moment, including loading.
 
 | Model | Before (FP32) | Now, default (BF16) | Now, `--precision int8` |
 |-------|---------------|---------------------|-------------------------|
-| 0.6B CustomVoice | 49 GB, still growing | 5.6 GB | 5.2 GB |
-| 1.7B CustomVoice | 50 GB, still growing | 7.5 GB | 6.0 GB |
+| 0.6B CustomVoice | 49 GB after nine requests, still growing | 2.4 GB at rest, 3.0 GB peak | 1.9 GB at rest, 2.4 GB peak |
+| 1.7B CustomVoice | 50 GB after nine requests, still growing | 4.3 GB at rest, 4.8 GB peak | 2.9 GB at rest, 3.5 GB peak |
 
-MLX keeps the buffers it frees so it can reuse them, by default almost without
-limit. Requests differ in length, so few buffers fit the next request and the
-server grew by gigabytes with each one. The cache is now limited to 1 GB, which
-costs no measurable speed.
+Four things keep it there:
+
+- **A limit on MLX's buffer cache.** MLX keeps the buffers it frees so it can
+  reuse them, by default almost without limit. Requests differ in length, so
+  few buffers fit the next request and the server grew by gigabytes with each
+  one. The cache is limited to 256 MB.
+- **Speech decoding in segments.** Decoding a whole utterance in one pass
+  holds about 290 MB of intermediate data per second of audio. The decoder
+  now works through 12 frames (about one second) at a time, which holds
+  0.4 GB whatever the length. The audio is the same to within one 16-bit step.
+- **Text embeddings read from the model file.** The text table is 622 MB and a
+  request uses a few dozen of its rows, so they are read from
+  `model.safetensors` when needed. The file must stay in place while the
+  server runs.
+- **8-bit loading releases each original weight** as soon as it is converted,
+  so loading the 1.7B model peaks at 2.3 GB instead of 4.8 GB.
+
+Together they cost 1.4 to 3.1% of speed (about 45 ms per 8 seconds of audio);
+the benchmark table above includes that.
+
+**Memory does not grow with use.** A server in 8-bit mode took 2,000 requests
+of every kind on each model. The footprint is the mean over each block of
+requests.
+
+| Requests | 0.6B footprint | 1.7B footprint |
+|----------|----------------|----------------|
+| 1 to 500 | 1,819 MB | 2,868 MB |
+| 501 to 1,000 | 1,833 MB | 2,884 MB |
+| 1,001 to 1,500 | 1,836 MB | 2,905 MB |
+| 1,501 to 2,000 | 1,838 MB | 2,908 MB |
+
+Over the second thousand requests the footprint moved by 0.4 to 0.5 MB per
+100 requests. Three independent readings agree that nothing accumulates:
+
+- MLX's count of memory held by live arrays returned to the same value after
+  every one of the 2,000 requests (it steps up once, when the first voice
+  cloning request loads the audio encoder).
+- GPU buffer memory stayed at 2,686 MB on 1.7B and 1,631 MB on 0.6B.
+- The heap held 369,662 live blocks (43.7 MB) after 40 requests and 369,965
+  (41.8 MB) after 2,000.
+
+The small rise in the first thousand requests is the buffer cache filling
+with small buffers, each of which carries about 1 KB of bookkeeping. The
+256 MB limit caps it. BF16 servers were checked the same way over 200
+requests per model. To watch a running server, start it with
+`RUST_LOG=info,qwen3_tts_rs::api=debug`: it then logs MLX's memory counters
+after each request.
 
 **Speech checks.** Every clip of the server test was transcribed with Whisper
 large-v3-turbo and compared with its text. Speaker similarity is the cosine
@@ -940,6 +1111,11 @@ of 13.5 seconds or more.
 |-------|---------------|-----------|-----------|
 | 0.6B CustomVoice | 4 of 60 | 4 of 60 | 2 of 60 |
 | 1.7B CustomVoice | 0 of 60 | 0 of 60 | 1 of 60 |
+
+The table above was measured before the memory work. That work changes the
+audio by at most one 16-bit step, and the final build was checked again on 51
+clips per precision on 0.6B and 54 on 1.7B: no broken clips, English word
+error 0.3 to 1.2%, Chinese character error 0.9 to 1.4%.
 
 4-bit weights were also measured. They are 22% faster than 8-bit, but the word
 error rose to 5 to 7% and voices drifted, so they are not offered.

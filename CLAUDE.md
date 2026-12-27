@@ -75,6 +75,7 @@ Target text ──────────────────────�
 | `Cargo.toml` | Package manifest. Defines `tch-backend` (default) and `mlx` features as mutually exclusive. |
 | `build.rs` | Build script. When `mlx` feature is active, builds the mlx-c git submodule via CMake and links Metal/Accelerate/MPS frameworks. No-op for tch backend. |
 | `install.sh` | Installation helper script. |
+| `deploy/` | Self-contained server folder for Apple Silicon. `create.sh` builds the MLX backend and assembles binaries, `mlx.metallib`, one model, `start.sh`/`stop.sh`/`status.sh`, `settings.sh`, `server.env` and a README made from `README.template.md`. |
 
 ### `src/lib.rs`
 
@@ -113,10 +114,13 @@ Core inference engine (`TTSInference`). Loads transformer weights from safetenso
 | `inference/penalty.rs` | Per-utterance Talker repetition penalty (1.05). On a GPU it is applied with device masks, falling back to the host once one ID repeats more than 8 times. |
 | `inference/profile.rs` | `InferenceProfile`: per-stage wall-clock times for one preset synthesis call, used by `generate_profiled()` and the benchmark example. |
 | `inference/stream.rs` | `stream_with_instruct()`: generates a preset voice and hands 24 kHz PCM to a callback every N codec frames. Backs `stream_frames` in the API. |
+| `inference/text_table.rs` | MLX only. `TextTable` reads rows of the text embedding table straight from `model.safetensors`, so the 622 MB table is never held in memory. |
 
 ### `src/layers.rs`
 
 Neural network layer implementations: `RMSNorm`, `Linear`, `Embedding`, `Conv1d`, `ConvTranspose1d`, `Snake` activation. All backend-agnostic using the unified `Tensor` type.
+
+`WeightLoader` reads a `Checkpoint`. `Checkpoint::Releasing` removes a matrix from the checkpoint map once a layer holds its own quantized copy, which keeps INT8 loading on MLX from holding the BF16 model and the 8-bit one at the same time.
 
 `src/layers/int8.rs` holds the weight-only INT8 linear layers selected by `--precision int8` on the libtorch CPU. On the MLX GPU the same option uses `LinearWeight::Quantized` in `layers.rs`: MLX's 8-bit affine quantization and quantized matrix product, with BF16 activations.
 
@@ -130,7 +134,7 @@ BigVGAN vocoder that converts codec token embeddings to audio waveforms. Impleme
 
 `src/vocoder/stream.rs` keeps the per-utterance state (`VocoderStream`) that lets the causal decoder emit audio batch by batch for frame streaming.
 
-On MLX the vocoder layers keep their data channels-last behind a transposed view, compute upsampling as an ordinary convolution (`Polyphase`) and run the Snake activation as one custom Metal kernel. See "MLX Performance" below.
+On MLX the vocoder layers keep their data channels-last behind a transposed view, compute upsampling as an ordinary convolution (`Polyphase`) and run the Snake activation as one custom Metal kernel. Whole utterances are decoded through `VocoderStream` in 12-frame segments (`decode_in_segments` in `inference.rs`) to bound working memory. See "MLX Performance" below.
 
 ### `src/audio.rs`
 
@@ -177,7 +181,7 @@ All three binaries accept `--device` and `--precision`.
 | `mlx/error.rs` | Replaces mlx-c's error handler, which exits the process, with one that records the message. `check()` turns a failed call into a Rust panic carrying that message. |
 | `mlx/array.rs` | `MlxArray` type with RAII (Drop), Clone, creation helpers, metadata accessors, and eval. |
 | `mlx/ops.rs` | Safe Rust wrappers around FFI operations (matmul, conv, softmax, etc.). |
-| `mlx/stream.rs` | Default Metal/CPU stream management and MLX initialization. |
+| `mlx/stream.rs` | Default Metal/CPU stream management and MLX initialization. Also the buffer cache limit and MLX's memory counters (`memory_use`). |
 | `mlx/io.rs` | Safetensors weight loading via mlx-c (must use CPU stream). |
 | `mlx/signal.rs` | STFT implementation for the vocoder's audio processing. |
 | `mlx/kernel.rs` | Custom Metal kernels (`MetalKernel`), compiled by MLX on first use. Holds the single-pass Snake activation. GPU stream only. |
@@ -343,10 +347,10 @@ Measured on an M4 Pro (64 GB), greedy decoding of 96 frames (7.7 s of audio), wh
 
 | Precision | 0.6B | 1.7B |
 |-----------|------|------|
-| `fp32`, before this work (the old default) | 39.7 ms/frame, RTF 0.50 | 56.4 ms/frame, RTF 0.71 |
-| `fp32` | 33.7 ms/frame, RTF 0.42 | 50.2 ms/frame, RTF 0.63 |
-| `bf16` (`auto`, default now) | 21.3 ms/frame, RTF 0.27 | 29.6 ms/frame, RTF 0.37 |
-| `int8` | 13.6 ms/frame, RTF 0.17 | 18.4 ms/frame, RTF 0.23 |
+| `fp32`, before this work (the old default) | 39.9 ms/frame, RTF 0.50 | 56.6 ms/frame, RTF 0.71 |
+| `fp32` | 34.3 ms/frame, RTF 0.43 | 51.0 ms/frame, RTF 0.64 |
+| `bf16` (`auto`, default now) | 22.0 ms/frame, RTF 0.27 | 30.3 ms/frame, RTF 0.38 |
+| `int8` | 14.1 ms/frame, RTF 0.18 | 19.1 ms/frame, RTF 0.24 |
 
 **Where the time goes.** One frame is one Talker step (28 layers) and 15 CodePredictor steps (5 layers each), each on a single position. A matrix product over one position reads the whole weight matrix, so decoding is limited by how many weight bytes pass through memory, about 210 GB/s on this GPU. Kernel launches and graph building are a small part. Check a planned optimization against that before writing it.
 
@@ -358,7 +362,7 @@ Measured on an M4 Pro (64 GB), greedy decoding of 96 frames (7.7 s of audio), wh
 - **Sampling.** `random_categorical` takes logits (it adds Gumbel noise and takes the argmax), so no softmax or logarithm. The top-k threshold comes from `Tensor::kth_largest`.
 - **Asynchronous evaluation.** The frame loop starts the Talker step with `Tensor::start`, builds the predictor graph from the pending code 0, starts it, and only then reads code 0 for the EOS check. The GPU never waits for graph building. The profiler turns this off (`Trace::runs_ahead`).
 - **Vocoder.** Strided transposed convolutions as ordinary convolutions, channels-last storage throughout, Snake in one Metal kernel.
-- **Memory.** One `mlx_clear_cache` after loading, then `mlx_set_cache_limit` at 1 GB (`MLX_BUFFER_CACHE_BYTES` in `inference.rs`). MLX otherwise keeps every freed buffer: a server went from 5 GB to 25 GB in nine requests of different lengths, and the FP32 build before this work reached 49 GB. With the limit it stays at 5 to 7 GB. Limits of 0, 256 MB and 1 GB all decode at the speed of no limit, with identical greedy audio.
+- **Memory.** See "MLX memory" below.
 
 **Tried and rejected, with the measurement**
 
@@ -378,6 +382,39 @@ Measured on an M4 Pro (64 GB), greedy decoding of 96 frames (7.7 s of audio), wh
 | FP16 vocoder convolutions | 10% on the convolutions, about 1% overall, and it lowers waveform precision. |
 | `mlx_compile` | Not built. Graph building measured 0.5 ms per frame and now overlaps GPU work; fusing elementwise operations gave nothing when tried by hand. |
 | `mlx_clear_cache` after every decode | About 1% slower. The cache limit bounds memory without that cost. |
+| Whole-utterance vocoder pass | 45 ms faster per 8 s of audio than 12-frame segments, but holds 1.8 GB of intermediates. Segments hold 0.4 GB. |
+| Waiting for each vocoder history tail (`eval`) instead of starting it | Segment decoding a third slower. Working memory 0.2 GB instead of 0.4 GB. |
+| Buffer cache of 1 GB, 64 MB or none instead of 256 MB | Same speed within 2%. 1 GB holds 0.75 GB more. |
+
+### MLX memory
+
+API server on an M4 Pro, whole process (`footprint`), over 200 to 300 requests of mixed kinds and lengths:
+
+| Model | `bf16` | `int8` |
+|-------|--------|--------|
+| 0.6B CustomVoice | 2.4 GB at rest, 3.0 GB peak | 1.9 GB at rest, 2.4 GB peak |
+| 1.7B CustomVoice | 4.3 GB at rest, 4.8 GB peak | 2.9 GB at rest, 3.5 GB peak |
+
+The FP32 build before the speed work reached 49 GB in nine requests. Nearly all of the process is MLX buffers (`IOAccelerator (graphics)` in `footprint`); the Rust heap is about 150 MB.
+
+**Where it goes.** Resting memory is the weights (1.7B: 3.6 GB in BF16, 2.2 GB in INT8, plus 0.2 GB for the audio encoder after the first voice cloning request), the buffer cache (up to 256 MB) and about 0.15 GB of heap. A request adds 0.4 GB of working buffers, 0.6 GB for voice cloning.
+
+**What keeps it there**
+
+- **Buffer cache limit.** `mlx_set_cache_limit` at 256 MB before loading (`MLX_BUFFER_CACHE_BYTES`). MLX otherwise keeps every freed buffer, and requests of different lengths rarely reuse them: 5 GB to 25 GB in nine requests.
+- **Segmented vocoder.** One lazy pass over an utterance keeps about 290 MB of intermediates per second of audio alive, 1.8 GB from six seconds on and more for long clips. `decode_in_segments` runs the causal decoder 12 frames at a time and reads each segment while the next computes. Output differs by at most one 16-bit step in 0.14% of samples.
+- **Text table read from the file.** `TextTable` reads the rows a prompt needs from `model.safetensors` (622 MB not held, identical values). MLX loads tensors lazily, so the table's tensor is never evaluated. The model file must stay in place while the process runs.
+- **Releasing sources during INT8 loading.** MLX keeps an evaluated tensor's data while anything refers to it. `Checkpoint::Releasing` drops each BF16 matrix once it is quantized: load peak 4.8 GB to 2.3 GB on 1.7B.
+
+Together these cost 1.4 to 3.1% of decoding speed (about 45 ms per 8 s of audio, nearly all of it the segmented vocoder). The speed table above includes it.
+
+**Checking for leaks**
+
+- Start the server with `RUST_LOG=info,qwen3_tts_rs::api=debug`. Each request then logs `MLX memory active_mb=… cache_mb=… peak_mb=…`. `active_mb` after a request must return to the same value every time; it steps up once for lazily loaded weights (first request, first voice cloning request) and then stays.
+- Send several hundred requests of mixed kinds and lengths and read `footprint <pid>` after each. The footprint settles within about 100 requests.
+- `leaks <pid>` reports about 300,000 "leaks" on this process at any time. They are the tokenizer's vocabulary, which the tool cannot trace in a hardened process. Compare its `nodes malloced` line at two points instead: 369,662 blocks (43.7 MB) after 40 requests, 370,023 (43.8 MB) after 400.
+- Result for this build, INT8, 2,000 requests per model: footprint 1,819 / 1,833 / 1,836 / 1,838 MB per 500 requests on 0.6B and 2,868 / 2,884 / 2,905 / 2,908 MB on 1.7B; `active_mb` identical after every request; GPU buffers constant.
+- The footprint rises by some 40 MB over the first thousand requests. That is the buffer cache filling with small buffers: each cached Metal buffer has about 1 KB of bookkeeping on the heap (`BufferCache::recycle_to_cache`, `ResidencySet::insert`, `AGXBuffer`). The cache's byte limit caps their number. To see what a growing heap holds, start the server with `MallocStackLogging=1` and compare `malloc_history <pid> -allBySize` at two points.
 
 **How to measure**
 
@@ -432,7 +469,7 @@ For the MLX backend add `--no-default-features --features mlx` to each command. 
 
 `cargo test --release` — no model weights required.
 
-Tests cover: core types (Language, Speaker, AudioInput), audio utilities (URL detection, base64 detection, normalization), configuration (defaults, serialization), tokenizer config, model params builder, Snake activation, vocoder config defaults, text chunking strategies, the `topk` ordering contract, the top-k threshold and sampling, host copies of strided tensors, the causal upsampling layer against its definition, voice and language lookup, lock recovery after a panicking request, and (MLX only) error reporting and the 8-bit linear layer.
+Tests cover: core types (Language, Speaker, AudioInput), audio utilities (URL detection, base64 detection, normalization), configuration (defaults, serialization), tokenizer config, model params builder, Snake activation, vocoder config defaults, text chunking strategies, the `topk` ordering contract, the top-k threshold and sampling, host copies of strided tensors, the causal upsampling layer against its definition, voice and language lookup, lock recovery after a panicking request, and (MLX only) error reporting, the 8-bit linear layer, releasing quantized matrices from the checkpoint, and reading text table rows from a safetensors file.
 
 Run the unit tests under both backends. Tests that create tensors must call `Device::select("cpu")` first, because MLX has no device until one is selected.
 
@@ -527,4 +564,6 @@ All three workflows are manual (`workflow_dispatch`). Nothing runs automatically
 21. **Measure server memory over requests that differ.** Two identical short requests showed 7 GB. A long sentence, a stream and a voice clone took the same server to 25 GB, because MLX's buffer cache only reuses buffers of matching size. Measure after a mix of request kinds and lengths, and look at whether the figure is still rising.
 
 22. **A test that crashes one run in five still passes most of the time.** MLX's CPU backend is not safe to evaluate from several threads, and each added tensor test raised the odds of a parallel test run crashing (1 in 100 before, 1 in 5 after). Run a test suite repeatedly after adding tests that share a native library.
+
+23. **In MLX, memory follows references and laziness.** An evaluated array keeps its data while any handle refers to it, so a checkpoint map held during conversion doubles the model. A lazy graph keeps every intermediate until it is evaluated, so one pass over a long input holds all of them at once. And an array that is never evaluated costs nothing, which is why a table can stay in the map as long as its rows are read another way. Read `mlx_get_active_memory` and `mlx_get_peak_memory` around a stage to see which of these applies.
 
