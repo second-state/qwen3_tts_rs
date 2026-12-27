@@ -100,10 +100,18 @@ Device selection does not check free GPU memory.
 
 ### Inference precision
 
-`tts`, `voice_clone`, `api_server` and the benchmark accept `--precision fp32`
-(default), `fp16`, `bf16` or `int8` (libtorch CPU). The server sets precision
-at startup for all requests. Selecting a GPU with `--device auto` keeps the
-same FP32 default.
+`tts`, `voice_clone`, `api_server` and the benchmark accept `--precision auto`
+(default), `fp32`, `fp16`, `bf16` or `int8`. The server sets precision at
+startup for all requests.
+
+| Backend and device | `auto` means | `int8` |
+|--------------------|--------------|--------|
+| MLX, Apple GPU | BF16 | Supported, [fastest](#bf16-and-int8-on-the-apple-gpu) |
+| MLX, CPU | FP32 | Not supported |
+| libtorch, CPU | FP32 | [Supported](#int8-on-cpu) |
+| libtorch, CUDA | FP32 | Not supported |
+
+Each tool prints the precision it resolved at startup.
 
 ```bash
 ./tts models/Qwen3-TTS-12Hz-1.7B-CustomVoice "真的嗎？原來這麼簡單！" Vivian chinese \
@@ -123,10 +131,27 @@ faster on CPUs without native half-precision matrix instructions. Compare
 [inference time and audio](#benchmark-inference) on your hardware before
 switching. Small changes in logits can change later codec tokens and pauses.
 
+#### BF16 and INT8 on the Apple GPU
+
+The checkpoints store their weights in BF16. On the Apple GPU, decoding speed
+is set by how many weight bytes each step reads, so the MLX build runs BF16 by
+default and FP32 only on request. `--precision int8` halves the bytes again:
+it quantizes the Talker and CodePredictor linear weights at load time with
+MLX's 8-bit affine scheme (groups of 64 columns) and leaves the checkpoint
+unchanged. Activations, caches, norms and embeddings stay in BF16, and the
+vocoder keeps FP32.
+
+```bash
+./api_server models/Qwen3-TTS-12Hz-1.7B-CustomVoice --precision int8 --port 8080
+```
+
+See [MLX performance](#mlx-performance-apple-m4-pro) for speed, memory and the
+speech checks behind both modes.
+
 #### INT8 on CPU
 
 Use the existing model directory with a release build. Select CPU explicitly
-on CUDA hosts. INT8 requests on CUDA or MLX fail before loading the model.
+on CUDA hosts. INT8 requests on CUDA or the MLX CPU fail before loading the model.
 
 ```bash
 OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OMP_WAIT_POLICY=PASSIVE \
@@ -620,8 +645,9 @@ this loads `libtorch_cuda.so` even if the application's linker dropped it
 under `--as-needed`. Keep the matching libtorch directory on the runtime
 library search path as shown in the [Linux build instructions](#linux-libtorch-backend).
 
-With the current source, `TTSInference::new` defaults to FP32. To choose another
-precision when loading the model, use `new_with_precision`.
+With the current source, `TTSInference::new` uses `Precision::Auto`: BF16 on
+the MLX GPU and FP32 elsewhere. To choose another precision when loading the
+model, use `new_with_precision`. `precision()` returns the resolved value.
 
 ```rust
 use qwen3_tts_rs::{inference::TTSInference, tensor::{Device, Precision}};
@@ -845,6 +871,79 @@ includes model loading. GPU results may differ.
 | FP32 | 19.32 s | 10.06 | 12.19 GiB |
 | FP16 | 25.59 s | 13.33 | 8.62 GiB |
 | BF16 | 25.87 s | 13.47 | 7.31 GiB |
+
+## MLX performance (Apple M4 Pro)
+
+Measured on an M4 Pro with 64 GB, MLX build, Apple GPU. "Before" is the
+release that ran FP32 by default.
+
+**Benchmark example** (`--frames 96`, greedy, 7.7 s of audio, whole synthesis
+call including the vocoder, best of nine runs):
+
+| Model | Before (FP32) | Now, default (BF16) | Now, `--precision int8` |
+|-------|---------------|---------------------|-------------------------|
+| 0.6B CustomVoice | 3.81 s, RTF 0.50 | 2.05 s, RTF 0.27 | 1.31 s, RTF 0.17 |
+| 1.7B CustomVoice | 5.41 s, RTF 0.71 | 2.85 s, RTF 0.37 | 1.77 s, RTF 0.23 |
+
+At the same precision the new code is 11 to 15% faster in FP32 and 17 to 22%
+faster in BF16. The rest of the gain comes from reading fewer weight bytes.
+
+**API server** (34 requests per pass on 0.6B and 36 on 1.7B: ten English and
+four Chinese sentences across the nine voices, a long passage, a streaming
+request, a voice cloning request and, on 1.7B, a style instruction; sampled
+decoding; wall time over audio duration):
+
+| Model | Before (FP32) | Now, default (BF16) | Now, `--precision int8` |
+|-------|---------------|---------------------|-------------------------|
+| 0.6B CustomVoice | RTF 0.54 | RTF 0.32 | RTF 0.19 |
+| 1.7B CustomVoice | RTF 0.76 | RTF 0.42 | RTF 0.25 |
+
+**Memory** of the server process after two requests:
+
+| Model | Before (FP32) | Now, default (BF16) | Now, `--precision int8` |
+|-------|---------------|---------------------|-------------------------|
+| 0.6B CustomVoice | 18 GB | 6.5 GB | 5.9 GB |
+| 1.7B CustomVoice | 25 GB | 9.3 GB | 7.1 GB |
+
+**Speech checks.** Every clip of the server test was transcribed with Whisper
+large-v3-turbo and compared with its text. Speaker similarity is the cosine
+between speaker embeddings of the same voice in two builds; different voices
+score about 0.65.
+
+| Build | Model | Clips | English word error | Chinese character error | Broken clips | Speaker similarity to BF16 |
+|-------|-------|-------|--------------------|-------------------------|--------------|----------------------------|
+| Before (FP32) | 0.6B | 68 | 0.7% | 1.0% | 0 | |
+| Before (FP32) | 1.7B | 72 | 0.8% | 1.0% | 0 | |
+| Now, BF16 | 0.6B | 187 | 1.3% | 1.1% | 1 | |
+| Now, BF16 | 1.7B | 198 | 1.8% | 1.1% | 1 | |
+| Now, INT8 | 0.6B | 187 | 1.8% | 0.9% | 1 | 0.99 |
+| Now, INT8 | 1.7B | 198 | 0.7% | 1.0% | 0 | 0.99 |
+
+A broken clip is one where the model ran on for 18 to 24 seconds of murmur
+instead of the sentence. It happened in 3 of 910 clips, in both precisions,
+and accounts for most of the word error of its row (without those clips every
+row is between 0.3% and 1.3%). Most remaining differences are homophones the
+recognizer cannot tell apart, such as 她 and 他.
+
+The model does this at the same rate in the build before. The request it hit
+most, a streamed text that starts with a very short clause, was repeated 60
+times per build. Clips normally last 8 to 10 seconds; the table counts those
+of 13.5 seconds or more.
+
+| Model | Before (FP32) | Now, BF16 | Now, INT8 |
+|-------|---------------|-----------|-----------|
+| 0.6B CustomVoice | 4 of 60 | 4 of 60 | 2 of 60 |
+| 1.7B CustomVoice | 0 of 60 | 0 of 60 | 1 of 60 |
+
+4-bit weights were also measured. They are 22% faster than 8-bit, but the word
+error rose to 5 to 7% and voices drifted, so they are not offered.
+
+Reproduce the first table with:
+
+```bash
+cargo run --release --no-default-features --features mlx --example benchmark -- \
+  models/Qwen3-TTS-12Hz-1.7B-CustomVoice --frames 96 --runs 3 --precision int8
+```
 
 ## Earlier performance measurements (Apple M4 Mac, MLX backend)
 

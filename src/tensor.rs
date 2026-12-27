@@ -26,7 +26,9 @@ pub enum Precision {
     Fp16,
     /// Brain floating point, matching Qwen3's BF16 checkpoints.
     Bf16,
-    /// Per-output-channel INT8 linear weights with FP32 activations (libtorch CPU).
+    /// 8-bit linear weights. libtorch CPU: one scale per output channel,
+    /// FP32 activations. MLX GPU: MLX's affine scheme in groups of 64
+    /// columns, BF16 activations.
     Int8,
 }
 

@@ -82,7 +82,7 @@ Library root. Declares all public modules, enforces mutual exclusivity of backen
 
 ### `src/tensor.rs`
 
-Unified tensor API — the main backend abstraction layer. Wraps either `tch::Tensor` or `MlxArray` behind cfg gates. Exposes a common interface for creation, arithmetic, indexing, reshaping, and extraction that all model code uses. Also defines `Device` (`Device::select` parses `auto`, `cpu`, `cuda`, `cuda:N`, `metal`) and `Precision` (`fp32`, `fp16`, `bf16`, `int8`), which back the `--device` and `--precision` options of every binary.
+Unified tensor API — the main backend abstraction layer. Wraps either `tch::Tensor` or `MlxArray` behind cfg gates. Exposes a common interface for creation, arithmetic, indexing, reshaping, and extraction that all model code uses. Also defines `Device` (`Device::select` parses `auto`, `cpu`, `cuda`, `cuda:N`, `metal`) and `Precision` (`auto`, `fp32`, `fp16`, `bf16`, `int8`), which back the `--device` and `--precision` options of every binary. `auto`, the default, resolves to BF16 on the MLX GPU and FP32 everywhere else (`Precision::resolve`). `Tensor::start()` begins evaluating lazy MLX tensors without waiting; it does nothing on libtorch.
 
 ### `src/config.rs`
 
@@ -118,7 +118,7 @@ Core inference engine (`TTSInference`). Loads transformer weights from safetenso
 
 Neural network layer implementations: `RMSNorm`, `Linear`, `Embedding`, `Conv1d`, `ConvTranspose1d`, `Snake` activation. All backend-agnostic using the unified `Tensor` type.
 
-`src/layers/int8.rs` holds the weight-only INT8 linear layers selected by `--precision int8` (libtorch CPU only).
+`src/layers/int8.rs` holds the weight-only INT8 linear layers selected by `--precision int8` on the libtorch CPU. On the MLX GPU the same option uses `LinearWeight::Quantized` in `layers.rs`: MLX's 8-bit affine quantization and quantized matrix product, with BF16 activations.
 
 ### `src/weights.rs`
 
@@ -129,6 +129,8 @@ Weight management. Loads `.safetensors` files from model directories, provides t
 BigVGAN vocoder that converts codec token embeddings to audio waveforms. Implements `ResBlock`, `AMPBlock`, upsampling layers with Snake activation, and the full BigVGAN generator architecture.
 
 `src/vocoder/stream.rs` keeps the per-utterance state (`VocoderStream`) that lets the causal decoder emit audio batch by batch for frame streaming.
+
+On MLX the vocoder layers keep their data channels-last behind a transposed view, compute upsampling as an ordinary convolution (`Polyphase`) and run the Snake activation as one custom Metal kernel. See "MLX Performance" below.
 
 ### `src/audio.rs`
 
@@ -178,6 +180,7 @@ All three binaries accept `--device` and `--precision`.
 | `mlx/stream.rs` | Default Metal/CPU stream management and MLX initialization. |
 | `mlx/io.rs` | Safetensors weight loading via mlx-c (must use CPU stream). |
 | `mlx/signal.rs` | STFT implementation for the vocoder's audio processing. |
+| `mlx/kernel.rs` | Custom Metal kernels (`MetalKernel`), compiled by MLX on first use. Holds the single-pass Snake activation. GPU stream only. |
 
 ### `examples/`
 
@@ -334,6 +337,56 @@ mlx-c catches each C++ exception, calls a process-wide handler and returns a non
 - The API server runs inference inside `spawn_blocking`. A panic there becomes HTTP 500 with the message (`task_error` in `routes.rs`), and `lock_models` recovers the poisoned lock so later requests still work.
 - mlx-c appends ` at <file>:<line>` of its own wrapper source to each message. It is removed, because it is a build-machine path that would reach API clients.
 
+### MLX Performance
+
+Measured on an M4 Pro (64 GB), greedy decoding of 96 frames (7.7 s of audio), whole synthesis call:
+
+| Precision | 0.6B | 1.7B |
+|-----------|------|------|
+| `fp32`, before this work (the old default) | 39.7 ms/frame, RTF 0.50 | 56.4 ms/frame, RTF 0.71 |
+| `fp32` | 33.7 ms/frame, RTF 0.42 | 50.2 ms/frame, RTF 0.63 |
+| `bf16` (`auto`, default now) | 21.3 ms/frame, RTF 0.27 | 29.6 ms/frame, RTF 0.37 |
+| `int8` | 13.6 ms/frame, RTF 0.17 | 18.4 ms/frame, RTF 0.23 |
+
+**Where the time goes.** One frame is one Talker step (28 layers) and 15 CodePredictor steps (5 layers each), each on a single position. A matrix product over one position reads the whole weight matrix, so decoding is limited by how many weight bytes pass through memory, about 210 GB/s on this GPU. Kernel launches and graph building are a small part. Check a planned optimization against that before writing it.
+
+**What is in place**
+
+- **BF16 by default on the GPU.** The checkpoints are BF16. FP32 doubled the bytes read.
+- **INT8 weights (`--precision int8`).** MLX affine quantization, 8 bits in groups of 64 columns, through `mlx_quantized_matmul`. Halves the bytes again. Activations stay BF16.
+- **Fused RMS norm.** `mlx_fast_rms_norm` computes in FP32 internally and writes the input type, so the layer and query/key norms run on BF16 directly without casts.
+- **Sampling.** `random_categorical` takes logits (it adds Gumbel noise and takes the argmax), so no softmax or logarithm. The top-k threshold comes from `Tensor::kth_largest`.
+- **Asynchronous evaluation.** The frame loop starts the Talker step with `Tensor::start`, builds the predictor graph from the pending code 0, starts it, and only then reads code 0 for the EOS check. The GPU never waits for graph building. The profiler turns this off (`Trace::runs_ahead`).
+- **Vocoder.** Strided transposed convolutions as ordinary convolutions, channels-last storage throughout, Snake in one Metal kernel.
+- **Memory.** One `mlx_clear_cache` after loading. MLX otherwise keeps every buffer that loading freed.
+
+**Tried and rejected, with the measurement**
+
+| Idea | Result |
+|------|--------|
+| `MLX_MAX_OPS_PER_BUFFER`, `MLX_MAX_MB_PER_BUFFER`, `MLX_METAL_FAST_SYNCH` | No gain. Large buffers were 5 to 17% slower. |
+| Preallocated KV cache with `mlx_slice_update` | Same speed as concatenating. |
+| One matrix product for Q/K/V and for gate/up | Same speed, identical output. Three small products cost as much as one large one. |
+| 4-bit weights | 22% faster than 8-bit, but word error rose from under 1% to 5-7%, with babble. |
+| 6-bit weights | Passed the quality checks, 7% faster than 8-bit. Not adopted for that margin. |
+| Newer MLX (0.33 instead of 0.30.6) | Replica of a predictor frame: 5% faster in BF16, 3% slower in INT8. |
+| Attention from separate matrix products | Slower than `mlx_fast_scaled_dot_product_attention`. |
+| SwiGLU as one custom kernel | No gain. |
+| Top-k filter as one custom kernel (rank counting) | Same mask, slower than MLX's sort. |
+| `mlx_set_wired_limit` | No change with free memory. |
+| CodePredictor on the CPU stream | 4 to 17 times slower. |
+| FP16 vocoder convolutions | 10% on the convolutions, about 1% overall, and it lowers waveform precision. |
+| `mlx_compile` | Not built. Graph building measured 0.5 ms per frame and now overlaps GPU work; fusing elementwise operations gave nothing when tried by hand. |
+| `mlx_clear_cache` after every decode | Server memory 7 GB to 3 GB after a request, about 1% slower. Not enabled. |
+
+**How to measure**
+
+- Use `cargo run --release --example benchmark -- <model> --frames 96 --runs 3 [--precision P] [--profile]`. Compare builds by interleaving runs and taking the best time; other load on the machine moves single runs by several percent.
+- Do not build or transcribe while timing.
+- Greedy output is the first check for a change that should be exact: write WAV files with `--output` and compare bytes. BF16 and INT8 trajectories diverge from FP32 within a few frames, so a change that alters rounding needs the sampled check instead.
+- Sampled check: synthesize a fixed set of sentences through the API server on both the 0.6B and 1.7B models, transcribe with a speech recognizer and compare word error, pitch per voice and speaker similarity with the build before. Two runs of about 35 requests give a word error of 0 to 1% for a healthy build.
+- Rare failures need their own count. About 1 clip in 300 runs on into 20 seconds of murmur, most often a streamed text whose first chunk is a very short clause (up to 4 in 60 on 0.6B). This predates the speed work and occurs at the same rate in FP32, BF16 and INT8. One such clip in a small sample is not a regression; repeat the request 60 times per build and compare the counts.
+
 ### Debugging Tips
 
 - Add debug prints comparing tch vs MLX outputs at each pipeline step to find divergence points
@@ -379,7 +432,7 @@ For the MLX backend add `--no-default-features --features mlx` to each command. 
 
 `cargo test --release` — no model weights required.
 
-Tests cover: core types (Language, Speaker, AudioInput), audio utilities (URL detection, base64 detection, normalization), configuration (defaults, serialization), tokenizer config, model params builder, Snake activation, vocoder config defaults, text chunking strategies, the `topk` ordering contract, voice and language lookup, lock recovery after a panicking request, and (MLX only) error reporting.
+Tests cover: core types (Language, Speaker, AudioInput), audio utilities (URL detection, base64 detection, normalization), configuration (defaults, serialization), tokenizer config, model params builder, Snake activation, vocoder config defaults, text chunking strategies, the `topk` ordering contract, the top-k threshold and sampling, host copies of strided tensors, the causal upsampling layer against its definition, voice and language lookup, lock recovery after a panicking request, and (MLX only) error reporting and the 8-bit linear layer.
 
 Run the unit tests under both backends. Tests that create tensors must call `Device::select("cpu")` first, because MLX has no device until one is selected.
 
@@ -460,3 +513,11 @@ All three workflows are manual (`workflow_dispatch`). Nothing runs automatically
 15. **A poisoned lock outlives the request that caused it.** The models sit behind one `std::sync::Mutex`. A panic while it is held poisons it, and `lock().map_err(..)` then fails every later request until restart. Generation only reads the models, so recovering the guard is safe.
 
 16. **Fallback IDs hide typos.** An unknown speaker or language used to map to codec ID 0, so a misspelled name returned audio in an unintended voice or language setting. Models that list voices or languages now reject other names (HTTP 400 in the API). `auto` and models without such a table still use ID 0; `auto` is not implemented as a real language-free prompt.
+
+17. **Find the bottleneck before optimizing MLX code.** Single-position decoding is limited by weight bytes, not by kernel launches or graph building. Merging projections, fusing activations and preallocating the KV cache each removed kernels and gained nothing. Halving the bytes (BF16 instead of FP32, then INT8) gained 1.6 times each. The largest gain needed no new code: the default precision converted BF16 checkpoints to FP32.
+
+18. **A strided transposed convolution in MLX multiplies mostly zeros.** It inserts zeros between inputs and runs the full kernel. When the kernel length is a multiple of the stride, write it as an ordinary convolution that produces all output phases, then reshape (`Polyphase` in `vocoder.rs`). The four upsampling layers went from 112 ms to 17 ms.
+
+19. **Reading a value forces the whole pending graph.** With MLX every host read (`int64_value`, `to_vec_*`) is a synchronization point, and the GPU idles while the next graph is built. Start work with `Tensor::start` before building what follows, and read last.
+
+20. **Lower precision needs a quality gate that can fail.** The check that passed BF16 and 8-bit weights rejected 4-bit weights clearly (word error 5-7%, voices drifting). Run it on both model sizes: the same change can pass on one and fail on the other.
