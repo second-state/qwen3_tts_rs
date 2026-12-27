@@ -1974,6 +1974,19 @@ mod tests {
     }
 
     #[test]
+    fn started_tensors_read_back_their_values() {
+        Device::select("cpu").unwrap();
+        let a = Tensor::from_slice_f32(&[1., 2., 3.]);
+        let sum = &a + &a;
+        let product = &sum * &a;
+        // Starting a result and one that depends on it must not change either.
+        Tensor::start(&[&sum]);
+        Tensor::start(&[&product, &sum]);
+        assert_eq!(product.to_vec_f32(), [2., 8., 18.]);
+        assert_eq!(sum.to_vec_f32(), [2., 4., 6.]);
+    }
+
+    #[test]
     fn auto_precision_is_bf16_on_the_mlx_gpu_and_fp32_elsewhere() {
         let on_gpu = if cfg!(feature = "mlx") {
             Precision::Bf16
