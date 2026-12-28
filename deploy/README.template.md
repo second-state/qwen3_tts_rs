@@ -84,13 +84,13 @@ between requests, and the highest at any moment including startup.
 
 | Model | Setting | Time per second of audio | Memory at rest | Peak memory |
 |-------|---------|--------------------------|----------------|-------------|
-| 0.6B CustomVoice | `int8` | 0.19 s | 1.9 GB | 2.4 GB |
-| 0.6B CustomVoice | `bf16` | 0.29 s | 2.4 GB | 3.0 GB |
-| 1.7B CustomVoice | `int8` | 0.25 s | 2.9 GB | 3.5 GB |
-| 1.7B CustomVoice | `bf16` | 0.40 s | 4.3 GB | 4.8 GB |
+| 0.6B CustomVoice | `int8` | 0.18 s | 2.0 GB | 2.8 GB |
+| 0.6B CustomVoice | `bf16` | 0.28 s | 2.4 GB | 3.0 GB |
+| 1.7B CustomVoice | `int8` | 0.24 s | 3.0 GB | 3.8 GB |
+| 1.7B CustomVoice | `bf16` | 0.39 s | 4.4 GB | 4.9 GB |
 
 Memory stays level with use: over 2,000 requests per model the footprint
-moved by less than 0.5 MB per 100 requests.
+moved by less than 1 MB per 100 requests.
 
 In checks on 198 clips per setting on the 1.7B model, transcribed by a speech
 recognizer, 8-bit was as intelligible as BF16 (word error 0.7% and 1.8%) and

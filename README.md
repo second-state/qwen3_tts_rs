@@ -776,13 +776,13 @@ Measured on an M4 Pro; details in [MLX performance](#mlx-performance-apple-m4-pr
 
 | Model | Setting | Time per second of audio | Memory at rest | Peak memory |
 |-------|---------|--------------------------|----------------|-------------|
-| 0.6B CustomVoice | `int8` | 0.19 s | 1.9 GB | 2.4 GB |
-| 0.6B CustomVoice | `bf16` | 0.29 s | 2.4 GB | 3.0 GB |
-| 1.7B CustomVoice | `int8` | 0.25 s | 2.9 GB | 3.5 GB |
-| 1.7B CustomVoice | `bf16` | 0.40 s | 4.3 GB | 4.8 GB |
+| 0.6B CustomVoice | `int8` | 0.18 s | 2.0 GB | 2.8 GB |
+| 0.6B CustomVoice | `bf16` | 0.28 s | 2.4 GB | 3.0 GB |
+| 1.7B CustomVoice | `int8` | 0.24 s | 3.0 GB | 3.8 GB |
+| 1.7B CustomVoice | `bf16` | 0.39 s | 4.4 GB | 4.9 GB |
 
 Memory stays level with use: over 2,000 requests per model the footprint
-moved by less than 0.5 MB per 100 requests.
+moved by less than 1 MB per 100 requests.
 
 ## Benchmark inference
 
@@ -1008,10 +1008,10 @@ call including the vocoder, best of nine runs):
 
 | Model | Before (FP32) | Now, default (BF16) | Now, `--precision int8` |
 |-------|---------------|---------------------|-------------------------|
-| 0.6B CustomVoice | 3.83 s, RTF 0.50 | 2.11 s, RTF 0.27 | 1.36 s, RTF 0.18 |
-| 1.7B CustomVoice | 5.43 s, RTF 0.71 | 2.91 s, RTF 0.38 | 1.83 s, RTF 0.24 |
+| 0.6B CustomVoice | 3.83 s, RTF 0.50 | 2.04 s, RTF 0.27 | 1.31 s, RTF 0.17 |
+| 1.7B CustomVoice | 5.43 s, RTF 0.71 | 2.85 s, RTF 0.37 | 1.77 s, RTF 0.23 |
 
-At the same precision the new code is 10 to 14% faster in FP32 and 15 to 19%
+At the same precision the new code is 10 to 16% faster in FP32 and 17 to 21%
 faster in BF16. The rest of the gain comes from reading fewer weight bytes.
 
 **API server** (34 requests per pass on 0.6B and 36 on 1.7B: ten English and
@@ -1021,8 +1021,8 @@ decoding; wall time over audio duration):
 
 | Model | Before (FP32) | Now, default (BF16) | Now, `--precision int8` |
 |-------|---------------|---------------------|-------------------------|
-| 0.6B CustomVoice | RTF 0.54 | RTF 0.29 | RTF 0.19 |
-| 1.7B CustomVoice | RTF 0.76 | RTF 0.40 | RTF 0.25 |
+| 0.6B CustomVoice | RTF 0.54 | RTF 0.28 | RTF 0.18 |
+| 1.7B CustomVoice | RTF 0.76 | RTF 0.39 | RTF 0.24 |
 
 **Memory** of the whole server process over 200 to 300 requests of different
 kinds (short and long sentences, streaming, voice cloning, several output
@@ -1031,8 +1031,8 @@ highest at any moment, including loading.
 
 | Model | Before (FP32) | Now, default (BF16) | Now, `--precision int8` |
 |-------|---------------|---------------------|-------------------------|
-| 0.6B CustomVoice | 49 GB after nine requests, still growing | 2.4 GB at rest, 3.0 GB peak | 1.9 GB at rest, 2.4 GB peak |
-| 1.7B CustomVoice | 50 GB after nine requests, still growing | 4.3 GB at rest, 4.8 GB peak | 2.9 GB at rest, 3.5 GB peak |
+| 0.6B CustomVoice | 49 GB after nine requests, still growing | 2.4 GB at rest, 3.0 GB peak | 2.0 GB at rest, 2.8 GB peak |
+| 1.7B CustomVoice | 50 GB after nine requests, still growing | 4.4 GB at rest, 4.9 GB peak | 3.0 GB at rest, 3.8 GB peak |
 
 Four things keep it there:
 
@@ -1040,10 +1040,16 @@ Four things keep it there:
   reuse them, by default almost without limit. Requests differ in length, so
   few buffers fit the next request and the server grew by gigabytes with each
   one. The cache is limited to 256 MB.
-- **Speech decoding in segments.** Decoding a whole utterance in one pass
-  holds about 290 MB of intermediate data per second of audio. The decoder
-  now works through 12 frames (about one second) at a time, which holds
-  0.4 GB whatever the length. The audio is the same to within one 16-bit step.
+- **A memory limit while speech is decoded.** MLX schedules the decoder's
+  work much faster than the GPU does it and allocates every result as it
+  schedules, so one pass holds about 290 MB per second of audio: 1.8 GB for
+  eight seconds, 4.2 GB for 48. For the length of the decoding call the
+  memory limit is set just above what is in use, and MLX then waits for
+  running work to release its memory before it schedules more. Clips over
+  15.4 seconds are decoded 192 frames at a time, because the limit cannot go
+  below the few largest buffers of one pass. Decoding holds 0.4 GB for clips
+  up to eight seconds and at most 0.8 GB for longer ones, which is where the
+  peak figures above come from.
 - **Text embeddings read from the model file.** The text table is 622 MB and a
   request uses a few dozen of its rows, so they are read from
   `model.safetensors` when needed. The file must stay in place while the
@@ -1051,8 +1057,26 @@ Four things keep it there:
 - **8-bit loading releases each original weight** as soon as it is converted,
   so loading the 1.7B model peaks at 2.3 GB instead of 4.8 GB.
 
-Together they cost 1.4 to 3.1% of speed (about 45 ms per 8 seconds of audio);
-the benchmark table above includes that.
+**The memory measures do not slow synthesis.** Whole synthesis call against
+the build before them, which decoded speech in one unbounded pass and kept a
+1 GB cache; best time of interleaved runs, with the difference in brackets:
+
+| Audio produced | 0.6B `int8` | 0.6B `bf16` | 1.7B `int8` | 1.7B `bf16` |
+|----------------|-------------|-------------|-------------|-------------|
+| 2 s | 0.337 s (0.0%) | 0.514 s (−1.0%) | 0.468 s (+0.4%) | 0.733 s (0.0%) |
+| 7.7 s | 1.308 s (−0.4%) | 2.041 s (−0.4%) | 1.766 s (−0.3%) | 2.851 s (−0.4%) |
+| 15.4 s | 2.551 s (+0.2%) | 3.606 s (−0.3%) | 3.582 s (−0.1%) | 4.888 s (−0.1%) |
+| 48 s | 8.645 s (+0.7%) | 13.175 s (+0.1%) | 11.460 s (+0.3%) | 18.316 s (+0.5%) |
+
+Run-to-run variation is about 0.5%, so every difference up to 15.4 seconds
+is noise. Beyond that length each further decoding pass costs about 12 ms,
+which is 0.1 to 0.3% of the call: the 48-second case on 1.7B `int8`,
+repeated over 18 runs per build, gave +0.3% on the best time and +0.1% on
+the median. That is the price of holding 0.8 GB instead of 4.2 GB there.
+Chunked synthesis as the API does it (six chunks, 33 s of audio), time to
+first audio, frame streaming and startup time were compared the same way and
+are equal or faster. Audio is bit-identical for clips up to 15.4 seconds and
+within one 16-bit step in 0.2% of samples for longer ones.
 
 **Memory does not grow with use.** A server in 8-bit mode took 2,000 requests
 of every kind on each model. The footprint is the mean over each block of
@@ -1060,27 +1084,25 @@ requests.
 
 | Requests | 0.6B footprint | 1.7B footprint |
 |----------|----------------|----------------|
-| 1 to 500 | 1,819 MB | 2,868 MB |
-| 501 to 1,000 | 1,833 MB | 2,884 MB |
-| 1,001 to 1,500 | 1,836 MB | 2,905 MB |
-| 1,501 to 2,000 | 1,838 MB | 2,908 MB |
+| 1 to 500 | 1,881 MB | 2,938 MB |
+| 501 to 1,000 | 1,895 MB | 2,954 MB |
+| 1,001 to 1,500 | 1,900 MB | 2,967 MB |
+| 1,501 to 2,000 | 1,897 MB | 2,961 MB |
 
-Over the second thousand requests the footprint moved by 0.4 to 0.5 MB per
-100 requests. Three independent readings agree that nothing accumulates:
+Over the second thousand requests the footprint fell by 0.1 to 0.7 MB per
+100 requests. Two further readings agree that nothing accumulates:
 
-- MLX's count of memory held by live arrays returned to the same value after
-  every one of the 2,000 requests (it steps up once, when the first voice
+- MLX's count of memory held by live arrays was identical after every one of
+  the 2,000 requests on both models (it steps up once, when the first voice
   cloning request loads the audio encoder).
-- GPU buffer memory stayed at 2,686 MB on 1.7B and 1,631 MB on 0.6B.
-- The heap held 369,662 live blocks (43.7 MB) after 40 requests and 369,965
-  (41.8 MB) after 2,000.
+- The heap held 384,901 live blocks (43.9 MB) after 40 requests and 366,233
+  (41.0 MB) after 2,000 on 1.7B, and 384,980 and 365,902 on 0.6B.
 
-The small rise in the first thousand requests is the buffer cache filling
-with small buffers, each of which carries about 1 KB of bookkeeping. The
-256 MB limit caps it. BF16 servers were checked the same way over 200
-requests per model. To watch a running server, start it with
-`RUST_LOG=info,qwen3_tts_rs::api=debug`: it then logs MLX's memory counters
-after each request.
+The small rise at the start is the buffer cache filling with small buffers,
+each of which carries about 1 KB of bookkeeping. The 256 MB limit caps it.
+BF16 servers were checked over 200 requests per model. To watch a running
+server, start it with `RUST_LOG=info,qwen3_tts_rs::api=debug`: it then logs
+MLX's memory counters after each request.
 
 **Speech checks.** Every clip of the server test was transcribed with Whisper
 large-v3-turbo and compared with its text. Speaker similarity is the cosine
@@ -1112,10 +1134,12 @@ of 13.5 seconds or more.
 | 0.6B CustomVoice | 4 of 60 | 4 of 60 | 2 of 60 |
 | 1.7B CustomVoice | 0 of 60 | 0 of 60 | 1 of 60 |
 
-The table above was measured before the memory work. That work changes the
-audio by at most one 16-bit step, and the final build was checked again on 51
-clips per precision on 0.6B and 54 on 1.7B: no broken clips, English word
-error 0.3 to 1.2%, Chinese character error 0.9 to 1.4%.
+The table above was measured before the memory work. That work leaves the
+audio bit-identical up to 15.4 seconds and within one 16-bit step beyond. The
+final build was checked again on 34 clips per precision on 0.6B and 36 on
+1.7B: English word error 0.2 to 0.9%, Chinese character error 1.4 to 2.1%,
+and one broken clip of the kind described above (a streamed request on 1.7B
+in 8-bit mode).
 
 4-bit weights were also measured. They are 22% faster than 8-bit, but the word
 error rose to 5 to 7% and voices drifted, so they are not offered.
