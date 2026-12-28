@@ -103,6 +103,57 @@ pub fn set_cache_limit(bytes: usize) -> usize {
     previous
 }
 
+/// Sets how much memory live arrays may hold before graph evaluation waits
+/// for running work to finish. Returns the previous limit.
+///
+/// MLX schedules a graph much faster than the GPU computes it and allocates
+/// every result when it schedules, so a large graph holds all of its
+/// intermediates at once. Above this limit it stops scheduling until running
+/// work completes and releases its inputs. It also frees cached buffers
+/// before allocating past the limit. Nothing fails when the limit is
+/// exceeded.
+pub fn set_memory_limit(bytes: usize) -> usize {
+    let mut previous = 0usize;
+    check(unsafe { ffi::mlx_set_memory_limit(&mut previous, bytes) });
+    previous
+}
+
+/// The limit set by [`set_memory_limit`].
+pub fn memory_limit() -> usize {
+    let mut limit = 0usize;
+    check(unsafe { ffi::mlx_get_memory_limit(&mut limit) });
+    limit
+}
+
+/// Memory held by live arrays.
+pub fn active_memory() -> usize {
+    let mut active = 0usize;
+    check(unsafe { ffi::mlx_get_active_memory(&mut active) });
+    active
+}
+
+/// Bounds the memory a computation adds for as long as the value lives: the
+/// memory limit is what live arrays hold now plus `bytes`. Dropping it puts
+/// the previous limit back.
+pub struct WorkingMemoryLimit {
+    previous: usize,
+}
+
+impl WorkingMemoryLimit {
+    /// Start limiting working memory to `bytes` above the present use.
+    pub fn new(bytes: usize) -> Self {
+        Self {
+            previous: set_memory_limit(active_memory() + bytes),
+        }
+    }
+}
+
+impl Drop for WorkingMemoryLimit {
+    fn drop(&mut self) {
+        set_memory_limit(self.previous);
+    }
+}
+
 /// Synchronize the default stream (wait for all pending operations).
 pub fn synchronize() {
     let stream = default_stream();
@@ -132,5 +183,21 @@ pub fn memory_use() -> MemoryUse {
         active,
         cache,
         peak,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn working_memory_limit_lasts_as_long_as_its_guard() {
+        crate::tensor::Device::select("cpu").unwrap();
+        let before = memory_limit();
+        {
+            let _limit = WorkingMemoryLimit::new(64 << 20);
+            assert_eq!(memory_limit(), active_memory() + (64 << 20));
+        }
+        assert_eq!(memory_limit(), before);
     }
 }

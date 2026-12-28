@@ -1045,46 +1045,73 @@ impl TalkerModel {
     }
 }
 
-/// Codec frames the vocoder decodes at a time on MLX (12 frames are 0.96 s
-/// of audio). See [`decode_in_segments`].
+/// Most codec frames the vocoder decodes in one pass on MLX (192 frames are
+/// 15.4 s of audio). See [`decode_in_segments`].
 #[cfg(feature = "mlx")]
-const VOCODER_SEGMENT_FRAMES: i64 = 12;
+const VOCODER_SEGMENT_FRAMES: i64 = 192;
 
-/// Decode `codes` (`[batch, quantizers, frames]`) a segment at a time.
+/// Memory the vocoder may add to what is in use before MLX holds back new
+/// work: a fixed part and a part for each frame of a pass. 352 MB for 96
+/// frames, 640 MB for 192. See [`decode_in_segments`].
+#[cfg(feature = "mlx")]
+const VOCODER_WORKING_BYTES: (usize, usize) = (64 << 20, 3 << 20);
+
+/// Passes shorter than this get the limit of a pass this long. A tighter
+/// limit slowed a two-second clip by 2%.
+#[cfg(feature = "mlx")]
+const VOCODER_LIMIT_MIN_FRAMES: i64 = 96;
+
+/// Decode `codes` (`[batch, quantizers, frames]`) within bounded memory.
 ///
-/// One pass over a whole utterance holds about 290 MB of intermediate
-/// buffers per second of audio, 1.8 GB and more for anything over six
-/// seconds. The causal decoder gives the same samples batch by batch (at most
-/// one 16-bit step apart), so working memory stays at 0.4 GB whatever the
-/// length. Each segment is read while the next one computes.
+/// MLX schedules the vocoder's graph in a few milliseconds and allocates
+/// every result as it schedules, so an unbounded pass holds about 290 MB of
+/// intermediate buffers per second of audio: 1.8 GB for eight seconds, 4.2 GB
+/// for 48. Two measures bound that. Up to 192 frames they cost no speed:
+///
+/// - A memory limit for the length of the call. Above it MLX waits for
+///   running work to finish and release its inputs before scheduling more.
+///   The limit must leave room for the few largest activations of a pass,
+///   which grow with its length: a pass of 96 frames then holds 0.4 GB and
+///   one of 192 frames 0.8 GB.
+/// - Utterances over 192 frames go through the causal decoder 192 frames at
+///   a time, which gives the same samples to within one 16-bit step.
+///
+/// Each further segment costs about 12 ms (0.1 to 0.3% of the synthesis
+/// call), so segments are as long as the memory allows: 12-frame segments
+/// held 0.4 GB whatever the length but made decoding a third slower. Under the limit, reading a segment while the
+/// next one computes is 18% slower, and so is building every segment into
+/// one graph (24%).
 #[cfg(feature = "mlx")]
 fn decode_in_segments(vocoder: &Vocoder, codes: &Tensor) -> Vec<f32> {
+    use crate::backend::mlx::stream;
     let frames = codes.size()[2];
-    let mut stream = crate::vocoder::VocoderStream::new(vocoder);
+    let (base, per_frame) = VOCODER_WORKING_BYTES;
+    let longest_pass = frames.clamp(VOCODER_LIMIT_MIN_FRAMES, VOCODER_SEGMENT_FRAMES) as usize;
+    let _limit = stream::WorkingMemoryLimit::new(base + longest_pass * per_frame);
+    let mut decoder = crate::vocoder::VocoderStream::new(vocoder);
+    let read = |pcm: Tensor| pcm.to_dtype(DType::Float32).contiguous().to_vec_f32();
     let mut waveform = Vec::new();
-    let mut pending: Option<Tensor> = None;
     let mut start = 0;
-    while start < frames {
-        let length = (frames - start).min(VOCODER_SEGMENT_FRAMES);
-        let pcm = stream
-            .decode(&codes.narrow(2, start, length))
-            .to_dtype(DType::Float32)
-            .contiguous();
-        Tensor::start(&[&pcm]);
-        if let Some(previous) = pending.replace(pcm) {
-            waveform.extend(previous.to_vec_f32());
-        }
-        start += length;
+    while frames - start > VOCODER_SEGMENT_FRAMES {
+        let segment = codes.narrow(2, start, VOCODER_SEGMENT_FRAMES);
+        waveform.extend(read(decoder.decode(&segment)));
+        start += VOCODER_SEGMENT_FRAMES;
     }
-    if let Some(last) = pending {
-        waveform.extend(last.to_vec_f32());
-    }
+    let rest = codes.narrow(2, start, frames - start);
+    waveform.extend(read(decoder.finish(&rest)));
+    // Metal hands buffers back from callbacks that can run just after the
+    // result is read. Wait for them (about 0.1 ms), so that nothing is in
+    // flight when the call returns and memory read after a request is the
+    // same every time.
+    stream::synchronize();
     waveform
 }
 
-/// Freed buffers MLX may keep for reuse. The frame loop and the vocoder's
-/// segments ask for the same sizes again and again, and 256 MB holds them:
-/// decoding is within 2% of its speed with no limit.
+/// Freed buffers MLX may keep for reuse. The frame loop asks for the same
+/// sizes again and again, and 256 MB holds them: 384 MB to 1 GB are no
+/// faster, and 128 MB is 1 to 2.5% slower on 48 s clips. MLX adds a freed
+/// buffer whenever the cache is below this, so the cache can exceed it by
+/// one buffer.
 #[cfg(feature = "mlx")]
 const MLX_BUFFER_CACHE_BYTES: usize = 256 << 20;
 

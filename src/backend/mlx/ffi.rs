@@ -715,6 +715,8 @@ extern "C" {
     pub fn mlx_clear_cache() -> c_int;
     pub fn mlx_set_cache_limit(res: *mut usize, limit: usize) -> c_int;
     pub fn mlx_set_wired_limit(res: *mut usize, limit: usize) -> c_int;
+    pub fn mlx_get_memory_limit(res: *mut usize) -> c_int;
+    pub fn mlx_set_memory_limit(res: *mut usize, limit: usize) -> c_int;
 
     // -----------------------------------------------------------------------
     // Custom Metal kernels (fast.h) and string vectors (vector.h)
