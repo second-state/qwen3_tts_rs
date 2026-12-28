@@ -23,3 +23,6 @@ target
 
 # models for local testing
 models/
+
+# Python virtual environment for the model download tools
+.venv/

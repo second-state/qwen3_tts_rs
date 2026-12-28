@@ -456,6 +456,11 @@ Run-to-run variation is about 0.5%. Up to 192 frames there is one pass and no di
 ### Prerequisites
 
 ```bash
+# Python tools go in a virtual environment. Homebrew's Python and recent
+# Linux distributions refuse `pip install` outside one.
+python3 -m venv .venv
+source .venv/bin/activate
+
 # For tch backend
 pip install torch==2.10.0
 export LIBTORCH_USE_PYTORCH=1
@@ -465,7 +470,8 @@ export LD_LIBRARY_PATH=$(python3 -c "import torch; print(torch.__path__[0])")/li
 pip install huggingface_hub transformers
 
 # Download models and generate tokenizer.json
-huggingface-cli download Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice --local-dir models/Qwen3-TTS-12Hz-0.6B-CustomVoice
+# (`hf` replaced `huggingface-cli`, which current huggingface_hub no longer installs)
+hf download Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice --local-dir models/Qwen3-TTS-12Hz-0.6B-CustomVoice
 python3 -c "
 from transformers import AutoTokenizer
 tok = AutoTokenizer.from_pretrained('models/Qwen3-TTS-12Hz-0.6B-CustomVoice', trust_remote_code=True)

@@ -609,11 +609,15 @@ cargo build --release
 After building, download models and generate `tokenizer.json` for each:
 
 ```bash
+# Homebrew's Python and recent Linux distributions refuse `pip install`
+# outside a virtual environment.
+python3 -m venv .venv
+source .venv/bin/activate
 pip install huggingface_hub transformers
 
-huggingface-cli download Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice --local-dir models/Qwen3-TTS-12Hz-0.6B-CustomVoice
+hf download Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice --local-dir models/Qwen3-TTS-12Hz-0.6B-CustomVoice
 # For expressive preset speech:
-huggingface-cli download Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice --local-dir models/Qwen3-TTS-12Hz-1.7B-CustomVoice
+hf download Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice --local-dir models/Qwen3-TTS-12Hz-1.7B-CustomVoice
 
 python3 -c "
 from transformers import AutoTokenizer
@@ -627,6 +631,9 @@ for model in ['Qwen3-TTS-12Hz-0.6B-CustomVoice', 'Qwen3-TTS-12Hz-0.6B-Base', 'Qw
         print(f'Skipped {model}: {e}')
 "
 ```
+
+`hf` is the command-line tool that `huggingface_hub` installs. Old versions of
+the package call it `huggingface-cli`; the arguments are the same.
 
 Binaries are in `target/release/`: `tts`, `voice_clone`, `api_server`.
 

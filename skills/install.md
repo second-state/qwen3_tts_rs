@@ -8,7 +8,7 @@ Follow these steps to install the Qwen3 TTS skill that provides text-to-speech a
 - `unzip` (for extraction)
 - `bash` (shell)
 - `git` (for cloning)
-- `pip` with `huggingface_hub` and `transformers` (for model download and tokenizer generation)
+- `python3` with the `venv` module (`huggingface_hub` and `transformers` are installed into a temporary virtual environment for model download and tokenizer generation)
 
 ## Quick Install (Recommended)
 
@@ -67,13 +67,18 @@ If automatic download fails, manually download the components:
    ```
 8. Download the TTS models:
    ```bash
+   # A virtual environment: Homebrew's Python and recent Linux distributions
+   # refuse `pip install` outside one.
+   python3 -m venv /tmp/qwen3-tts-venv
+   source /tmp/qwen3-tts-venv/bin/activate
    pip install huggingface_hub transformers
    MODELS_DIR=~/.openclaw/skills/audio_tts/scripts/models
    mkdir -p "$MODELS_DIR"
-   huggingface-cli download Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice --local-dir "$MODELS_DIR/Qwen3-TTS-12Hz-0.6B-CustomVoice"
-   huggingface-cli download Qwen/Qwen3-TTS-12Hz-0.6B-Base --local-dir "$MODELS_DIR/Qwen3-TTS-12Hz-0.6B-Base"
+   hf download Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice --local-dir "$MODELS_DIR/Qwen3-TTS-12Hz-0.6B-CustomVoice"
+   hf download Qwen/Qwen3-TTS-12Hz-0.6B-Base --local-dir "$MODELS_DIR/Qwen3-TTS-12Hz-0.6B-Base"
    ```
-9. Generate tokenizer.json files for each model:
+   `hf` is the command-line tool that `huggingface_hub` installs. Old versions of the package call it `huggingface-cli`.
+9. Generate tokenizer.json files for each model. Run this in the same shell as step 8, so that the virtual environment and `MODELS_DIR` are still set:
    ```bash
    python3 -c "
    from transformers import AutoTokenizer
@@ -83,6 +88,8 @@ If automatic download fails, manually download the components:
        tok.backend_tokenizer.save(path + '/tokenizer.json')
        print(f'Saved {path}/tokenizer.json')
    "
+   deactivate
+   rm -rf /tmp/qwen3-tts-venv
    ```
 
 ## Troubleshooting
