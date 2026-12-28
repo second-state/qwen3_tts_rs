@@ -7,7 +7,7 @@ use clap::Parser;
 use qwen3_tts_rs::api::narration::Narration;
 use qwen3_tts_rs::api::prosody::Prosody;
 use qwen3_tts_rs::audio::write_wav;
-use qwen3_tts_rs::inference::TTSInference;
+use qwen3_tts_rs::inference::{language_name, TTSInference};
 use qwen3_tts_rs::tensor::{Device, Precision};
 use same_file::Handle;
 use std::fs::File;
@@ -96,6 +96,8 @@ fn main() -> anyhow::Result<()> {
         output,
     } = Args::parse();
     anyhow::ensure!(!text.trim().is_empty(), "Input text is empty");
+    // The narration planner compares names, so a code becomes a name here.
+    let language = language_name(&language).to_owned();
     let reference = prosody_reference
         .as_deref()
         .map(|path| open_reference(path, &output))

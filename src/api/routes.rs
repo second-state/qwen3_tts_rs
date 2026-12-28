@@ -8,7 +8,7 @@ use crate::api::prosody::{Prosody, Utterance};
 use crate::api::types::*;
 use crate::audio::{load_wav_bytes, resample};
 use crate::audio_encoder::AudioEncoder;
-use crate::inference::TTSInference;
+use crate::inference::{language_name, TTSInference};
 use crate::speaker_encoder::SpeakerEncoder;
 use crate::tensor::Tensor;
 
@@ -462,7 +462,8 @@ impl Speech {
                 None
             }
         };
-        let language = req.language.unwrap_or_else(|| "english".into());
+        // The narration planner compares names, so a code becomes a name here.
+        let language = language_name(req.language.as_deref().unwrap_or("english")).to_owned();
         // Analyze the recording outside the model lock and before opening SSE.
         let reference = req
             .prosody_reference

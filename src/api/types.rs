@@ -44,7 +44,8 @@ pub struct SpeechRequest {
     #[serde(default)]
     pub stream_frames: Option<usize>,
 
-    /// Language (default: "english"). Supports: english, chinese, japanese, korean, auto.
+    /// Language by name ("chinese") or ISO 639-1 code ("zh", "zh-TW").
+    /// Default: "english".
     #[serde(default)]
     pub language: Option<String>,
 

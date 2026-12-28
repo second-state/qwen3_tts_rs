@@ -215,7 +215,9 @@ rejected with a list of the valid ones.
 
 **Languages.** Both models accept `chinese`, `english`, `japanese`, `korean`,
 `german`, `french`, `russian`, `portuguese`, `spanish` and `italian`, plus
-`beijing_dialect` and `sichuan_dialect`. The two dialects are meant for `dylan`
+`beijing_dialect` and `sichuan_dialect`. A language can also be given by its
+ISO 639-1 code: `zh`, `en`, `ja`, `ko`, `de`, `fr`, `ru`, `pt`, `es` or `it`. A
+region is ignored, so `zh-TW` is `chinese`. The two dialects are meant for `dylan`
 and `eric`. This crate does not switch to the dialect by itself, so name it:
 
 ```bash
@@ -234,7 +236,7 @@ tts [--device DEVICE] [--precision PRECISION] [--output PATH] [--expressive] [--
 | `model_path` | (required) | Path to model directory |
 | `text` | "Hello! This is a test..." | Text to synthesize (max ~4096 chars) |
 | `speaker` | Vivian | Voice ID (see [Preset voices](#preset-voices-speaker-ids)) |
-| `language` | english | Language name, for example `english`, `chinese`, `japanese`, `korean` (full list under [Preset voices](#preset-voices-speaker-ids)) |
+| `language` | english | Language name or code, for example `english` or `en`, `chinese` or `zh` (full list under [Preset voices](#preset-voices-speaker-ids)) |
 | `instruction` | (empty) | Voice style instruction (1.7B models only) |
 | `--expressive` | off | Use sentence-specific delivery with 1.7B CustomVoice |
 | `--max-pause-ms` | 350 with `--expressive`, otherwise 0 | Limit long pauses at the original playback speed. Set 0 to disable. |
@@ -399,7 +401,7 @@ api_server [--device DEVICE] [--precision PRECISION] <model_path> [--host 127.0.
 | `speed` | float | 1.0 | Speed multiplier (0.25–4.0) |
 | `stream` | bool | false | Enable SSE streaming (requires `"pcm"`) |
 | `stream_frames` | integer | omitted | Emit PCM every 1–64 codec frames during preset speech generation |
-| `language` | string | `"english"` | `english`, `chinese`, `japanese`, `korean`, `auto` |
+| `language` | string | `"english"` | A name (`chinese`) or a code (`zh`, `zh-TW`): see [Preset voices](#preset-voices-speaker-ids). `auto` is also accepted |
 | `instructions` | string | — | Overall style direction, up to 1024 characters (1.7B CustomVoice only) |
 | `expressive` | bool | false | Add a delivery cue to each sentence (1.7B CustomVoice only) |
 | `max_pause_ms` | integer | 350 if expressive, otherwise 0 | Shorten long pauses, including between chunks. Set 0 to disable. |

@@ -138,7 +138,7 @@ client.audio.speech.create(
 |-------|--------|
 | `input` | Text, up to 4096 characters. Long text is split at sentence boundaries |
 | `voice` | `serena`, `vivian`, `uncle_fu`, `ryan`, `aiden`, `ono_anna`, `sohee`, `eric`, `dylan`. OpenAI names also work: `alloy`, `echo`, `fable`, `onyx`, `nova`, `shimmer` |
-| `language` | `english` (default), `chinese`, `japanese`, `korean`, `german`, `french`, `spanish`, `italian`, `portuguese`, `russian` |
+| `language` | `english` (default), `chinese`, `japanese`, `korean`, `german`, `french`, `spanish`, `italian`, `portuguese`, `russian`; or the code: `en`, `zh`, `ja`, `ko`, `de`, `fr`, `es`, `it`, `pt`, `ru`. A region is ignored: `zh-TW` is `chinese` |
 | `response_format` | `wav` (default), `mp3`, `flac`, `opus`, `ogg`, `pcm` |
 | `instructions` | Style direction, e.g. `"Speak happily"` (1.7B CustomVoice models) |
 | `speed` | 0.25 to 4.0 (default 1.0) |
