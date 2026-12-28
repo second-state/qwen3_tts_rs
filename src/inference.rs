@@ -1133,6 +1133,48 @@ pub struct TTSInference {
     precision: Precision,
 }
 
+/// The languages of the models by ISO 639-1 code.
+const LANGUAGE_CODES: [(&str, &str); 10] = [
+    ("zh", "chinese"),
+    ("en", "english"),
+    ("fr", "french"),
+    ("de", "german"),
+    ("it", "italian"),
+    ("ja", "japanese"),
+    ("ko", "korean"),
+    ("pt", "portuguese"),
+    ("ru", "russian"),
+    ("es", "spanish"),
+];
+
+/// The name the models use for a language given by code: `zh`, `zh-TW` and
+/// `zh_CN` are all `chinese`. Anything else, such as a name, is returned as is.
+pub fn language_name(language: &str) -> &str {
+    let code = language.split(['-', '_']).next().unwrap_or(language);
+    LANGUAGE_CODES
+        .iter()
+        .find(|(known, _)| known.eq_ignore_ascii_case(code))
+        .map_or(language, |(_, name)| name)
+}
+
+#[test]
+fn language_name_accepts_codes_and_leaves_names_alone() {
+    for (given, name) in [
+        ("zh", "chinese"),
+        ("ZH", "chinese"),
+        ("zh-TW", "chinese"),
+        ("pt_BR", "portuguese"),
+        ("en-US", "english"),
+        ("Chinese", "Chinese"),
+        ("beijing_dialect", "beijing_dialect"),
+        ("auto", "auto"),
+        ("vi", "vi"),
+        ("", ""),
+    ] {
+        assert_eq!(language_name(given), name, "{given:?}");
+    }
+}
+
 /// Look up a name in a config ID table, ignoring case. An absent or empty
 /// table means the model has no such choice, so the historical ID 0 applies.
 fn lookup_id(ids: Option<&HashMap<String, u32>>, name: &str, kind: &str) -> Result<i64> {
@@ -1762,15 +1804,16 @@ impl TTSInference {
         lookup_id(self.config.talker_config.spk_id.as_ref(), speaker, "voice")
     }
 
-    /// Codec ID of a language. A model that lists languages rejects any other
-    /// name except "auto", which keeps ID 0 as before.
+    /// Codec ID of a language, given by name or by code (see [`language_name`]).
+    /// A model that lists languages rejects any other name except "auto",
+    /// which keeps ID 0 as before.
     fn language_id(&self, language: &str) -> Result<i64> {
         if language.eq_ignore_ascii_case("auto") {
             return Ok(0);
         }
         lookup_id(
             self.config.talker_config.codec_language_id.as_ref(),
-            language,
+            language_name(language),
             "language",
         )
     }
