@@ -119,7 +119,11 @@ if otool -L "$REPO/target/release/api_server" | grep -q torch; then
     die "target/release holds a libtorch build. Run without --no-build to build the MLX backend"
 fi
 # The build writes the Metal library next to mlx-c's output; take the newest.
-METALLIB="$(ls -t "$REPO"/target/release/build/qwen3*tts*rs-*/out/lib/mlx.metallib 2>/dev/null | head -1)"
+# Newer Cargo (1.101, not 1.98) puts build output in
+# build/<package>/<hash>/ instead of build/<package>-<hash>/. Look in both.
+BUILD_DIR="$REPO/target/release/build"
+METALLIB="$(ls -t "$BUILD_DIR"/qwen3*tts*rs-*/out/lib/mlx.metallib \
+    "$BUILD_DIR"/qwen3*tts*rs/*/out/lib/mlx.metallib 2>/dev/null | head -1 || true)"
 [ -n "$METALLIB" ] || die "mlx.metallib not found under target/release/build. Run without --no-build"
 
 # --- Assemble --------------------------------------------------------------

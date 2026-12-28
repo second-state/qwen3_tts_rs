@@ -52,12 +52,16 @@ jobs:
       contents: write
 
     steps:
+      # Build the tagged commit, whichever branch the workflow is started from.
       - uses: actions/checkout@v4
         if: matrix.backend == 'tch'
+        with:
+          ref: ${{ inputs.tag }}
 
       - uses: actions/checkout@v4
         if: matrix.backend == 'mlx'
         with:
+          ref: ${{ inputs.tag }}
           submodules: recursive
 
       - name: Install build dependencies (macOS)
@@ -101,6 +105,12 @@ jobs:
           if [ "${{ matrix.needs-cuda }}" = "true" ]; then
             FLAGS="$FLAGS -C link-arg=-Wl,-rpath-link,/usr/local/cuda/lib64"
             echo "LD_LIBRARY_PATH=/usr/local/cuda/lib64:${LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+          fi
+          if [ "${{ matrix.needs-cuda }}" = "true" ] && [ "${{ runner.arch }}" = "ARM64" ]; then
+            # The binaries link libtorch_cuda.so directly, and the ARM64
+            # libtorch expects cuDNN from the system (JetPack), which the
+            # runner does not have. It is resolved on the device at run time.
+            FLAGS="$FLAGS -C link-arg=-Wl,--allow-shlib-undefined"
           fi
           echo "RUSTFLAGS=$FLAGS" >> "$GITHUB_ENV"
 
@@ -152,7 +162,15 @@ jobs:
           cp target/release/tts target/release/voice_clone target/release/api_server ${{ matrix.asset-name }}/
           cp -r tokenizers ${{ matrix.asset-name }}/tokenizers
           if [ "${{ matrix.backend }}" = "mlx" ]; then
-            cp target/release/build/qwen3*tts*rs-*/out/lib/mlx.metallib ${{ matrix.asset-name }}/
+            # Newer Cargo (1.101, not 1.98) puts build output in
+            # build/<package>/<hash>/ instead of build/<package>-<hash>/. Look in both.
+            METALLIB="$(ls -t target/release/build/qwen3*tts*rs-*/out/lib/mlx.metallib \
+              target/release/build/qwen3*tts*rs/*/out/lib/mlx.metallib 2>/dev/null | head -1 || true)"
+            if [ -z "$METALLIB" ]; then
+              echo "mlx.metallib not found under target/release/build" >&2
+              exit 1
+            fi
+            cp "$METALLIB" ${{ matrix.asset-name }}/
           fi
           if [ "${{ matrix.backend }}" = "tch" ]; then
             cp -r libtorch ${{ matrix.asset-name }}/libtorch
@@ -162,4 +180,4 @@ jobs:
       - name: Upload release asset
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ inputs.tag }}" "${{ matrix.asset-name }}.zip"
+        run: gh release upload "${{ inputs.tag }}" "${{ matrix.asset-name }}.zip" --clobber
