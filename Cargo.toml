@@ -1,11 +1,11 @@
 [package]
 name = "qwen3-tts-rs"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2021"
 authors = ["Michael Yuan <michael@secondstate.io>"]
 description = "Rust port of Qwen3 TTS - Text-to-Speech model"
 license = "Apache-2.0"
-repository = "https://github.com/juntao/qwen3_tts_rs"
+repository = "https://github.com/second-state/qwen3_tts_rs"
 keywords = ["tts", "text-to-speech", "qwen", "ai", "machine-learning"]
 categories = ["multimedia::audio", "science"]
 exclude = ["models/", "*.wav", ".DS_Store"]
