@@ -41,11 +41,25 @@ impl History {
         }
         #[cfg(feature = "mlx")]
         {
-            let tail = x.index_select(2, &Tensor::arange(n - left, n, x.device()));
-            // Materialize the gather so the lazy graph can release its input.
-            tail.as_mlx().eval();
-            tail
+            // Gather on the channels-last storage behind the view. `decode`
+            // starts it along with the batch's audio, which lets the lazy
+            // graph release the activation it is taken from.
+            x.transpose(1, 2)
+                .index_select(1, &Tensor::arange(n - left, n, x.device()))
+                .transpose(1, 2)
         }
+    }
+
+    /// Put the saved context in front of a new batch.
+    fn join(prev: Tensor, input: Tensor) -> Tensor {
+        // On MLX both are views of channels-last storage. Concatenating the
+        // views would pack the result channels-first, which the next layer
+        // has to repack. Joining the storage keeps the layout. (The time
+        // saved is too small to measure.)
+        #[cfg(feature = "mlx")]
+        return Tensor::cat(&[prev.transpose(1, 2), input.transpose(1, 2)], 1).transpose(1, 2);
+        #[cfg(not(feature = "mlx"))]
+        Tensor::cat(&[prev, input], 2)
     }
 
     fn apply(
@@ -57,7 +71,7 @@ impl History {
     ) -> Tensor {
         let count = input.size()[2] * factor;
         let x = match self.0.take() {
-            Some(prev) => Tensor::cat(&[prev, input], 2),
+            Some(prev) => Self::join(prev, input),
             None => input,
         };
         if left > 0 {
@@ -124,7 +138,39 @@ impl<'a> VocoderStream<'a> {
         }
     }
 
+    /// Decode the next batch of frames and keep what the batch after it
+    /// needs.
     pub(crate) fn decode(&mut self, codes: &Tensor) -> Tensor {
+        let pcm = self.forward(codes);
+        // Start the audio and every saved history in one request. Starting
+        // each history as it is made held a quarter more memory, and waiting
+        // for each one stalls the GPU once per layer.
+        #[cfg(feature = "mlx")]
+        {
+            let mut outputs = vec![&pcm];
+            outputs.extend(
+                self.keys
+                    .iter()
+                    .flat_map(|h| &h.0)
+                    .flat_map(|(k, v)| [k, v]),
+            );
+            let single = [&self.pre, &self.first, &self.last];
+            let histories = single.into_iter().chain(&self.up).chain(&self.decoder);
+            outputs.extend(histories.filter_map(|h| h.0.as_ref()));
+            Tensor::start(&outputs);
+        }
+        pcm
+    }
+
+    /// Decode the last batch of an utterance. The histories for a batch
+    /// after it are dropped before anything computes them, so a single call
+    /// costs what a pass without streaming state costs.
+    #[cfg(feature = "mlx")]
+    pub(crate) fn finish(mut self, codes: &Tensor) -> Tensor {
+        self.forward(codes)
+    }
+
+    fn forward(&mut self, codes: &Tensor) -> Tensor {
         let m = self.model;
         let x = self.pre.conv(m.quantizer.decode(codes), &m.pre_conv);
         let mut x = m

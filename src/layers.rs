@@ -9,6 +9,7 @@
 #[cfg(feature = "mlx")]
 use crate::backend::mlx;
 use crate::tensor::{DType, Device, Tensor};
+use std::cell::RefCell;
 use std::collections::HashMap;
 #[cfg(feature = "tch-backend")]
 use tch::nn;
@@ -16,19 +17,53 @@ use tch::nn;
 #[cfg(feature = "tch-backend")]
 mod int8;
 
+/// Where a [`WeightLoader`] reads checkpoint tensors from.
+#[derive(Clone, Copy)]
+pub(crate) enum Checkpoint<'a> {
+    /// The tensors stay in the map.
+    Shared(&'a HashMap<String, Tensor>),
+    /// A matrix leaves the map once a layer holds its own quantized copy.
+    /// MLX keeps an evaluated tensor's data for as long as the map refers to
+    /// it, so INT8 loading otherwise holds the whole BF16 model next to the
+    /// 8-bit one until it is done.
+    Releasing(&'a RefCell<HashMap<String, Tensor>>),
+}
+
+impl Checkpoint<'_> {
+    pub(crate) fn get(&self, name: &str) -> Option<Tensor> {
+        match self {
+            Checkpoint::Shared(map) => map.get(name).map(Tensor::shallow_clone),
+            Checkpoint::Releasing(map) => map.borrow().get(name).map(Tensor::shallow_clone),
+        }
+    }
+
+    #[cfg(feature = "mlx")]
+    fn release(&self, name: &str) {
+        if let Checkpoint::Releasing(map) = self {
+            map.borrow_mut().remove(name);
+        }
+    }
+}
+
 /// Prepare each parameter directly from the checkpoint, without first
 /// building a full FP32 model on the accelerator.
 pub(crate) struct WeightLoader<'a> {
-    tensors: &'a HashMap<String, Tensor>,
+    tensors: Checkpoint<'a>,
     pub(crate) device: Device,
     dtype: DType,
     pack_projections: bool,
     #[cfg(feature = "tch-backend")]
     quantizer: Option<int8::Quantizer>,
+    #[cfg(feature = "mlx")]
+    quantize: bool,
 }
 
 impl<'a> WeightLoader<'a> {
     pub(crate) fn new(tensors: &'a HashMap<String, Tensor>, device: Device, dtype: DType) -> Self {
+        Self::reading(Checkpoint::Shared(tensors), device, dtype)
+    }
+
+    fn reading(tensors: Checkpoint<'a>, device: Device, dtype: DType) -> Self {
         Self {
             tensors,
             device,
@@ -36,11 +71,13 @@ impl<'a> WeightLoader<'a> {
             pack_projections: matches!(device, Device::Gpu(_)),
             #[cfg(feature = "tch-backend")]
             quantizer: None,
+            #[cfg(feature = "mlx")]
+            quantize: false,
         }
     }
 
-    pub(crate) fn for_inference(
-        tensors: &'a HashMap<String, Tensor>,
+    pub(crate) fn from_checkpoint(
+        tensors: Checkpoint<'a>,
         device: Device,
         precision: crate::tensor::Precision,
     ) -> crate::error::Result<Self> {
@@ -51,7 +88,9 @@ impl<'a> WeightLoader<'a> {
             } else {
                 None
             },
-            ..Self::new(tensors, device, precision.dtype())
+            #[cfg(feature = "mlx")]
+            quantize: precision == crate::tensor::Precision::Int8,
+            ..Self::reading(tensors, device, precision.dtype())
         })
     }
 
@@ -67,19 +106,36 @@ impl<'a> WeightLoader<'a> {
         self.get_as(name, DType::Float32)
     }
 
+    /// An RMSNorm layer set up for this loader's activation dtype.
+    pub(crate) fn rms_norm(&self, name: &str, eps: f64) -> Option<RMSNorm> {
+        Some(RMSNorm::from_weights(self.norm(name)?, eps).for_activations(self.dtype))
+    }
+
     pub(crate) fn linear(&self, name: &str) -> Option<Linear> {
         self.linear_with_bias(name, None)
     }
 
     pub(crate) fn linear_with_bias(&self, name: &str, bias: Option<Tensor>) -> Option<Linear> {
-        Some(self.prepare_linear(self.matrix(name)?, bias))
+        let linear = self.prepare_linear(&self.matrix(name)?, bias);
+        self.release_quantized(name, &linear);
+        Some(linear)
     }
 
-    fn matrix(&self, name: &str) -> Option<&Tensor> {
+    fn matrix(&self, name: &str) -> Option<Tensor> {
         let weight = self.tensors.get(name)?;
         match weight.size().as_slice() {
             [rows, cols] if *rows > 0 && *cols > 0 => Some(weight),
             _ => None,
+        }
+    }
+
+    /// Drop the checkpoint's copy of a matrix that `linear` replaced with
+    /// quantized data of its own.
+    #[cfg_attr(not(feature = "mlx"), allow(unused_variables))]
+    fn release_quantized(&self, name: &str, linear: &Linear) {
+        #[cfg(feature = "mlx")]
+        if matches!(linear.weight, LinearWeight::Quantized { .. }) {
+            self.tensors.release(name);
         }
     }
 
@@ -91,6 +147,30 @@ impl<'a> WeightLoader<'a> {
                 bias,
             };
         }
+        #[cfg(feature = "mlx")]
+        if self.quantize && source.size()[1] % QUANT_GROUP == 0 {
+            // Quantize from FP32 values. Scales and biases take the activation
+            // type, so that the product does not promote its input.
+            let (weight, scales, biases) = mlx::ops::quantize(
+                source.to_dtype(DType::Float32).as_mlx(),
+                QUANT_GROUP as i32,
+                QUANT_BITS,
+            );
+            let weight = Tensor::from_mlx(weight);
+            let scales = Tensor::from_mlx(scales).to_dtype(self.dtype);
+            let biases = Tensor::from_mlx(biases).to_dtype(self.dtype);
+            for part in [&weight, &scales, &biases] {
+                part.as_mlx().eval();
+            }
+            return Linear {
+                weight: LinearWeight::Quantized {
+                    weight,
+                    scales,
+                    biases,
+                },
+                bias,
+            };
+        }
         Linear::from_prepared(source.to_device_dtype(self.device, self.dtype), bias)
     }
 
@@ -99,11 +179,12 @@ impl<'a> WeightLoader<'a> {
         prefix: &str,
         names: [&str; N],
     ) -> Option<Projections<N>> {
-        let mut sources = Vec::with_capacity(N);
-        for name in names {
-            sources.push(self.matrix(&format!("{prefix}.{name}.weight"))?);
+        let keys = names.map(|name| format!("{prefix}.{name}.weight"));
+        let mut owned = Vec::with_capacity(N);
+        for key in &keys {
+            owned.push(self.matrix(key)?);
         }
-        let sources: [&Tensor; N] = sources.try_into().ok()?;
+        let sources: [&Tensor; N] = owned.iter().collect::<Vec<_>>().try_into().ok()?;
         let prepare = |w: &Tensor| self.prepare_linear(w, None);
         // Pack before transfer so CUDA only allocates the combined matrix.
         // Keep sharing checkpoint storage when no conversion is needed,
@@ -134,7 +215,11 @@ impl<'a> WeightLoader<'a> {
                 linear: prepare(&packed),
             })
         } else {
-            Some(Projections::Separate(sources.map(prepare)))
+            let linears = sources.map(prepare);
+            for (key, linear) in keys.iter().zip(&linears) {
+                self.release_quantized(key, linear);
+            }
+            Some(Projections::Separate(linears))
         }
     }
 }
@@ -142,6 +227,9 @@ impl<'a> WeightLoader<'a> {
 /// RMS Normalization layer.
 pub struct RMSNorm {
     weight: Tensor,
+    /// The weight in a reduced activation dtype (MLX only). See `for_activations`.
+    #[cfg(feature = "mlx")]
+    reduced: Option<Tensor>,
     eps: f64,
 }
 
@@ -161,8 +249,28 @@ impl RMSNorm {
         // Convert to float32 for stable computation
         Self {
             weight: weight.to_dtype(DType::Float32),
+            #[cfg(feature = "mlx")]
+            reduced: None,
             eps,
         }
+    }
+
+    /// Prepare for inputs of `dtype`. The MLX kernel sums squares and scales
+    /// in FP32 whatever the input type, and writes the common type of input
+    /// and weight. With a weight of the input's type it reads and writes the
+    /// reduced type directly, which gives the same values as converting to
+    /// FP32 and back but without the two conversion kernels.
+    #[allow(unused_mut, unused_variables)]
+    pub(crate) fn for_activations(mut self, dtype: DType) -> Self {
+        #[cfg(feature = "mlx")]
+        if dtype != DType::Float32 {
+            let reduced = self.weight.to_dtype(dtype);
+            // Only when the weight survives the conversion unchanged.
+            if reduced.to_dtype(DType::Float32).to_vec_f32() == self.weight.to_vec_f32() {
+                self.reduced = Some(reduced);
+            }
+        }
+        self
     }
 
     /// Apply RMS normalization.
@@ -170,6 +278,13 @@ impl RMSNorm {
         // Use MLX fused RMS norm kernel for better performance on Apple Silicon
         #[cfg(feature = "mlx")]
         {
+            if let Some(weight) = self.reduced.as_ref().filter(|w| w.kind() == x.kind()) {
+                return Tensor::from_mlx(mlx::ops::fast_rms_norm(
+                    x.as_mlx(),
+                    weight.as_mlx(),
+                    self.eps as f32,
+                ));
+            }
             Tensor::from_mlx(mlx::ops::fast_rms_norm(
                 x.to_dtype(DType::Float32).as_mlx(),
                 self.weight.as_mlx(),
@@ -201,7 +316,20 @@ enum LinearWeight {
     Dense(Tensor),
     #[cfg(feature = "tch-backend")]
     Int8(Box<int8::Int8Weight>),
+    /// 8-bit affine weights for MLX's quantized matrix product.
+    #[cfg(feature = "mlx")]
+    Quantized {
+        weight: Tensor,
+        scales: Tensor,
+        biases: Tensor,
+    },
 }
+
+/// MLX quantizes each row in groups of this many columns.
+#[cfg(feature = "mlx")]
+const QUANT_GROUP: i64 = 64;
+#[cfg(feature = "mlx")]
+const QUANT_BITS: i32 = 8;
 
 /// Linear layer with optional bias.
 pub struct Linear {
@@ -251,6 +379,19 @@ impl Linear {
             LinearWeight::Dense(weight) => x.matmul(&weight.tr()),
             #[cfg(feature = "tch-backend")]
             LinearWeight::Int8(weight) => weight.forward(x),
+            #[cfg(feature = "mlx")]
+            LinearWeight::Quantized {
+                weight,
+                scales,
+                biases,
+            } => Tensor::from_mlx(mlx::ops::quantized_matmul(
+                x.as_mlx(),
+                weight.as_mlx(),
+                scales.as_mlx(),
+                biases.as_mlx(),
+                QUANT_GROUP as i32,
+                QUANT_BITS,
+            )),
         };
         if let Some(ref bias) = self.bias {
             &out + bias
@@ -338,13 +479,13 @@ impl RotaryEmbedding {
             // fast_rope applies RoPE using dim -2 as the sequence dimension.
             // Our inputs are [batch, heads, seq, head_dim], where dim -2 = seq.
             // Do NOT transpose — the layout is already correct.
-            let base = mlx::array::MlxArray::scalar_f32(self._theta as f32);
+            let base = Some(self._theta as f32);
 
             let q_rope = Tensor::from_mlx(mlx::ops::fast_rope(
                 q.as_mlx(),
                 self.dim as i32,
                 false, // GPT-NeoX style (not traditional)
-                Some(&base),
+                base,
                 1.0, // scale
                 offset as i32,
             ));
@@ -352,7 +493,7 @@ impl RotaryEmbedding {
                 k.as_mlx(),
                 self.dim as i32,
                 false,
-                Some(&base),
+                base,
                 1.0,
                 offset as i32,
             ));
@@ -460,6 +601,42 @@ impl KvCache {
     }
 }
 
+/// Qwen3 normalizes queries and keys per head (RMS norm over `head_dim`).
+/// Takes (batch, seq, heads, head_dim) and returns FP32 whatever the input
+/// type. The weight has either one entry per position of a head, or one per
+/// position of every head.
+fn head_norm(x: Tensor, weight: Option<&Tensor>, heads: i64, head_dim: i64) -> Tensor {
+    const EPS: f64 = 1e-6;
+    let Some(weight) = weight else {
+        return x.to_dtype(DType::Float32);
+    };
+    let shape = weight.size();
+    let per_head = shape == [heads * head_dim];
+    // One fused kernel instead of seven elementwise ones. It computes in
+    // FP32 and returns the weight's type, so the input needs no conversion.
+    #[cfg(feature = "mlx")]
+    if shape == [head_dim] && !per_head {
+        return Tensor::from_mlx(mlx::ops::fast_rms_norm(
+            x.as_mlx(),
+            weight.as_mlx(),
+            EPS as f32,
+        ));
+    }
+    let x = x.to_dtype(DType::Float32);
+    let variance = x.pow_scalar(2.0).mean_dim(&[-1], true);
+    let rms = (variance + EPS).sqrt().clamp_min(1e-8);
+    let normalized = x / rms;
+    if per_head {
+        // Reshape from [heads * head_dim] to [1, 1, heads, head_dim]
+        normalized * weight.view(&[1, 1, heads, head_dim])
+    } else if shape == [head_dim] {
+        normalized * weight
+    } else {
+        tracing::warn!("Unexpected q/k norm shape {shape:?}");
+        normalized
+    }
+}
+
 /// Multi-Head Attention with Grouped Query Attention (GQA) support.
 pub struct Attention {
     qkv: Projections<3>,
@@ -555,68 +732,22 @@ impl Attention {
         let seq_len = size[1];
 
         // Project Q, K, V
-        // Square and rotate in FP32. FP16 can overflow before the RMS reduction.
+        // Normalize and rotate in FP32. FP16 can overflow before the RMS reduction.
         let [query, key, value] = self.qkv.forward(hidden_states);
-        let query = query.to_dtype(DType::Float32);
-        let key = key.to_dtype(DType::Float32);
 
-        // Reshape to (batch, heads, seq, head_dim)
-        let query = query
-            .view(&[batch_size, seq_len, self.num_heads, self.head_dim])
-            .transpose(1, 2);
-        let key = key
-            .view(&[batch_size, seq_len, self.num_kv_heads, self.head_dim])
-            .transpose(1, 2);
-        let value = value
-            .view(&[batch_size, seq_len, self.num_kv_heads, self.head_dim])
-            .transpose(1, 2);
+        // Split into heads: (batch, seq, heads, head_dim)
+        let query = query.view(&[batch_size, seq_len, self.num_heads, self.head_dim]);
+        let key = key.view(&[batch_size, seq_len, self.num_kv_heads, self.head_dim]);
+        let value = value.view(&[batch_size, seq_len, self.num_kv_heads, self.head_dim]);
 
-        // Apply Q/K normalization if present (RMS norm per head)
-        // Qwen3 QK norm weights have shape [num_heads, head_dim] and need to be reshaped
-        let query = if let Some(ref q_norm) = self.q_norm {
-            let eps = 1e-6;
-            let variance = query.pow_scalar(2.0).mean_dim(&[-1], true);
-            let rms = (variance + eps).sqrt().clamp_min(1e-8);
-            let normalized = query / rms;
-            // q_norm is [num_heads * head_dim], reshape to [1, num_heads, 1, head_dim] for broadcasting
-            let q_norm_shape = q_norm.size();
-            if q_norm_shape.len() == 1 && q_norm_shape[0] == self.num_heads * self.head_dim {
-                // Reshape from [num_heads * head_dim] to [1, num_heads, 1, head_dim]
-                let q_norm_reshaped = q_norm.view(&[1, self.num_heads, 1, self.head_dim]);
-                normalized * q_norm_reshaped
-            } else if q_norm_shape.len() == 1 && q_norm_shape[0] == self.head_dim {
-                // Shape is [head_dim], broadcast directly
-                normalized * q_norm
-            } else {
-                // Unknown shape, skip norm
-                tracing::warn!("Unexpected q_norm shape {:?}", q_norm_shape);
-                normalized
-            }
-        } else {
-            query
-        };
-        let key = if let Some(ref k_norm) = self.k_norm {
-            let eps = 1e-6;
-            let variance = key.pow_scalar(2.0).mean_dim(&[-1], true);
-            let rms = (variance + eps).sqrt().clamp_min(1e-8);
-            let normalized = key / rms;
-            // k_norm might be [num_kv_heads * head_dim] for GQA
-            let k_norm_shape = k_norm.size();
-            if k_norm_shape.len() == 1 && k_norm_shape[0] == self.num_kv_heads * self.head_dim {
-                // Reshape from [num_kv_heads * head_dim] to [1, num_kv_heads, 1, head_dim]
-                let k_norm_reshaped = k_norm.view(&[1, self.num_kv_heads, 1, self.head_dim]);
-                normalized * k_norm_reshaped
-            } else if k_norm_shape.len() == 1 && k_norm_shape[0] == self.head_dim {
-                // Shape is [head_dim], broadcast directly
-                normalized * k_norm
-            } else {
-                // Unknown shape, skip norm
-                tracing::warn!("Unexpected k_norm shape {:?}", k_norm_shape);
-                normalized
-            }
-        } else {
-            key
-        };
+        // Apply Q/K normalization if present (RMS norm per head), while the
+        // projection output is still contiguous, then move heads forward:
+        // (batch, heads, seq, head_dim)
+        let query =
+            head_norm(query, self.q_norm.as_ref(), self.num_heads, self.head_dim).transpose(1, 2);
+        let key =
+            head_norm(key, self.k_norm.as_ref(), self.num_kv_heads, self.head_dim).transpose(1, 2);
+        let value = value.transpose(1, 2);
 
         let offset = cache.as_ref().map_or(0, |c| c.len);
         let (query, key) = rotary_emb.forward_at(&query, &key, seq_len, offset);
@@ -956,18 +1087,15 @@ impl TransformerLayer {
             head_dim,
         )?;
         let mlp = MLP::load(weights, &format!("{prefix}.mlp"))?;
-        let input_layernorm_weight = weights.norm(&format!("{prefix}.input_layernorm.weight"))?;
-        let post_attention_layernorm_weight =
-            weights.norm(&format!("{prefix}.post_attention_layernorm.weight"))?;
-
         Some(Self {
             self_attn,
             mlp,
-            input_layernorm: RMSNorm::from_weights(input_layernorm_weight, rms_norm_eps),
-            post_attention_layernorm: RMSNorm::from_weights(
-                post_attention_layernorm_weight,
+            input_layernorm: weights
+                .rms_norm(&format!("{prefix}.input_layernorm.weight"), rms_norm_eps)?,
+            post_attention_layernorm: weights.rms_norm(
+                &format!("{prefix}.post_attention_layernorm.weight"),
                 rms_norm_eps,
-            ),
+            )?,
         })
     }
 
@@ -1214,7 +1342,12 @@ mod tests {
             .map(|name| (format!("test.{name}.weight"), weight.shallow_clone()))
             .into_iter()
             .collect();
-        let loader = WeightLoader::for_inference(&weights, Device::Cpu, Precision::Int8).unwrap();
+        let loader = WeightLoader::from_checkpoint(
+            Checkpoint::Shared(&weights),
+            Device::Cpu,
+            Precision::Int8,
+        )
+        .unwrap();
         let group = loader
             .projections("test", ["gate_proj", "up_proj"])
             .unwrap();
@@ -1234,6 +1367,90 @@ mod tests {
         assert!(matches!(biased.weight, LinearWeight::Int8(_)));
         assert_eq!(biased.forward(&x).to_vec_f32(), [254.5, -125.5]);
         assert_eq!(weight.to_vec_f32(), [127., 0., 0., -127.]);
+    }
+
+    #[test]
+    #[cfg(feature = "mlx")]
+    fn quantized_linear_stays_close_to_the_dense_one() {
+        let device = Device::select("cpu").unwrap();
+        let matrix = |rows: i64, cols: i64| {
+            let data: Vec<f32> = (0..rows * cols)
+                .map(|i| (i as f32 * 0.37).sin() * 0.1)
+                .collect();
+            Tensor::from_slice_f32(&data).view(&[rows, cols])
+        };
+        let weights: HashMap<String, Tensor> = [("wide", 128), ("narrow", 48)]
+            .map(|(name, cols)| (format!("{name}.weight"), matrix(24, cols)))
+            .into_iter()
+            .collect();
+        let dense = WeightLoader::new(&weights, device, DType::Float32);
+        let mut quantized = WeightLoader::new(&weights, device, DType::Float32);
+        quantized.quantize = true;
+
+        let input: Vec<f32> = (0..2 * 128).map(|i| (i as f32 * 0.11).cos()).collect();
+        let input = Tensor::from_slice_f32(&input).view(&[1, 2, 128]);
+        let bias = || Some(Tensor::from_slice_f32(&[0.25; 24]));
+        let exact = dense.linear_with_bias("wide.weight", bias()).unwrap();
+        let approximate = quantized.linear_with_bias("wide.weight", bias()).unwrap();
+        assert!(matches!(approximate.weight, LinearWeight::Quantized { .. }));
+        let exact = exact.forward(&input).to_vec_f32();
+        let approximate = approximate.forward(&input).to_vec_f32();
+        assert_eq!(exact.len(), 2 * 24);
+        let scale = exact.iter().fold(0f32, |m, v| m.max(v.abs()));
+        // 8-bit rounding noise sums to under 1% here. A wrong layout would be off by the full scale.
+        for (a, b) in exact.iter().zip(&approximate) {
+            assert!((a - b).abs() < 0.02 * scale, "{a} vs {b}");
+        }
+
+        // MLX quantizes in groups of 64 columns. Other widths stay dense.
+        let narrow = quantized.linear("narrow.weight").unwrap();
+        assert!(matches!(narrow.weight, LinearWeight::Dense(_)));
+    }
+
+    #[test]
+    #[cfg(feature = "mlx")]
+    fn quantizing_takes_the_matrix_out_of_a_releasing_checkpoint() {
+        let device = Device::select("cpu").unwrap();
+        let matrix =
+            |cols: i64| Tensor::from_slice_f32(&vec![0.5; 8 * cols as usize]).view(&[8, cols]);
+        let names = ["q_proj", "k_proj", "narrow"];
+        let weights: HashMap<String, Tensor> = names
+            .into_iter()
+            .zip([64, 128, 48])
+            .map(|(name, cols)| (format!("layer.{name}.weight"), matrix(cols)))
+            .collect();
+        let has = |map: &RefCell<HashMap<String, Tensor>>, name: &str| {
+            map.borrow().contains_key(&format!("layer.{name}.weight"))
+        };
+
+        // A shared checkpoint keeps everything.
+        let loader =
+            WeightLoader::from_checkpoint(Checkpoint::Shared(&weights), device, Precision::Int8)
+                .unwrap();
+        loader.linear("layer.q_proj.weight").unwrap();
+        assert_eq!(weights.len(), 3);
+
+        let weights = RefCell::new(weights);
+        let checkpoint = Checkpoint::Releasing(&weights);
+        let loader = WeightLoader::from_checkpoint(checkpoint, device, Precision::Int8).unwrap();
+        let linear = loader.linear("layer.q_proj.weight").unwrap();
+        assert!(matches!(linear.weight, LinearWeight::Quantized { .. }));
+        assert!(!has(&weights, "q_proj"));
+        // The layer works without the source.
+        let x = Tensor::from_slice_f32(&[1.0; 64]).view(&[1, 1, 64]);
+        assert!((linear.forward(&x).to_vec_f32()[0] - 32.0).abs() < 0.5);
+
+        // 48 columns stay dense and share the checkpoint's tensor: keep it.
+        loader.linear("layer.narrow.weight").unwrap();
+        assert!(has(&weights, "narrow"));
+        // Projection groups release each member they quantized.
+        loader.projections("layer", ["k_proj"]).unwrap();
+        assert!(!has(&weights, "k_proj"));
+
+        // Without INT8 nothing is quantized, so nothing leaves.
+        let loader = WeightLoader::from_checkpoint(checkpoint, device, Precision::Bf16).unwrap();
+        loader.linear("layer.narrow.weight").unwrap();
+        assert!(has(&weights, "narrow"));
     }
 
     #[test]

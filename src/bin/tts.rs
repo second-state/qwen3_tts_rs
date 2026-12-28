@@ -20,7 +20,8 @@ struct Args {
     /// Compute device (auto, cpu, cuda, cuda:N or metal, depending on backend).
     #[arg(long, default_value = "auto")]
     device: String,
-    /// Decoder precision. INT8 quantizes linear weights on libtorch CPU only.
+    /// Decoder precision. `auto` is BF16 on the MLX GPU and FP32 elsewhere.
+    /// INT8 quantizes linear weights (libtorch CPU or MLX GPU).
     #[arg(long, value_enum, default_value_t)]
     precision: Precision,
     model_path: PathBuf,
@@ -106,7 +107,7 @@ fn main() -> anyhow::Result<()> {
         narration.plan_with_reader(prosody, &text, &language, &instruction, false, reader)?;
 
     let device = Device::select(&device)?;
-    println!("Device: {device}, precision: {precision}");
+    println!("Device: {device}, precision: {}", precision.resolve(device));
 
     println!("Loading model from: {}", model_path.display());
 
@@ -279,10 +280,15 @@ mod tests {
     }
 
     #[test]
-    fn precision_defaults_to_fp32_and_rejects_unknown_values() {
+    fn precision_defaults_to_auto_and_rejects_unknown_values() {
         let args = Args::try_parse_from(["tts", "model"]).unwrap();
-        assert_eq!(args.precision, Precision::Fp32);
-        for precision in [Precision::Fp16, Precision::Bf16, Precision::Int8] {
+        assert_eq!(args.precision, Precision::Auto);
+        for precision in [
+            Precision::Fp32,
+            Precision::Fp16,
+            Precision::Bf16,
+            Precision::Int8,
+        ] {
             let args =
                 Args::try_parse_from(["tts", "model", "--precision", &precision.to_string()])
                     .unwrap();

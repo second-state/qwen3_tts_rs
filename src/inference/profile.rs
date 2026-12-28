@@ -57,6 +57,12 @@ pub(super) trait Trace {
     fn on_frame(&mut self, _frames: &[Tensor]) -> bool {
         true
     }
+
+    /// Whether generation may run ahead of the EOS check. The profiler says
+    /// no, because it times each stage by waiting for it.
+    fn runs_ahead(&self) -> bool {
+        true
+    }
 }
 
 impl Trace for () {}
@@ -113,6 +119,10 @@ impl Profiler {
 }
 
 impl Trace for Profiler {
+    fn runs_ahead(&self) -> bool {
+        false
+    }
+
     fn mark(&mut self, stage: Stage, outputs: &[&Tensor]) {
         // CPU work and host reads already block. Fence device-resident outputs
         // so their computation isn't charged to the next readback.

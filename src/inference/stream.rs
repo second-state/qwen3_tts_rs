@@ -102,7 +102,14 @@ impl TTSInference {
                 "No codec frames to stream".into(),
             ));
         }
-        Ok(!sink.cancelled && sink.flush(&frames))
+        let complete = !sink.cancelled && sink.flush(&frames);
+        // The last batch started context for a batch that never comes, and
+        // Metal returns buffers just after a result is read. The audio is
+        // already with the caller; wait so that memory after the call is
+        // the same every time.
+        #[cfg(feature = "mlx")]
+        crate::backend::mlx::stream::synchronize();
+        Ok(complete)
     }
 }
 

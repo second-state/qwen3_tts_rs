@@ -10,6 +10,7 @@ pub mod array;
 pub(crate) mod error;
 pub mod ffi;
 pub mod io;
+pub mod kernel;
 pub mod ops;
 pub mod signal;
 pub mod stream;

@@ -86,8 +86,118 @@ pub fn default_stream() -> ffi::mlx_stream {
         .ptr
 }
 
+/// Return the buffers MLX keeps for reuse to the system. MLX holds on to
+/// freed memory, so what loading a model allocated and released, such as the
+/// source of a converted weight, otherwise stays in the process for good.
+pub fn clear_cache() {
+    error::install();
+    check(unsafe { ffi::mlx_clear_cache() });
+}
+
+/// Limit how many bytes of freed buffers MLX keeps for reuse. Returns the
+/// previous limit.
+pub fn set_cache_limit(bytes: usize) -> usize {
+    error::install();
+    let mut previous = 0usize;
+    check(unsafe { ffi::mlx_set_cache_limit(&mut previous, bytes) });
+    previous
+}
+
+/// Sets how much memory live arrays may hold before graph evaluation waits
+/// for running work to finish. Returns the previous limit.
+///
+/// MLX schedules a graph much faster than the GPU computes it and allocates
+/// every result when it schedules, so a large graph holds all of its
+/// intermediates at once. Above this limit it stops scheduling until running
+/// work completes and releases its inputs. It also frees cached buffers
+/// before allocating past the limit. Nothing fails when the limit is
+/// exceeded.
+pub fn set_memory_limit(bytes: usize) -> usize {
+    let mut previous = 0usize;
+    check(unsafe { ffi::mlx_set_memory_limit(&mut previous, bytes) });
+    previous
+}
+
+/// The limit set by [`set_memory_limit`].
+pub fn memory_limit() -> usize {
+    let mut limit = 0usize;
+    check(unsafe { ffi::mlx_get_memory_limit(&mut limit) });
+    limit
+}
+
+/// Memory held by live arrays.
+pub fn active_memory() -> usize {
+    let mut active = 0usize;
+    check(unsafe { ffi::mlx_get_active_memory(&mut active) });
+    active
+}
+
+/// Bounds the memory a computation adds for as long as the value lives: the
+/// memory limit is what live arrays hold now plus `bytes`. Dropping it puts
+/// the previous limit back.
+pub struct WorkingMemoryLimit {
+    previous: usize,
+}
+
+impl WorkingMemoryLimit {
+    /// Start limiting working memory to `bytes` above the present use.
+    pub fn new(bytes: usize) -> Self {
+        Self {
+            previous: set_memory_limit(active_memory() + bytes),
+        }
+    }
+}
+
+impl Drop for WorkingMemoryLimit {
+    fn drop(&mut self) {
+        set_memory_limit(self.previous);
+    }
+}
+
 /// Synchronize the default stream (wait for all pending operations).
 pub fn synchronize() {
     let stream = default_stream();
     check(unsafe { ffi::mlx_synchronize(stream) });
+}
+
+/// MLX's own account of its memory, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryUse {
+    /// Held by live arrays.
+    pub active: usize,
+    /// Freed buffers kept for reuse.
+    pub cache: usize,
+    /// Highest `active` since the last call to [`memory_use`].
+    pub peak: usize,
+}
+
+/// Read MLX's memory counters and restart the peak measurement.
+pub fn memory_use() -> MemoryUse {
+    error::install();
+    let (mut active, mut cache, mut peak) = (0usize, 0usize, 0usize);
+    check(unsafe { ffi::mlx_get_active_memory(&mut active) });
+    check(unsafe { ffi::mlx_get_cache_memory(&mut cache) });
+    check(unsafe { ffi::mlx_get_peak_memory(&mut peak) });
+    check(unsafe { ffi::mlx_reset_peak_memory() });
+    MemoryUse {
+        active,
+        cache,
+        peak,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn working_memory_limit_lasts_as_long_as_its_guard() {
+        crate::tensor::Device::select("cpu").unwrap();
+        let before = memory_limit();
+        {
+            let _limit = WorkingMemoryLimit::new(64 << 20);
+            assert_eq!(memory_limit(), active_memory() + (64 << 20));
+        }
+        assert_eq!(memory_limit(), before);
+    }
 }

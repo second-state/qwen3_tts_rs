@@ -30,7 +30,8 @@ struct Args {
     /// Compute device (auto, cpu, cuda, cuda:N or metal, depending on backend).
     #[arg(long, default_value = "auto")]
     device: String,
-    /// Decoder precision. INT8 quantizes linear weights on libtorch CPU only.
+    /// Decoder precision. `auto` is BF16 on the MLX GPU and FP32 elsewhere.
+    /// INT8 quantizes linear weights (libtorch CPU or MLX GPU).
     #[arg(long, value_enum, default_value_t)]
     precision: Precision,
     model_path: String,
@@ -65,7 +66,10 @@ fn main() -> anyhow::Result<()> {
     println!();
 
     let device = Device::select(&args.device)?;
-    println!("Device: {device}, precision: {}", args.precision);
+    println!(
+        "Device: {device}, precision: {}",
+        args.precision.resolve(device)
+    );
 
     // Step 1: Load model
     println!("Loading model from: {}", model_path);

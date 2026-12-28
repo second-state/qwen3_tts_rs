@@ -28,7 +28,8 @@ struct Args {
     /// Compute device (auto, cpu, cuda, cuda:N or metal, depending on backend).
     #[arg(long, default_value = "auto")]
     device: String,
-    /// Decoder precision. INT8 quantizes linear weights on libtorch CPU only.
+    /// Decoder precision. `auto` is BF16 on the MLX GPU and FP32 elsewhere.
+    /// INT8 quantizes linear weights (libtorch CPU or MLX GPU).
     #[arg(long, value_enum, default_value_t)]
     precision: Precision,
     /// Path to the model directory
@@ -57,7 +58,10 @@ async fn main() -> anyhow::Result<()> {
     let model_path = Path::new(&args.model_path);
 
     let device = Device::select(&args.device)?;
-    tracing::info!("Device: {device}, precision: {}", args.precision);
+    tracing::info!(
+        "Device: {device}, precision: {}",
+        args.precision.resolve(device)
+    );
 
     // Load main inference model
     tracing::info!("Loading TTS model from: {}", model_path.display());

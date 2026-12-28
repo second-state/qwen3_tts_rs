@@ -458,6 +458,64 @@ pub fn tril(a: &MlxArray, k: i32) -> MlxArray {
 // Top-k and sorting
 // ---------------------------------------------------------------------------
 
+fn optional_int(value: i32) -> ffi::mlx_optional_int {
+    ffi::mlx_optional_int {
+        value,
+        has_value: true,
+    }
+}
+
+/// Affine quantization of a weight matrix in groups along its last axis.
+/// Returns the packed weights, the scales and the biases.
+pub fn quantize(w: &MlxArray, group_size: i32, bits: i32) -> (MlxArray, MlxArray, MlxArray) {
+    let mut parts = unsafe { ffi::mlx_vector_array_new() };
+    check(unsafe {
+        ffi::mlx_quantize(
+            &mut parts,
+            w.ptr,
+            optional_int(group_size),
+            optional_int(bits),
+            c"affine".as_ptr(),
+            default_stream(),
+        )
+    });
+    let part = |index| {
+        let mut array = MlxArray::empty();
+        check(unsafe { ffi::mlx_vector_array_get(&mut array.ptr, parts, index) });
+        array
+    };
+    let result = (part(0), part(1), part(2));
+    unsafe { ffi::mlx_vector_array_free(parts) };
+    result
+}
+
+/// `x @ dequantize(w).T` without materializing the dequantized weights.
+pub fn quantized_matmul(
+    x: &MlxArray,
+    w: &MlxArray,
+    scales: &MlxArray,
+    biases: &MlxArray,
+    group_size: i32,
+    bits: i32,
+) -> MlxArray {
+    let mut res = MlxArray::empty();
+    check(unsafe {
+        ffi::mlx_quantized_matmul(
+            &mut res.ptr,
+            x.ptr,
+            w.ptr,
+            scales.ptr,
+            biases.ptr,
+            true,
+            optional_int(group_size),
+            optional_int(bits),
+            c"affine".as_ptr(),
+            default_stream(),
+        )
+    });
+    res
+}
+
 pub fn topk(a: &MlxArray, k: i32, axis: i32) -> MlxArray {
     let mut res = MlxArray::empty();
     check(unsafe { ffi::mlx_topk_axis(&mut res.ptr, a.ptr, k, axis, default_stream()) });
@@ -591,24 +649,14 @@ pub fn fast_rope(
     x: &MlxArray,
     dims: i32,
     traditional: bool,
-    base: Option<&MlxArray>,
+    base: Option<f32>,
     scale: f32,
     offset: i32,
 ) -> MlxArray {
     let mut res = MlxArray::empty();
-    let opt_base = match base {
-        Some(_b) => {
-            // Extract scalar float from the base array
-            let val = _b.item_f32();
-            ffi::mlx_optional_float {
-                value: val,
-                has_value: true,
-            }
-        }
-        None => ffi::mlx_optional_float {
-            value: 0.0,
-            has_value: false,
-        },
+    let opt_base = ffi::mlx_optional_float {
+        value: base.unwrap_or(0.0),
+        has_value: base.is_some(),
     };
     let freqs_ptr: ffi::mlx_array = std::ptr::null_mut(); // no custom freqs
     check(unsafe {

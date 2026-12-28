@@ -18,7 +18,8 @@ struct Args {
     /// Compute device (auto, cpu, cuda, cuda:N or metal, depending on backend).
     #[arg(long, default_value = "auto")]
     device: String,
-    /// Decoder precision. INT8 quantizes linear weights on libtorch CPU only.
+    /// Decoder precision. `auto` is BF16 on the MLX GPU and FP32 elsewhere.
+    /// INT8 quantizes linear weights (libtorch CPU or MLX GPU).
     #[arg(long, value_enum, default_value_t)]
     precision: Precision,
     /// CustomVoice directory with a speech_tokenizer.
@@ -183,7 +184,7 @@ struct Measurement {
 }
 
 fn load_model(args: &Args, device: Device, precision: Precision) -> anyhow::Result<TTSInference> {
-    println!("Device: {device}, precision: {precision}");
+    println!("Device: {device}, precision: {}", precision.resolve(device));
     let start = Instant::now();
     let model = TTSInference::new_with_precision(&args.model_path, device, precision)?;
     anyhow::ensure!(

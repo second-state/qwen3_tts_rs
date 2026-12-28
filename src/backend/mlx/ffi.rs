@@ -41,6 +41,15 @@ pub type mlx_vector_array = *mut c_void;
 /// Opaque vector of ints handle.
 pub type mlx_vector_int = *mut c_void;
 
+/// Opaque vector of strings handle.
+pub type mlx_vector_string = *mut c_void;
+
+/// Opaque custom Metal kernel handle.
+pub type mlx_fast_metal_kernel = *mut c_void;
+
+/// Opaque custom Metal kernel configuration handle.
+pub type mlx_fast_metal_kernel_config = *mut c_void;
+
 /// Opaque MLX string handle.
 pub type mlx_string = *mut c_void;
 
@@ -77,6 +86,16 @@ pub enum mlx_dtype {
 pub enum mlx_device_type {
     MLX_CPU = 0,
     MLX_GPU = 1,
+}
+
+/// Optional int value (matches mlx_optional_int_ struct).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct mlx_optional_int {
+    /// The int value.
+    pub value: c_int,
+    /// Whether the value is present.
+    pub has_value: bool,
 }
 
 /// Optional float value (matches mlx_optional_float_ struct).
@@ -255,6 +274,28 @@ extern "C" {
         a: mlx_array,
         start_axis: c_int,
         end_axis: c_int,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn mlx_quantize(
+        res: *mut mlx_vector_array,
+        w: mlx_array,
+        group_size: mlx_optional_int,
+        bits: mlx_optional_int,
+        mode: *const c_char,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn mlx_quantized_matmul(
+        res: *mut mlx_array,
+        x: mlx_array,
+        w: mlx_array,
+        scales: mlx_array,
+        biases: mlx_array,
+        transpose: bool,
+        group_size: mlx_optional_int,
+        bits: mlx_optional_int,
+        mode: *const c_char,
         s: mlx_stream,
     ) -> c_int;
 
@@ -667,7 +708,70 @@ extern "C" {
     // Memory management
     // -----------------------------------------------------------------------
 
-    pub fn mlx_get_active_memory() -> usize;
-    pub fn mlx_get_peak_memory() -> usize;
+    pub fn mlx_get_active_memory(res: *mut usize) -> c_int;
+    pub fn mlx_get_peak_memory(res: *mut usize) -> c_int;
+    pub fn mlx_get_cache_memory(res: *mut usize) -> c_int;
+    pub fn mlx_reset_peak_memory() -> c_int;
     pub fn mlx_clear_cache() -> c_int;
+    pub fn mlx_set_cache_limit(res: *mut usize, limit: usize) -> c_int;
+    pub fn mlx_set_wired_limit(res: *mut usize, limit: usize) -> c_int;
+    pub fn mlx_get_memory_limit(res: *mut usize) -> c_int;
+    pub fn mlx_set_memory_limit(res: *mut usize, limit: usize) -> c_int;
+
+    // -----------------------------------------------------------------------
+    // Custom Metal kernels (fast.h) and string vectors (vector.h)
+    // -----------------------------------------------------------------------
+
+    pub fn mlx_vector_string_new_data(data: *const *const c_char, size: usize)
+        -> mlx_vector_string;
+    pub fn mlx_vector_string_free(vec: mlx_vector_string) -> c_int;
+
+    pub fn mlx_fast_metal_kernel_config_new() -> mlx_fast_metal_kernel_config;
+    pub fn mlx_fast_metal_kernel_config_free(cls: mlx_fast_metal_kernel_config);
+    pub fn mlx_fast_metal_kernel_config_add_output_arg(
+        cls: mlx_fast_metal_kernel_config,
+        shape: *const c_int,
+        size: usize,
+        dtype: mlx_dtype,
+    ) -> c_int;
+    pub fn mlx_fast_metal_kernel_config_set_grid(
+        cls: mlx_fast_metal_kernel_config,
+        grid1: c_int,
+        grid2: c_int,
+        grid3: c_int,
+    ) -> c_int;
+    pub fn mlx_fast_metal_kernel_config_set_thread_group(
+        cls: mlx_fast_metal_kernel_config,
+        thread1: c_int,
+        thread2: c_int,
+        thread3: c_int,
+    ) -> c_int;
+    pub fn mlx_fast_metal_kernel_config_add_template_arg_dtype(
+        cls: mlx_fast_metal_kernel_config,
+        name: *const c_char,
+        dtype: mlx_dtype,
+    ) -> c_int;
+    pub fn mlx_fast_metal_kernel_new(
+        name: *const c_char,
+        input_names: mlx_vector_string,
+        output_names: mlx_vector_string,
+        source: *const c_char,
+        header: *const c_char,
+        ensure_row_contiguous: bool,
+        atomic_outputs: bool,
+    ) -> mlx_fast_metal_kernel;
+    pub fn mlx_fast_metal_kernel_free(cls: mlx_fast_metal_kernel);
+    pub fn mlx_fast_metal_kernel_apply(
+        outputs: *mut mlx_vector_array,
+        cls: mlx_fast_metal_kernel,
+        inputs: mlx_vector_array,
+        config: mlx_fast_metal_kernel_config,
+        stream: mlx_stream,
+    ) -> c_int;
+
+    // -----------------------------------------------------------------------
+    // Transforms (transforms.h)
+    // -----------------------------------------------------------------------
+
+    pub fn mlx_async_eval(outputs: mlx_vector_array) -> c_int;
 }
