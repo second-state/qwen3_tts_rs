@@ -1109,12 +1109,14 @@ source .venv/bin/activate
 pip install huggingface_hub transformers
 
 hf download Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice --local-dir models/Qwen3-TTS-12Hz-0.6B-CustomVoice
+# For the voices of voices/ and for voice cloning (the model of the deployment):
+hf download Qwen/Qwen3-TTS-12Hz-1.7B-Base --local-dir models/Qwen3-TTS-12Hz-1.7B-Base
 # For expressive preset speech:
 hf download Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice --local-dir models/Qwen3-TTS-12Hz-1.7B-CustomVoice
 
 python3 -c "
 from transformers import AutoTokenizer
-for model in ['Qwen3-TTS-12Hz-0.6B-CustomVoice', 'Qwen3-TTS-12Hz-0.6B-Base', 'Qwen3-TTS-12Hz-1.7B-CustomVoice']:
+for model in ['Qwen3-TTS-12Hz-0.6B-CustomVoice', 'Qwen3-TTS-12Hz-0.6B-Base', 'Qwen3-TTS-12Hz-1.7B-Base', 'Qwen3-TTS-12Hz-1.7B-CustomVoice']:
     path = f'models/{model}'
     try:
         tok = AutoTokenizer.from_pretrained(path, trust_remote_code=True)
@@ -1172,22 +1174,59 @@ another Apple Silicon Mac as a whole.
 
 ### Create the folder
 
-You need Xcode (for the Metal compiler), CMake, Rust, and a downloaded model
-with its `tokenizer.json` (see
-[Download models and generate tokenizer](#download-models-and-generate-tokenizer)).
+The deployment uses the **`Qwen3-TTS-12Hz-1.7B-Base`** model and the eight
+default voices of [`voices/`](voices/). A Base model has no built-in voices:
+each voice ID is a reference recording with its transcript, which the model
+continues. `deploy/create.sh` copies all eight into the folder, and the
+server offers them by name.
+
+| Voice ID | Speaks | Recording |
+|----------|--------|-----------|
+| `vivian` | English and Mandarin, female | One per language |
+| `serena` | English and Mandarin, female. The voice for OpenAI names without a match | One per language |
+| `ryan` | English and Mandarin, male | One per language |
+| `aiden` | English and Mandarin, male | One per language |
+| `yating` | Mandarin with a Taiwanese accent, female | One |
+| `chiahao` | Mandarin with a Taiwanese accent, male | One |
+| `kaman` | Cantonese, female | One |
+| `chunkit` | Cantonese, male | One |
+
+You need an Apple Silicon Mac with Xcode (for the Metal compiler), CMake,
+Rust and Python 3. The model is a 4.2 GB download.
 
 ```bash
+# 1. The source, with the MLX submodule
 git clone --recursive https://github.com/second-state/qwen3_tts_rs.git
 cd qwen3_tts_rs
-# download models/Qwen3-TTS-12Hz-1.7B-Base and generate its tokenizer.json, then:
+
+# 2. The 1.7B Base model and its tokenizer.json
+python3 -m venv .venv
+source .venv/bin/activate
+pip install huggingface_hub transformers
+hf download Qwen/Qwen3-TTS-12Hz-1.7B-Base --local-dir models/Qwen3-TTS-12Hz-1.7B-Base
+python3 -c "
+from transformers import AutoTokenizer
+path = 'models/Qwen3-TTS-12Hz-1.7B-Base'
+AutoTokenizer.from_pretrained(path, trust_remote_code=True).backend_tokenizer.save(path + '/tokenizer.json')
+"
+
+# 3. Build the server and assemble the folder: binaries, the model, the eight voices
 deploy/create.sh ~/tts-server --port 8002
 ```
 
-That serves the 1.7B Base model with the eight voices of [`voices/`](voices/):
-`vivian`, `serena`, `ryan` and `aiden` for English and Mandarin, `yating` and
-`chiahao` for Mandarin with a Taiwanese accent, `kaman` and `chunkit` for
-Cantonese. To serve another model, name
-its directory after the destination:
+The script ends by listing what the folder serves:
+
+```
+Deployment ready: /Users/you/tts-server
+  Start : /Users/you/tts-server/start.sh
+  Stop  : /Users/you/tts-server/stop.sh
+  Status: /Users/you/tts-server/status.sh
+  URL   : http://127.0.0.1:8002/v1 (no API key)
+  Model : Qwen3-TTS-12Hz-1.7B-Base, precision int8
+  Voices: aiden chiahao chunkit kaman ryan serena vivian yating (in /Users/you/tts-server/voices)
+```
+
+To serve another model instead, name its directory after the destination:
 
 ```bash
 deploy/create.sh ~/tts-server models/Qwen3-TTS-12Hz-1.7B-CustomVoice --port 8002
