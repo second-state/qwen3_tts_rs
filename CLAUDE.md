@@ -154,6 +154,8 @@ On MLX the vocoder layers keep their data channels-last behind a transposed view
 
 Audio I/O and processing utilities. WAV file reading/writing (via `hound`), resampling (via `rubato`), base64 decoding, URL detection, peak normalization, and `AudioInput` parsing.
 
+`src/audio/decode.rs` provides `decode_audio(bytes)`: mono samples and sample rate of a recording in any format a client sends. WAV goes through `hound` as before; MP3, FLAC, Ogg Vorbis, AAC in MP4/M4A, WebM, AIFF through `symphonia`; Opus (which `symphonia` finds in Ogg and WebM but cannot decode) through libopus (`audiopus`). The format is recognized from the content. Used for a request's `ref_audio`.
+
 `src/audio/analysis.rs` provides `SpeechMetrics`: timing, level and approximate pitch measured on mono 24 kHz samples. Used for `prosody_reference` and the quality example.
 
 ### `src/audio_encoder.rs`
@@ -171,8 +173,8 @@ ECAPA-TDNN speaker encoder that extracts x-vector speaker embeddings from refere
 | File | Description |
 |------|-------------|
 | `mod.rs` | Module declaration. |
-| `types.rs` | Request/response types: `SpeechRequest`, `SseAudioDelta`, `SseAudioDone`, `ApiError`, `HealthResponse`, `ModelsResponse`, `VoicesResponse`. Maps OpenAI voice names (alloy→serena, echo→ryan, etc.) to Qwen3 speakers (`map_voice`); `voice_choices()` lists the stand-ins a voices folder may offer instead. |
-| `routes.rs` | Axum route handlers. `POST /v1/audio/speech` dispatches to `speech_full` (returns complete audio in any format) or `speech_stream` (SSE with base64 PCM chunks; `stream_frames` sends PCM every N codec frames). `GET /v1/voices` lists reference voices and presets. Voice cloning always uses ICL mode, from an `audio_sample` in the request or from a reference voice of the `--voices` folder named in `voice` (`Models::load_voices`, `named_voice`). Without a `language` in the request a reference voice uses its own, else the language of each chunk (`detect_language`), and `named_voice` continues the voice's recording in that language. A reference is stored encoded as `ReferenceVoice` (speaker embedding as `Vec<f32>` for thread safety, codec frames, transcript): a named voice when it is first used, a request's sample in a cache of the last eight (`request_voice`). `zero_speaker_embedding()` supplies the stand-in embedding for models without a speaker encoder. Rejects unknown voices and languages and empty reference audio with HTTP 400 (`unknown_voice`). `lock_models()` and `task_error()` keep the server usable after a request panics. Logs one info line per request and one on completion. |
+| `types.rs` | Request/response types: `SpeechRequest`, `SseAudioDelta`, `SseAudioDone`, `ApiError`, `HealthResponse`, `ModelsResponse`, `VoicesResponse`. Maps OpenAI voice names (alloy→serena, echo→ryan, etc.) to Qwen3 speakers (`map_voice`); `voice_choices()` lists the stand-ins a voices folder may offer instead; `OPENAI_VOICES` is the list of OpenAI's 13 names. `voice` deserializes from a name or from OpenAI's object form `{"id": ...}`. `SpeechRequest::reference()` returns the request's reference recording as `ReferenceInput`, whichever fields carried it (`ref_audio`/`ref_text`, `reference_audio`/`reference_text`, `references: [{audio, text}]`, `audio_sample`/`audio_sample_text`), and rejects more than one. |
+| `routes.rs` | Axum route handlers. `POST /v1/audio/speech` dispatches to `speech_full` (returns complete audio in any format) or `speech_stream` (SSE with base64 PCM chunks; `stream_frames` sends PCM every N codec frames). `GET /v1/voices` lists reference voices and presets. A cloned voice comes from a recording in the request (`ref_audio`, see "Reference audio in a request" below) or from a reference voice of the `--voices` folder named in `voice` (`Models::load_voices`, `named_voice`). It uses ICL mode when the recording has a transcript, and x-vector mode (speaker embedding only, Base models) when a request brings a recording without one. `decode_reference` turns the request field into samples: base64 bare or as a `data:` URL (`decode_base64`), any format of `audio/decode.rs`, 1 to 60 seconds, brought to a peak of 0.89. `instructions` with a voice that cannot follow them is dropped with a warning; with `ref_audio` or with `expressive` it stays an error. Without a `language` in the request a reference voice uses its own, else the language of each chunk (`detect_language`), and `named_voice` continues the voice's recording in that language. A reference is stored encoded as `ReferenceVoice` (speaker embedding as `Vec<f32>` for thread safety, codec frames, transcript): a named voice when it is first used, a request's recording in a cache of the last eight (`request_voice`). `zero_speaker_embedding()` supplies the stand-in embedding for models without a speaker encoder. Rejects unknown voices and languages and empty reference audio with HTTP 400 (`unknown_voice`). `lock_models()` and `task_error()` keep the server usable after a request panics. Logs one info line per request and one on completion. |
 | `encode.rs` | Audio encoding for multiple output formats. `encode_audio()` dispatches to format-specific encoders: WAV (via `write_wav_bytes`), raw PCM (16-bit LE), MP3 (128 kbps CBR, resampled to 44.1 kHz), FLAC (lossless 16-bit), OGG Opus (resampled to 48 kHz, 20ms frames, RFC 7845 headers). |
 | `chunking.rs` | Text chunking. `chunk_text_streaming()` splits aggressively at clause boundaries (≤60 chars) for first chunk, then sentence boundaries for rest. `chunk_text()` convenience wrapper uses uniform sentence-level splitting for non-streaming paths (CLI and API full responses). |
 | `prosody.rs` | `Prosody` options shared by the `tts` CLI and the API: `expressive` (a delivery instruction per sentence, 1.7B CustomVoice only) and `max_pause_ms` (shortens long pauses). Turns text into `Utterance { text, instruction }` items. |
@@ -212,13 +214,14 @@ All three binaries accept `--device` and `--precision`.
 
 ### `tests/` — Opt-in Integration Tests
 
-All are `#[ignore]` and need `models/Qwen3-TTS-12Hz-1.7B-CustomVoice`. Run with `cargo test --release --test <name> -- --ignored`.
+All are `#[ignore]` and need model weights: `models/Qwen3-TTS-12Hz-1.7B-CustomVoice`, except `api_e2e.rs`, which takes any model. Run with `cargo test --release --test <name> -- --ignored`.
 
 | File | Description |
 |------|-------------|
 | `expressive.rs` | End-to-end preset speech through the API handler (WAV and stream) on CPU. tch backend only. `QWEN3_TTS_TEST_PRECISION` selects `fp16`, `bf16` or `int8`. |
 | `incremental.rs` | Time to first audio and greedy waveform parity for frame streaming on CPU. tch backend only. |
 | `profile.rs` | Checks that profiling preserves greedy audio and counts actual steps. `QWEN3_TTS_TEST_DEVICE` selects `cuda:0` or `metal`. |
+| `api_e2e.rs` | Starts the `api_server` binary on a free port and sends it about 90 requests over HTTP: plain OpenAI requests (every OpenAI voice name, the object form of `voice`, every response format, `instructions`, speed, streaming, each voice the server lists) and requests with a reference recording in every accepted form (formats, field names, with and without a transcript, the errors). Both backends, any model: `QWEN3_TTS_E2E_MODEL` (default `models/Qwen3-TTS-12Hz-1.7B-Base`), `QWEN3_TTS_E2E_VOICES`, `QWEN3_TTS_TEST_DEVICE`, `QWEN3_TTS_TEST_PRECISION`. Every case is reported and the test fails at the end. `tests/data/reference.m4a` and `.webm` are `voices/serena.en.wav` in those formats. |
 
 ### `skills/`
 
@@ -228,16 +231,37 @@ Agent skill packaging (`SKILL.md`, `install.md`, `bootstrap.sh`) for using the r
 
 ## Voice Cloning: ICL Architecture
 
-The API server always clones with **ICL (In-Context Learning)** mode:
+The API server clones with **ICL (In-Context Learning)** mode whenever it has the transcript of the recording:
 
 1. The **audio encoder** (`speech_tokenizer/model.safetensors`) encodes reference audio into codec tokens
 2. The reference text transcript is tokenized alongside the codec tokens
 3. The transformer generates target speech conditioned on both the reference audio and text
-4. `audio_sample_text` (reference transcript) is **required** for all API voice cloning requests
+4. A request that brings a recording without a transcript (`ref_audio` alone, or `x_vector_only_mode`) uses the speaker embedding only (`generate_with_xvector`). That needs the speaker encoder, so a Base model; other models answer HTTP 400 and ask for `ref_text`
 
 When the speaker encoder is available (Base models), it extracts an x-vector embedding from the reference audio. When absent (CustomVoice models), the API server uses a **zero embedding** as a fallback. This allows API voice cloning to work with any model that has an audio encoder.
 
 **The zero embedding must have the Talker hidden size** (`talker_config.hidden_size`: 1024 for 0.6B, 2048 for 1.7B), because the Talker concatenates it with its codec embeddings. Do not size it from `speaker_encoder_config.enc_dim`: CustomVoice configs have no `speaker_encoder_config` section, so that field is only a 1024 default and is wrong for 1.7B. `generate_with_icl()` and `generate_with_xvector()` reject an embedding of any other length with an error.
+
+### Reference audio in a request
+
+The field names follow what clients already know. A survey of about fifty APIs, cloud services and open-source servers (December 2026), found no service that is both OpenAI-shaped and standard here: OpenAI itself takes no audio in a speech request (a voice is created first and named as `voice: {"id": ...}`), and so do ElevenLabs, Cartesia, Google, Azure, Amazon and most others. Among those that take the recording in the request, three spellings recur, and the server accepts all of them:
+
+| Fields | Used by |
+|--------|---------|
+| `ref_audio`, `ref_text`, `x_vector_only_mode` | The Qwen3-TTS Python API, vLLM-Omni, SGLang-Omni, mlx-audio, Boson; Mistral (`ref_audio` only). The documented form here |
+| `references: [{"audio", "text"}]` | Fish Audio, SiliconFlow, Novita. One entry here |
+| `reference_audio`, `reference_text` | Hosted Qwen3-TTS and Chatterbox on Replicate |
+| `audio_sample`, `audio_sample_text` | This server up to release 0.3.0. `audio_sample` is also OpenAI's name for the file in its voice creation call |
+
+Decisions that came out of it:
+
+- **Base64 in the JSON body, bare or as a `data:` URL.** Both are common. Many services also take an http(s) URL; this server refuses one with a message, because fetching a client's URL from a server without authentication is a way into the network it sits in, and it would add an HTTP client and TLS.
+- **The transcript is optional.** Most services do not ask for one (they transcribe internally or use an embedding). Here the recording alone gives x-vector mode, measured at similarity 0.71 against 0.88 to 0.93 with the transcript, and no accent or Cantonese. The docs say to send it.
+- **Any common format, 1 to 60 seconds, up to 32 MB a request.** Services accept WAV and MP3 everywhere and cap at 30 or 60 seconds. axum's default body limit of 2 MB refused an 11 second 48 kHz stereo WAV (4 MB as base64) with HTTP 413; `--max-request-mb` sets the limit.
+- **The level is normalized** to a peak of 0.89 (`REFERENCE_PEAK`), the level of the shipped voices. The model continues a recording at its level: a recording at a tenth of full scale gave quiet speech with similarity 0.72, and 0.89 after normalization. Recordings of the `--voices` folder are not touched.
+- **Not built:** fetching URLs, multipart upload, and a stored-voice endpoint (`POST /v1/audio/voices`, as OpenAI and vLLM-Omni have). The `--voices` folder is the stored form.
+
+**OpenAI compatibility is tested with the OpenAI SDK, not only with JSON written by hand.** What that found: `voice` as an object was rejected (HTTP 422); the seven voice names OpenAI added after the first six (`ash`, `ballad`, `coral`, `sage`, `verse`, `marin`, `cedar`) were unknown voices; `instructions`, which OpenAI clients send with any voice, was an error with every voice of a Base model; and the Python SDK refuses an empty API key, which the docs recommended. Known differences that remain: the default `response_format` is `wav` (OpenAI: `mp3`), `aac` is not offered, and `stream_format` is ignored.
 
 **The `voice_clone` CLI differs from the API.** It always loads the speaker encoder and fails without one, so it needs a Base model. It uses ICL mode when a reference transcript is given and x-vector-only mode otherwise.
 
@@ -263,7 +287,7 @@ The vocoder is causal, and speech that continues a recording must be decoded wit
 
 ### Reference voices
 
-A reference is encoded once: speaker embedding, codec frames, and the vocoder state above. The API keeps the encoded form of a named voice of the `--voices` folder for the life of the process (encoded at first use, so startup stays fast and an unused voice costs nothing) and of the last eight `audio_sample` recordings, keyed by a hash of sample and transcript. After the first request a reference voice costs the prompt pass over its frames and nothing else; see "Cloned speech" under "MLX Performance".
+A reference is encoded once: speaker embedding, codec frames, and the vocoder state above. The API keeps the encoded form of a named voice of the `--voices` folder for the life of the process (encoded at first use, so startup stays fast and an unused voice costs nothing) and of the last eight recordings that requests brought (`ref_audio`), keyed by a hash of recording and transcript. After the first request a reference voice costs the prompt pass over its frames and nothing else; see "Cloned speech" under "MLX Performance".
 
 ## Voices for a Base model
 
@@ -529,7 +553,7 @@ On a 5 s clip a reference of 6 / 15 / 23 s costs 7 / 13 / 20% over a preset on 1
 
 **What is in place**
 
-- **Encoded references are kept** (`ReferenceVoice` in `routes.rs`): named voices for the life of the process, the last eight `audio_sample` recordings by hash.
+- **Encoded references are kept** (`ReferenceVoice` in `routes.rs`): named voices for the life of the process, the last eight recordings from requests (`ref_audio`) by hash.
 - **The vocoder resumes after the reference** (`reference_state`, `VocoderStream::prime`): see "Decoding continues the reference". Only the generated frames are decoded.
 - **The audio encoder's convolutions run in segments under a memory limit** (`conv_stack_in_segments`, 75 positions, 384 MB). MLX scheduled the whole stack at once: 0.7 GB of working memory for a 5.6 s recording and 2.1 GB for 47 s. Now about 0.4 GB at any length, with identical codes; 1.5 ms slower for the 5.6 s recording and faster for longer ones.
 - **The prompt pass runs under a memory limit** when the prompt has more than 128 positions (`PROMPT_LIMIT_POSITIONS`, 352 MB): peak working memory 0.36 GB instead of up to 0.72 GB, time within 0.7%.
@@ -650,7 +674,7 @@ For the MLX backend add `--no-default-features --features mlx` to each command. 
 
 `cargo test --release` — no model weights required.
 
-Tests cover: core types (Language, Speaker, AudioInput), audio utilities (URL detection, base64 detection, normalization), configuration (defaults, serialization), tokenizer config, model params builder, Snake activation, vocoder config defaults, text chunking strategies, the `topk` ordering contract, the top-k threshold and sampling, host copies of strided tensors, the causal upsampling layer against its definition, voice and language lookup, the prompt prefix with and without a language, the language of a text by its script, loading a voices folder (recordings per language, default voice, preset precedence, OpenAI names), rejecting an unknown voice when the server has reference voices, Chinese text rewriting (Taiwan readings, Traditional to Simplified, and both tables), the audio encoder's convolution stack in segments against one pass, lock recovery after a panicking request, and (MLX only) error reporting, the working-memory limit guard, the 8-bit linear layer, releasing quantized matrices from the checkpoint, and reading text table rows from a safetensors file.
+Tests cover: core types (Language, Speaker, AudioInput), audio utilities (URL detection, base64 detection, normalization), configuration (defaults, serialization), tokenizer config, model params builder, Snake activation, vocoder config defaults, text chunking strategies, the `topk` ordering contract, the top-k threshold and sampling, host copies of strided tensors, the causal upsampling layer against its definition, voice and language lookup, the prompt prefix with and without a language, the language of a text by its script, loading a voices folder (recordings per language, default voice, preset precedence, OpenAI names), rejecting an unknown voice when the server has reference voices, Chinese text rewriting (Taiwan readings, Traditional to Simplified, and both tables), the audio encoder's convolution stack in segments against one pass, decoding WAV with any number of channels and rejecting what is not audio, a request's reference recording in each field spelling, base64 with and without padding or a `data:` URL, the length limits and level of a reference recording, `voice` as a name or an object, every response format decoding back to the audio that went in (FLAC and WAV sample for sample), lock recovery after a panicking request, and (MLX only) error reporting, the working-memory limit guard, the 8-bit linear layer, releasing quantized matrices from the checkpoint, and reading text table rows from a safetensors file.
 
 Run the unit tests under both backends. Tests that create tensors must call `Device::select("cpu")` first, because MLX has no device until one is selected.
 
@@ -684,6 +708,8 @@ The integration CI starts the API server once and runs 5 tests:
 5. **Voice clone (ICL), streaming PCM** — same with `stream: true`
 
 Voice clone requests use `curl -d @clone_request.json` (file-based payload) to avoid shell argument length limits with base64-encoded audio.
+
+`tests/api_e2e.rs` covers far more of the API than these five and runs locally on either backend: `cargo test --release --test api_e2e -- --ignored --nocapture`. Run it on a Base and a CustomVoice model after any change to the request types or the route handlers; a CustomVoice model takes the branches for presets and for cloning without a speaker encoder. It needs about a minute per model on the MLX GPU.
 
 ### 5. Platform Matrix
 
@@ -776,3 +802,13 @@ All three workflows are manual (`workflow_dispatch`). Nothing runs automatically
 35. **Let the model clean its own reference.** Noisy recordings make poor references (run-on clips), and good open recordings are rare. The model's continuation of a noisy clip is clean, keeps the voice and the language, and works as a reference as well as a studio recording once takes with an exact transcript are selected. The preset recordings of the regular voices and the Cantonese voices were both made this way.
 
 36. **Check a dataset's card, not its license tag.** The Cantonese studio corpus is tagged Apache-2.0 and its card says CC BY-NC-ND 4.0. The recordings were used for measurement and not shipped.
+
+37. **Name request fields after what clients already send.** The server had its own names for a reference recording (`audio_sample`, `audio_sample_text`). The Qwen3-TTS Python API, vLLM-Omni and several others use `ref_audio` and `ref_text`. Accepting the common spellings costs a few lines in one function (`SpeechRequest::reference`), and the old names keep working.
+
+38. **Test compatibility with the other side's client.** Requests written by hand passed while the OpenAI SDK's own shapes failed: `voice` as an object, the newer voice names, `instructions` with a voice that cannot follow it, an empty API key. An end-to-end test should send what the real client sends.
+
+39. **A header a lenient player accepts is not a valid header.** The FLAC responses stated the short last block as the stream's minimum block size (`flacenc` counts it; the format excludes it). ffmpeg played the files. A decoder that goes by the header (symphonia) took the stream for variable block size and rejected every frame. It was found only when the server's own output was fed back as a reference recording. Decode what you encode in a test, with a strict decoder.
+
+40. **Framework defaults are limits nobody chose.** axum refuses JSON bodies over 2 MB. A request with a reference recording passes that with eleven seconds of 48 kHz stereo. Check each default against the largest input the feature invites, and test with it.
+
+41. **A voice copy depends on the recording's level.** The model continues the recording as it is. A quiet one gave quiet output and a worse copy, with no error and correct words, so only a similarity score showed it. Normalize what clients send; do not assume it was prepared like the shipped voices.

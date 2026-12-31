@@ -50,6 +50,11 @@ struct Args {
     /// and a file `default` names the voice for OpenAI's voice names.
     #[arg(long)]
     voices: Option<std::path::PathBuf>,
+
+    /// Largest request body in megabytes. A request can carry a reference
+    /// recording, which is a few megabytes as base64.
+    #[arg(long, default_value_t = 32)]
+    max_request_mb: usize,
 }
 
 #[tokio::main]
@@ -58,7 +63,11 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"))
+                // The audio decoder logs a reference recording it cannot
+                // read as an error. That is the client's mistake, and the
+                // client gets it as HTTP 400.
+                .add_directive("symphonia_core=off".parse().expect("a log directive")),
         )
         .init();
 
@@ -140,6 +149,9 @@ async fn main() -> anyhow::Result<()> {
         .route("/v1/models", get(routes::list_models))
         .route("/v1/voices", get(routes::list_voices))
         .route("/v1/audio/speech", post(routes::speech))
+        .layer(axum::extract::DefaultBodyLimit::max(
+            args.max_request_mb << 20,
+        ))
         .layer(TraceLayer::new_for_http())
         .with_state(state);
 

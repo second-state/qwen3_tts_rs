@@ -27,6 +27,13 @@ pub struct Utterance {
     pub instruction: String,
 }
 
+/// Whether the presets of this model follow a style instruction. Only those
+/// of the 1.7B CustomVoice model do.
+pub(super) fn follows_instructions(config: &Qwen3TTSConfig) -> bool {
+    config.get_tts_model_type() == TTSModelType::CustomVoice
+        && config.tts_model_size.as_deref() == Some("1b7")
+}
+
 impl Prosody {
     /// Check all generated directions, including emphasis on a later chunk.
     pub fn validate_plan(
@@ -59,11 +66,9 @@ impl Prosody {
     ) -> Result<(), &'static str> {
         if self.expressive || has_instructions {
             if cloning {
-                return Err("A cloned voice (audio_sample or a reference voice) cannot be combined with expressive or instructions");
+                return Err("A cloned voice (ref_audio or a reference voice) cannot be combined with expressive or instructions");
             }
-            if config.get_tts_model_type() != TTSModelType::CustomVoice
-                || config.tts_model_size.as_deref() != Some("1b7")
-            {
+            if !follows_instructions(config) {
                 return Err("Style instructions require Qwen3-TTS-12Hz-1.7B-CustomVoice. Load that model or use max_pause_ms alone.");
             }
         }

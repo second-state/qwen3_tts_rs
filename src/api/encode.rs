@@ -120,8 +120,19 @@ fn encode_flac(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>> {
         .map_err(|(_enc, e)| Qwen3TTSError::Audio(format!("FLAC config error: {:?}", e)))?;
 
     let source = flacenc::source::MemSource::from_samples(&pcm_i32, 1, 16, sample_rate as usize);
-    let flac_stream = flacenc::encode_with_fixed_block_size(&config, source, config.block_size)
+    let mut flac_stream = flacenc::encode_with_fixed_block_size(&config, source, config.block_size)
         .map_err(|e| Qwen3TTSError::Audio(format!("FLAC encoding error: {}", e)))?;
+    // The encoder counts the short last block into the stream's minimum
+    // block size. The format excludes the last block from it, and a decoder
+    // that goes by the header (symphonia) then takes the stream for one of
+    // variable block size and rejects every frame. A stream of more than one
+    // block has blocks of one size.
+    let info = flac_stream.stream_info_mut();
+    let block = info.max_block_size();
+    if info.min_block_size() != block {
+        info.set_block_sizes(block, block)
+            .map_err(|e| Qwen3TTSError::Audio(format!("FLAC header error: {:?}", e)))?;
+    }
 
     let mut sink = ByteSink::new();
     flac_stream
@@ -235,4 +246,54 @@ fn resample_linear(samples: &[f32], source_sr: u32, target_sr: u32) -> Vec<f32> 
     }
 
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::decode::decode_audio;
+
+    /// Three seconds of a tone that slides in pitch, at 24 kHz.
+    fn tone() -> Vec<f32> {
+        (0..72_000 + 123)
+            .map(|i| {
+                let t = i as f32 / 24_000.0;
+                0.5 * (std::f32::consts::TAU * (180.0 + 40.0 * t) * t).sin()
+            })
+            .collect()
+    }
+
+    /// What a response in each format holds is audio a decoder accepts, of
+    /// the length that went in. The decoder is the one that reads reference
+    /// recordings, so a client can send back what this server gave it.
+    #[test]
+    fn every_response_format_decodes_to_the_audio_that_went_in() {
+        let samples = tone();
+        let seconds = samples.len() as f32 / 24_000.0;
+        for format in ["wav", "flac", "mp3", "opus", "ogg"] {
+            let (bytes, _) = encode_audio(&samples, 24_000, format).unwrap();
+            let (decoded, rate) = decode_audio(&bytes).unwrap_or_else(|e| panic!("{format}: {e}"));
+            let length = decoded.len() as f32 / rate as f32;
+            // MP3 and Opus pad to whole frames.
+            assert!((length - seconds).abs() < 0.1, "{format}: {length} s");
+            let power = decoded.iter().map(|s| s * s).sum::<f32>() / decoded.len() as f32;
+            assert!(
+                (power.sqrt() - 0.354).abs() < 0.03,
+                "{format}: rms {}",
+                power.sqrt()
+            );
+        }
+    }
+
+    /// FLAC and WAV are lossless: every 16-bit sample comes back.
+    #[test]
+    fn flac_and_wav_return_every_sample() {
+        let samples = tone();
+        let (wav, _) = decode_audio(&encode_audio(&samples, 24_000, "wav").unwrap().0).unwrap();
+        let (flac, rate) =
+            decode_audio(&encode_audio(&samples, 24_000, "flac").unwrap().0).unwrap();
+        assert_eq!(rate, 24_000);
+        assert_eq!(flac.len(), samples.len());
+        assert_eq!(flac, wav);
+    }
 }

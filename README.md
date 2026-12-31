@@ -89,6 +89,18 @@ curl http://localhost:8080/v1/audio/speech -H "Content-Type: application/json" \
   -d '{"input": "你好，很高兴认识你。", "voice": "serena"}' -o nihao.wav
 ```
 
+Both are plain OpenAI speech requests. A request can also bring the voice
+with it, as a recording (`ref_audio`) and what it says (`ref_text`):
+
+```bash
+curl http://localhost:8080/v1/audio/speech -H "Content-Type: application/json" \
+  -d "{\"input\": \"Hello from a cloned voice.\",
+       \"ref_audio\": \"$(base64 < reference.mp3 | tr -d '\n')\",
+       \"ref_text\": \"What the recording says, word for word.\"}" -o cloned.wav
+```
+
+See [API Request](#api-request-post-v1audiospeech) for both forms.
+
 On an Apple Silicon Mac, `deploy/create.sh` packs the server, the 1.7B Base
 model, the eight voices and start/stop scripts into one folder. See
 [Deploy a self-contained server](#deploy-a-self-contained-server-apple-silicon).
@@ -287,8 +299,9 @@ curl http://localhost:8080/v1/audio/speech -H "Content-Type: application/json" \
 ./tts models/Qwen3-TTS-12Hz-1.7B-Base "歡迎光臨！" yating --voices voices
 ```
 
-A request only names the voice. `stream: true` works; `instructions`,
-`expressive` and `stream_frames` do not apply to a reference voice.
+A request only names the voice. `stream: true` works. A reference voice
+does not follow `instructions` (the request is served without them), and
+`expressive` and `stream_frames` are refused with HTTP 400.
 
 **The four regular voices** are the presets of the same names, as
 recordings: each has one recording in English and one in Mandarin, made with
@@ -417,8 +430,8 @@ and a recording per language as `<name>.en.wav` and `<name>.zh.wav` (each
 with its `.txt`) for a voice without an accent in either.
 [`voices/README.md`](voices/README.md) has the details and says where the
 recordings come from and what terms apply to them. Sending the recording
-in each request as `audio_sample` works too, see
-[Voice cloning via API](#api-request-post-v1audiospeech).
+in each request as `ref_audio` works too, see
+[Reference audio in a request](#reference-audio-in-a-request).
 
 #### Cantonese
 
@@ -684,7 +697,7 @@ ffmpeg -i input.m4a -ac 1 -ar 24000 -sample_fmt s16 reference.wav
 ### `api_server` — OpenAI-Compatible API
 
 ```
-api_server [--device DEVICE] [--precision PRECISION] <model_path> [--host 127.0.0.1] [--port 8080] [--voices DIR]
+api_server [--device DEVICE] [--precision PRECISION] <model_path> [--host 127.0.0.1] [--port 8080] [--voices DIR] [--max-request-mb 32]
 ```
 
 | Option | Default | Description |
@@ -693,6 +706,7 @@ api_server [--device DEVICE] [--precision PRECISION] <model_path> [--host 127.0.
 | `--host` | 127.0.0.1 | Bind address |
 | `--port` | 8080 | Listen port |
 | `--voices` | (none) | Folder of [reference voices](#reference-voices-and-taiwanese-mandarin) to serve by name, for example `voices` |
+| `--max-request-mb` | 32 | Largest request body. A request can carry a [reference recording](#reference-audio-in-a-request) |
 
 **Endpoints:**
 
@@ -705,37 +719,73 @@ api_server [--device DEVICE] [--precision PRECISION] <model_path> [--host 127.0.
 
 ### API Request: `POST /v1/audio/speech`
 
+A request takes one of two forms, both sent to the same endpoint.
+
+| | Plain OpenAI request | Request with reference audio |
+|---|----------------------|------------------------------|
+| The voice | One the server has, named in `voice` | The speaker of a recording sent in the request |
+| Fields | `model`, `input`, `voice`, and optionally `instructions`, `response_format`, `speed` | The same, plus `ref_audio` (the recording, base64) and `ref_text` (what it says) |
+| Works with | Any OpenAI client, unchanged | Any OpenAI client, the two fields passed as extra fields |
+| Details | [Plain OpenAI request](#plain-openai-request) | [Reference audio in a request](#reference-audio-in-a-request) |
+
+A request without `ref_audio` is a plain OpenAI request: every field the
+server adds to OpenAI's is optional. The answer to both is HTTP 200 with the
+audio as the body (`audio/wav`, `audio/mpeg`, `audio/flac`, `audio/ogg` or
+`audio/pcm`), or an error as JSON in OpenAI's shape,
+`{"error": {"message": "...", "type": "invalid_request_error"}}`: HTTP 400
+for a request the server cannot follow, with the reason, and HTTP 500 for a
+failure inside the model. A body over the size limit (32 MB, see
+`--max-request-mb`) gets HTTP 413.
+
+#### Plain OpenAI request
+
 ```json
 {
+  "model": "tts-1",
   "input": "Text to synthesize",
   "voice": "alloy",
-  "model": "qwen3-tts",
-  "response_format": "wav",
-  "speed": 1.0,
-  "stream": false,
-  "language": "english"
+  "response_format": "mp3",
+  "speed": 1.0
 }
 ```
 
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `input` | string | (required) | Text to synthesize (max 4096 chars) |
-| `voice` | string | `"alloy"` | A reference voice loaded with `--voices`, a preset of a CustomVoice model, or an OpenAI name (see mapping below) |
-| `model` | string | — | Accepted for compatibility, ignored |
-| `response_format` | string | `"wav"` | `"wav"`, `"pcm"`, `"mp3"`, `"flac"`, `"ogg"`, or `"opus"` |
-| `speed` | float | 1.0 | Speed multiplier (0.25–4.0) |
-| `stream` | bool | false | Enable SSE streaming (requires `"pcm"`) |
-| `stream_frames` | integer | omitted | Emit PCM every 1–64 codec frames during preset speech generation |
-| `language` | string | A preset: `"english"`. A reference voice: its own language, else the language of the text | A name (`chinese`) or a code (`zh`, `zh-TW`, `yue`): see [Preset voices](#preset-voices-speaker-ids). `zh-TW` adds Taiwan's readings. `auto` gives the model no language |
-| `instructions` | string | — | Overall style direction, up to 1024 characters (1.7B CustomVoice only) |
-| `expressive` | bool | false | Add a delivery cue to each sentence (1.7B CustomVoice only) |
-| `max_pause_ms` | integer | 350 if expressive, otherwise 0 | Shorten long pauses, including between chunks. Set 0 to disable. |
-| `emotions` | string array | empty | One emotion or one per non-empty line |
-| `emphasis` | string array | empty | Up to 16 exact phrases at Unicode word boundaries. Each phrase and emotion is 1–80 characters. |
-| `pace` | string | omitted | `slow`, `natural` or `brisk` style prompt, independent of playback `speed` |
-| `prosody_reference` | string | omitted | Base64 WAV to guide pitch variation and pauses while keeping the preset voice |
-| `audio_sample` | string | — | Base64-encoded reference WAV for voice cloning |
-| `audio_sample_text` | string | — | Transcript of reference audio (required with `audio_sample`) |
+```bash
+curl http://localhost:8080/v1/audio/speech -H "Content-Type: application/json" \
+  -d '{"model": "tts-1", "input": "Hello from Qwen3 TTS.", "voice": "alloy", "response_format": "mp3"}' \
+  -o hello.mp3
+```
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:8080/v1", api_key="none")
+speech = client.audio.speech.create(
+    model="tts-1", voice="alloy", input="Hello from Qwen3 TTS.", response_format="mp3",
+)
+speech.write_to_file("hello.mp3")
+```
+
+| OpenAI field | Here |
+|--------------|------|
+| `input` | The text, up to 4096 characters |
+| `model` | Accepted and ignored: the server speaks with the model it was started with |
+| `voice` | An OpenAI name (`alloy`, `ash`, `ballad`, `coral`, `echo`, `fable`, `onyx`, `nova`, `sage`, `shimmer`, `verse`, `marin`, `cedar`; see the mapping below), or a voice of this server by its own name (`GET /v1/voices` lists them). A name or OpenAI's object form `{"id": "alloy"}`. Default `alloy` |
+| `instructions` | Followed by the presets of the 1.7B CustomVoice model. Any other voice speaks without it, as OpenAI's `tts-1` does |
+| `response_format` | `mp3`, `opus`, `flac`, `wav`, `pcm`, and also `ogg`. Default `wav` |
+| `speed` | 0.25 to 4.0, default 1.0 |
+
+A request made for OpenAI's speech API works as it is, and the official
+OpenAI SDKs work with `base_url` set to `http://<host>:<port>/v1`. What
+differs from OpenAI:
+
+- Without `response_format` the answer is WAV, where OpenAI sends MP3. Name
+  the format to get the same from both.
+- `aac` is not among the formats.
+- `model` is ignored: the server speaks with the model it was started with.
+- `stream_format` is ignored. Streaming is `"stream": true` with
+  `"response_format": "pcm"`, which sends OpenAI's `speech.audio.delta` and
+  `speech.audio.done` events.
+- No API key is checked. The Python SDK insists on one, so give it any text.
 
 **Voice name mapping** (OpenAI → Qwen3):
 
@@ -747,12 +797,141 @@ api_server [--device DEVICE] [--precision PRECISION] <model_path> [--host 127.0.
 | onyx | eric | aiden |
 | nova | ono_anna | vivian |
 | shimmer | sohee | serena |
+| coral, marin | vivian | vivian |
+| sage | serena | serena |
+| ash, cedar | aiden | aiden |
+| ballad, verse | ryan | ryan |
 
 A server whose voices come from a folder takes the folder's voice of the
 preset's name, else another voice of the same kind (the third column), else
 the voice named in the folder's `default` file.
 
-You can also pass Qwen3 voice IDs directly (e.g., `"voice": "vivian"`). `uncle_fu`, `dylan` and `aiden` have no OpenAI alias and are only reachable by ID. See [Preset voices](#preset-voices-speaker-ids) for all nine voices.
+You can also pass Qwen3 voice IDs directly (e.g., `"voice": "vivian"`). `uncle_fu` and `dylan` have no OpenAI alias and are only reachable by ID. See [Preset voices](#preset-voices-speaker-ids) for all nine voices.
+
+#### Reference audio in a request
+
+A request can bring its own voice: a recording of the speaker in `ref_audio`
+and, for the closest copy, what the recording says in `ref_text`. The rest of
+the request is the plain OpenAI request above.
+
+```json
+{
+  "model": "tts-1",
+  "input": "Text to synthesize",
+  "response_format": "mp3",
+  "ref_audio": "<the audio file, base64>",
+  "ref_text": "What the recording says, word for word."
+}
+```
+
+```bash
+curl http://localhost:8080/v1/audio/speech -H "Content-Type: application/json" \
+  -d "{
+    \"input\": \"Hello from a cloned voice.\",
+    \"ref_audio\": \"$(base64 < reference.mp3 | tr -d '\n')\",
+    \"ref_text\": \"What the recording says, word for word.\"
+  }" -o cloned.wav
+```
+
+With the OpenAI SDK the two fields go into `extra_body`:
+
+```python
+import base64
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:8080/v1", api_key="none")
+speech = client.audio.speech.create(
+    model="tts-1", voice="alloy", input="Hello from a cloned voice.",
+    response_format="mp3",
+    extra_body={
+        "ref_audio": base64.b64encode(open("reference.mp3", "rb").read()).decode(),
+        "ref_text": "What the recording says, word for word.",
+    },
+)
+speech.write_to_file("cloned.mp3")
+```
+
+| Field | |
+|-------|---|
+| `ref_audio` | The bytes of an audio file in base64, bare or as a `data:audio/...;base64,` URL. WAV, MP3, FLAC, Ogg (Vorbis or Opus), M4A/MP4 (AAC), WebM or AIFF, at any sample rate, mono or stereo. 1 to 60 seconds of one speaker; 5 to 15 work best. A URL is refused: the server does not fetch anything |
+| `ref_text` | What the recording says, word for word. With it the model continues the recording, which copies voice and accent best. Without it only the speaker embedding of the recording is used, which needs a Base model |
+| `x_vector_only_mode` | `true` uses only the speaker embedding even when `ref_text` is given |
+| `voice` | Not needed. A client that always sends one can: it is ignored when the request has `ref_audio` |
+| `model`, `response_format`, `speed`, `stream` | As in a plain request |
+| `language` | Optional: the language of `input`. Without it the language is taken from the text |
+
+The same recording is also accepted under the names other services use:
+`reference_audio` with `reference_text`, a list `references` with one
+`{"audio": ..., "text": ...}` entry, and `audio_sample` with
+`audio_sample_text`, the names of earlier releases. Send it in one of them.
+
+- **Models.** Any model with `speech_tokenizer/` clones from a recording and
+  its transcript, CustomVoice models included; they use a zero speaker
+  embedding. A recording without a transcript needs a Base model, which has
+  the speaker encoder. The `voice_clone` CLI needs a Base model.
+- **Level.** The recording is brought to a peak of 0.89 of full scale, the
+  level of the voices in `voices/`, so a quiet recording is copied as well as
+  a loud one.
+- **Not with** `instructions`, `expressive`, the narration controls or
+  `stream_frames`. `"stream": true` works.
+- **Repeats.** The server keeps the encoded form of the last eight
+  recordings it was sent, so further requests with the same recording and
+  transcript skip the encoding. A recording used all the time is better
+  placed in the `--voices` folder: requests then name it in `voice` and do
+  not carry the audio.
+
+Measured with the 1.7B Base model (`int8`): one recording of 11 seconds, 12
+English sentences per row (each twice in the last two rows), a speech
+recognizer's word error rate, and a speaker-verification model's similarity
+to the recording.
+
+| Request | Word errors | Similarity to the recording |
+|---------|-------------|-----------------------------|
+| `ref_audio` as WAV, MP3, M4A, Opus or 48 kHz stereo WAV, with `ref_text` | 2.4 to 3.3% | 0.88 to 0.93 |
+| The same recording as a voice of the `--voices` folder | 2.4% | 0.90 |
+| `ref_audio` without `ref_text` | 2.4% | 0.71 |
+| `ref_audio` at a tenth of full scale, with `ref_text`, before the level was adjusted | 3.5% | 0.72 |
+| ... with the level adjusted, as the server does now | 3.1% | 0.89 |
+
+The format of the recording makes no difference that could be measured. The
+transcript does: without it the speech is as correct but less like the
+speaker, and an accent or a language such as Cantonese is not carried over.
+
+Both forms are covered by an end-to-end test that starts the server and
+sends it some 90 requests over HTTP: plain OpenAI requests with every voice
+name and format, and reference recordings in every form above, with the
+errors. It runs on either backend with any model (`QWEN3_TTS_E2E_MODEL`, by
+default `models/Qwen3-TTS-12Hz-1.7B-Base`):
+
+```bash
+cargo test --release --test api_e2e -- --ignored --nocapture
+```
+
+#### All request fields
+
+The fields of both forms, and the ones this server adds for streaming and
+for the style of preset voices:
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `input` | string | (required) | Text to synthesize (max 4096 chars) |
+| `voice` | string or object | `"alloy"` | A reference voice loaded with `--voices`, a preset of a CustomVoice model, or an OpenAI name (see mapping below). OpenAI's object form `{"id": "serena"}` names the same voices |
+| `model` | string | — | Accepted for compatibility, ignored |
+| `response_format` | string | `"wav"` | `"wav"`, `"pcm"`, `"mp3"`, `"flac"`, `"ogg"`, or `"opus"` |
+| `speed` | float | 1.0 | Speed multiplier (0.25–4.0) |
+| `stream` | bool | false | Enable SSE streaming (requires `"pcm"`) |
+| `stream_frames` | integer | omitted | Emit PCM every 1–64 codec frames during preset speech generation |
+| `language` | string | A preset: `"english"`. A reference voice: its own language, else the language of the text | A name (`chinese`) or a code (`zh`, `zh-TW`, `yue`): see [Preset voices](#preset-voices-speaker-ids). `zh-TW` adds Taiwan's readings. `auto` gives the model no language |
+| `instructions` | string | — | Overall style direction, up to 1024 characters. The presets of the 1.7B CustomVoice model follow it. Any other voice speaks without it, as OpenAI's `tts-1` does |
+| `expressive` | bool | false | Add a delivery cue to each sentence (1.7B CustomVoice only) |
+| `max_pause_ms` | integer | 350 if expressive, otherwise 0 | Shorten long pauses, including between chunks. Set 0 to disable. |
+| `emotions` | string array | empty | One emotion or one per non-empty line |
+| `emphasis` | string array | empty | Up to 16 exact phrases at Unicode word boundaries. Each phrase and emotion is 1–80 characters. |
+| `pace` | string | omitted | `slow`, `natural` or `brisk` style prompt, independent of playback `speed` |
+| `prosody_reference` | string | omitted | Base64 WAV to guide pitch variation and pauses while keeping the preset voice |
+| `ref_audio` | string | — | A reference recording for this request, as base64: the speech is in its voice. See [Reference audio in a request](#reference-audio-in-a-request) |
+| `ref_text` | string | — | What the recording says. Optional, and the copy is closer with it |
+| `x_vector_only_mode` | bool | false | Use only the speaker embedding of the recording, also when `ref_text` is given |
 
 #### Expressive speech via API
 
@@ -785,15 +964,18 @@ print(json.dumps({
 PY
 ```
 
-Keep the entire JSON body below the server's 2 MiB limit. A short mono
-24 kHz PCM16 recording usually fits. The server returns HTTP 400 for
-narration controls, style instructions or expressive mode with an unsupported
-model or an `audio_sample` request. Voice cloning and 0.6B preset voices can use
-`max_pause_ms` independently.
+A request body can be up to 32 MB (`--max-request-mb`). The server returns
+HTTP 400 for narration controls or expressive mode with a model or voice
+that cannot follow them, and for any of them, `instructions` included,
+together with `ref_audio`. `instructions` alone with such a voice is not an
+error: the voice speaks without it. Voice cloning and 0.6B preset voices can
+use `max_pause_ms` independently.
 
 **Errors:** The server returns HTTP 400 with an OpenAI-style error body for an
 unknown `voice` or `language` (the message lists the available names) and for a
-reference recording with no audio. A failure inside the model returns HTTP 500
+`ref_audio` that is not a recording of 1 to 60 seconds (the message says what
+is wrong: not base64, a URL, not an audio format it reads, too short, too
+long, silent). A failure inside the model returns HTTP 500
 with the backend's message, and the server keeps serving later requests.
 
 **Sampling:** Speech tokens are sampled (temperature 0.9, top-k 50) on both
@@ -838,31 +1020,6 @@ Rust callers can use `TTSInference::stream_with_instruct` with a callback
 that returns false to cancel. To compare greedy streamed and offline audio
 and print time to first PCM with the local 1.7B model, run
 `cargo test --release --test incremental -- --ignored --nocapture`.
-
-**Voice cloning via API:**
-
-The API clones with any model that includes `speech_tokenizer/`, CustomVoice
-models included (0.6B and 1.7B). A model without a speaker encoder uses a zero
-speaker embedding. The `voice_clone` CLI needs a Base model.
-
-```bash
-# Encode reference audio as base64
-REF_B64=$(base64 < reference.wav)
-
-curl -X POST http://localhost:8080/v1/audio/speech \
-  -H "Content-Type: application/json" \
-  -d "{
-    \"input\": \"Hello from a cloned voice.\",
-    \"voice\": \"alloy\",
-    \"audio_sample\": \"$REF_B64\",
-    \"audio_sample_text\": \"Transcript of the reference audio\"
-  }" -o cloned.wav
-```
-
-The server keeps the encoded form of the last eight recordings it was sent,
-so repeated requests with the same `audio_sample` and transcript skip the
-encoding. A recording used all the time is better placed in the `--voices`
-folder: requests then name it in `voice` and do not carry the audio.
 
 ## Build from Source
 
@@ -1103,14 +1260,16 @@ Health  : ok at http://127.0.0.1:8002/v1
 
 The server keeps running after the terminal closes. It does not start again
 after a reboot. It listens on `127.0.0.1` only and has no authentication, so
-any client can use an empty API key:
+a client can send any API key or an empty one. Current versions of the
+OpenAI Python SDK refuse an empty key, so give it any text:
 
 ```python
 from openai import OpenAI
 
-client = OpenAI(base_url="http://localhost:8002/v1", api_key="")
+client = OpenAI(base_url="http://localhost:8002/v1", api_key="none")
 client.audio.speech.create(
-    model="qwen3-tts", voice="vivian", input="Hello from Qwen3 TTS."
+    model="qwen3-tts", voice="vivian", input="Hello from Qwen3 TTS.",
+    response_format="wav",
 ).write_to_file("hello.wav")
 ```
 
@@ -1146,8 +1305,8 @@ deploy/create.sh ~/tts-server models/Qwen3-TTS-12Hz-1.7B-Base
 The script then names the model directory the server no longer uses, which
 you can delete. Clients keep working if they name `vivian`, `serena`, `ryan`,
 `aiden` or an OpenAI voice name. The Base model has no `uncle_fu`, `dylan`,
-`eric`, `ono_anna` or `sohee`, and no `instructions`, `expressive` or
-`stream_frames`.
+`eric`, `ono_anna` or `sohee`, and no `expressive` or `stream_frames`;
+`instructions` in a request is accepted and has no effect.
 
 ### Speed and memory to expect
 
