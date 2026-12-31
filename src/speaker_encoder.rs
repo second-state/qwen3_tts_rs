@@ -232,6 +232,11 @@ pub struct SpeakerEncoder {
     dilations: Vec<i64>,
 }
 
+/// Memory an embedding may add to what is in use before MLX holds back new
+/// work.
+#[cfg(feature = "mlx")]
+const WORKING_BYTES: usize = 384 << 20;
+
 impl SpeakerEncoder {
     /// Load speaker encoder from model weights.
     pub fn load(
@@ -306,6 +311,10 @@ impl SpeakerEncoder {
     /// Input: f32 audio samples at 24kHz.
     /// Output: 1024-dim speaker embedding tensor (raw fc output, not normalized).
     pub fn extract_embedding(&self, audio_samples: &[f32]) -> Result<Tensor> {
+        // MLX allocates a whole graph as it schedules it: 13 MB per second
+        // of audio here. Under the limit it waits for earlier layers.
+        #[cfg(feature = "mlx")]
+        let _limit = crate::backend::mlx::stream::WorkingMemoryLimit::new(WORKING_BYTES);
         let waveform = Tensor::from_slice_f32(audio_samples)
             .to_device(self.device)
             .to_dtype(DType::Float32);
@@ -319,6 +328,8 @@ impl SpeakerEncoder {
 
         // Forward through ECAPA-TDNN
         let embedding = self.forward(&mel);
+        // Schedule it while the limit is in force.
+        Tensor::start(&[&embedding]);
 
         Ok(embedding)
     }

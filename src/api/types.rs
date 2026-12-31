@@ -44,8 +44,9 @@ pub struct SpeechRequest {
     #[serde(default)]
     pub stream_frames: Option<usize>,
 
-    /// Language by name ("chinese") or ISO 639-1 code ("zh", "zh-TW").
-    /// Default: "english".
+    /// Language by name ("chinese") or code ("zh", "zh-TW", "yue"), or
+    /// "auto". Without one, a reference voice uses its own language or the
+    /// language of the text, and a preset uses "english".
     #[serde(default)]
     pub language: Option<String>,
 
@@ -109,6 +110,30 @@ pub fn map_voice(voice: &str) -> &str {
     }
 }
 
+/// The Qwen3 voices that can stand in for an OpenAI voice name, best first:
+/// the one [`map_voice`] gives, then others of the same kind. A server whose
+/// voices come from a folder uses the first one it has. Empty for any other
+/// name.
+pub fn voice_choices(voice: &str) -> &'static [&'static str] {
+    match voice.to_lowercase().as_str() {
+        "alloy" => &["serena", "vivian"],
+        "echo" => &["ryan", "aiden"],
+        "fable" => &["vivian", "serena"],
+        "onyx" => &["eric", "aiden", "uncle_fu", "ryan"],
+        "nova" => &["ono_anna", "vivian", "serena"],
+        "shimmer" => &["sohee", "serena", "vivian"],
+        _ => &[],
+    }
+}
+
+#[test]
+fn every_openai_voice_starts_with_its_qwen3_voice() {
+    for name in ["alloy", "echo", "fable", "onyx", "nova", "shimmer"] {
+        assert_eq!(voice_choices(name)[0], map_voice(name), "{name}");
+    }
+    assert!(voice_choices("vivian").is_empty());
+}
+
 /// SSE event for streaming audio.
 #[derive(Debug, Serialize)]
 pub struct SseAudioDelta {
@@ -162,6 +187,35 @@ pub struct ModelsResponse {
     pub object: &'static str,
     /// List of models.
     pub data: Vec<ModelInfo>,
+}
+
+/// A voice for the /v1/voices endpoint.
+#[derive(Serialize)]
+pub struct VoiceInfo {
+    /// The name a request gives in `voice`.
+    pub id: String,
+    /// `preset` for a speaker of the model, `reference` for a voice given
+    /// by a recording.
+    pub kind: &'static str,
+    /// The language used when a request with this voice names none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// The languages the voice has a recording of its own for.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub languages: Vec<String>,
+}
+
+/// Voices list response.
+#[derive(Serialize)]
+pub struct VoicesResponse {
+    /// Object type.
+    pub object: &'static str,
+    /// Reference voices first, then the model's preset speakers.
+    pub data: Vec<VoiceInfo>,
+    /// The reference voice that answers to OpenAI's voice names the server
+    /// has no voice for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
 }
 
 /// API error type with OpenAI-compatible error response format.

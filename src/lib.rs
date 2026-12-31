@@ -95,6 +95,7 @@ pub mod tensor;
 pub mod api;
 pub mod audio;
 pub mod audio_encoder;
+pub mod chinese;
 pub mod config;
 pub mod error;
 pub mod inference;
@@ -104,6 +105,7 @@ pub mod speaker_encoder;
 pub mod tokenizer;
 pub mod types;
 pub mod vocoder;
+pub mod voices;
 pub mod weights;
 
 // Re-export main types at crate root for convenience

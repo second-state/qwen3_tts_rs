@@ -4,7 +4,7 @@
 
 use super::{CausalConv1d, CausalTransConv1d, Tensor, Vocoder};
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct AttentionHistory(Option<(Tensor, Tensor)>);
 
 impl AttentionHistory {
@@ -24,7 +24,7 @@ impl AttentionHistory {
 
 // Save only the left context consumed by this stage. Every stage sees its
 // own input rate, so even the highest-rate convolutions need short histories.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct History(Option<Tensor>);
 
 impl History {
@@ -100,8 +100,11 @@ impl History {
     }
 }
 
-pub(crate) struct VocoderStream<'a> {
-    model: &'a Vocoder,
+/// What the decoder carries from one batch of frames to the next. A copy
+/// taken after some frames decodes what follows them any number of times:
+/// voice cloning keeps the state after the reference recording.
+#[derive(Clone)]
+pub(crate) struct VocoderState {
     position: i64,
     keys: Vec<AttentionHistory>,
     pre: History,
@@ -111,10 +114,35 @@ pub(crate) struct VocoderStream<'a> {
     last: History,
 }
 
-impl<'a> VocoderStream<'a> {
-    pub(crate) fn new(model: &'a Vocoder) -> Self {
+/// Frames the convolutions after the attention layers run on when the
+/// decoder takes in a reference recording. Their state after a recording
+/// depends on its last few frames: audio decoded from a state made with 8
+/// frames is the audio decoded after the whole recording (one 16-bit step in
+/// 0.02% of samples, as between any two batch sizes), and 4 frames are too
+/// few.
+const PRIME_FRAMES: i64 = 16;
+
+pub(crate) struct VocoderStream<'a> {
+    model: &'a Vocoder,
+    state: VocoderState,
+}
+
+impl std::ops::Deref for VocoderStream<'_> {
+    type Target = VocoderState;
+    fn deref(&self) -> &VocoderState {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for VocoderStream<'_> {
+    fn deref_mut(&mut self) -> &mut VocoderState {
+        &mut self.state
+    }
+}
+
+impl VocoderState {
+    fn new(model: &Vocoder) -> Self {
         Self {
-            model,
             position: 0,
             keys: model
                 .pre_transformer
@@ -137,17 +165,39 @@ impl<'a> VocoderStream<'a> {
             last: History::default(),
         }
     }
+}
+
+impl<'a> VocoderStream<'a> {
+    pub(crate) fn new(model: &'a Vocoder) -> Self {
+        Self::resume(model, VocoderState::new(model))
+    }
+
+    /// Continue after the frames `state` was taken behind.
+    pub(crate) fn resume(model: &'a Vocoder, state: VocoderState) -> Self {
+        Self { model, state }
+    }
+
+    /// The state after the frames decoded so far.
+    pub(crate) fn into_state(self) -> VocoderState {
+        self.state
+    }
 
     /// Decode the next batch of frames and keep what the batch after it
     /// needs.
     pub(crate) fn decode(&mut self, codes: &Tensor) -> Tensor {
         let pcm = self.forward(codes);
-        // Start the audio and every saved history in one request. Starting
-        // each history as it is made held a quarter more memory, and waiting
-        // for each one stalls the GPU once per layer.
         #[cfg(feature = "mlx")]
+        self.start_with(&pcm);
+        pcm
+    }
+
+    /// Start the audio and every saved history in one request. Starting
+    /// each history as it is made held a quarter more memory, and waiting
+    /// for each one stalls the GPU once per layer.
+    #[cfg(feature = "mlx")]
+    fn start_with(&self, pcm: &Tensor) {
         {
-            let mut outputs = vec![&pcm];
+            let mut outputs = vec![pcm];
             outputs.extend(
                 self.keys
                     .iter()
@@ -159,7 +209,6 @@ impl<'a> VocoderStream<'a> {
             outputs.extend(histories.filter_map(|h| h.0.as_ref()));
             Tensor::start(&outputs);
         }
-        pcm
     }
 
     /// Decode the last batch of an utterance. The histories for a batch
@@ -170,20 +219,51 @@ impl<'a> VocoderStream<'a> {
         self.forward(codes)
     }
 
+    /// Take in frames whose audio is not wanted: the reference recording of
+    /// a cloned voice. The state afterwards is the state after decoding them.
+    ///
+    /// Attention reads every frame, at 12.5 positions a second. The
+    /// convolutions after it see a short past, so they run on the last
+    /// `PRIME_FRAMES` frames only, which is nearly all of the decoder's
+    /// work for a long recording.
+    pub(crate) fn prime(&mut self, codes: &Tensor) {
+        let x = self.attend(codes);
+        let frames = x.size()[2];
+        let keep = frames.min(PRIME_FRAMES);
+        let pcm = self.upsample(x.narrow(2, frames - keep, keep));
+        #[cfg(feature = "mlx")]
+        self.start_with(&pcm);
+        drop(pcm);
+    }
+
     fn forward(&mut self, codes: &Tensor) -> Tensor {
+        let x = self.attend(codes);
+        self.upsample(x)
+    }
+
+    /// Codes to the attention output, one position a frame.
+    fn attend(&mut self, codes: &Tensor) -> Tensor {
         let m = self.model;
-        let x = self.pre.conv(m.quantizer.decode(codes), &m.pre_conv);
-        let mut x = m
+        let state = &mut self.state;
+        let x = state.pre.conv(m.quantizer.decode(codes), &m.pre_conv);
+        let x = m
             .pre_transformer
-            .forward_cached(&x, self.position, Some(&mut self.keys));
-        self.position += codes.size()[2];
-        for ((up, block), history) in m.upsample_blocks.iter().zip(&mut self.up) {
+            .forward_cached(&x, state.position, Some(&mut state.keys));
+        state.position += codes.size()[2];
+        x
+    }
+
+    /// Attention output to audio.
+    fn upsample(&mut self, mut x: Tensor) -> Tensor {
+        let m = self.model;
+        let state = &mut self.state;
+        for ((up, block), history) in m.upsample_blocks.iter().zip(&mut state.up) {
             x = history.upsample(x, up, block.dwconv.padding, |x| {
                 block.forward(&up.forward(x))
             });
         }
-        x = self.first.conv(x, &m.decoder_first_conv);
-        for (block, history) in m.decoder_blocks.iter().zip(&mut self.decoder) {
+        x = state.first.conv(x, &m.decoder_first_conv);
+        for (block, history) in m.decoder_blocks.iter().zip(&mut state.decoder) {
             let post = block
                 .residual_units
                 .iter()
@@ -191,7 +271,8 @@ impl<'a> VocoderStream<'a> {
                 .sum();
             x = history.upsample(x, &block.trans_conv, post, |x| block.forward(x));
         }
-        self.last
+        state
+            .last
             .conv(m.final_snake.forward(&x), &m.final_conv)
             .clamp(-1., 1.)
             .squeeze_dim(1)

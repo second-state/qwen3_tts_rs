@@ -1,22 +1,33 @@
 #!/bin/bash
 # Build a self-contained folder that runs the Qwen3 TTS API server on an
 # Apple Silicon Mac (MLX backend): binaries, the Metal library, one model,
-# and start/stop/status scripts.
+# the reference voices, and start/stop/status scripts.
 #
+#   deploy/create.sh ~/tts-server --port 8002
 #   deploy/create.sh ~/tts-server models/Qwen3-TTS-12Hz-1.7B-CustomVoice --port 8002
 #
-# Run it again on the same folder to update the binaries and scripts. The
-# model is only copied when it changed, and logs and server.env are kept.
+# Without a model directory a new folder gets models/Qwen3-TTS-12Hz-1.7B-Base,
+# the model that speaks the voices of voices/ best.
+#
+# Run it again on the same folder to update the binaries, scripts and voices.
+# The folder keeps its model unless you name another one, and its logs and
+# server.env.
 set -euo pipefail
 
 usage() {
     cat <<'USAGE'
-Usage: deploy/create.sh <destination> <model directory> [options]
+Usage: deploy/create.sh <destination> [model directory] [options]
+
+  The model directory defaults to the model the folder already has, and for
+  a new folder to models/Qwen3-TTS-12Hz-1.7B-Base of the repository.
 
   --port N            Port for the server (default 8080, or the folder's current setting)
   --precision P       int8 (default), bf16, fp16, fp32 or auto
   --link-model        Symlink the model instead of copying it (saves disk space;
                       the folder then depends on the original model directory)
+  --voices DIR        Folder of reference voices to copy (default: voices/ of the
+                      repository). Voices already in the folder are kept
+  --no-voices         Do not copy any reference voices
   --no-build          Use the binaries already in target/release
 USAGE
 }
@@ -33,6 +44,10 @@ PORT_OPT=""
 PRECISION_OPT=""
 BUILD=1
 LINK=0
+VOICES_SRC="$REPO/voices"
+# Reference voices need no particular model, but a Base model copies them
+# best: see "Reference voices" in README.md.
+DEFAULT_MODEL=Qwen3-TTS-12Hz-1.7B-Base
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -48,6 +63,15 @@ while [ $# -gt 0 ]; do
             ;;
         --link-model)
             LINK=1
+            shift
+            ;;
+        --voices)
+            [ $# -ge 2 ] || die "--voices needs a value"
+            VOICES_SRC="$2"
+            shift 2
+            ;;
+        --no-voices)
+            VOICES_SRC=""
             shift
             ;;
         --no-build)
@@ -72,9 +96,26 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-if [ -z "$DEST" ] || [ -z "$MODEL_SRC" ]; then
+if [ -z "$DEST" ]; then
     usage >&2
     exit 1
+fi
+# Without a model directory an existing folder keeps the model it has, so an
+# update does not swap it; a new folder gets the default model.
+KEPT_MODEL=""
+if [ -z "$MODEL_SRC" ] && [ -f "$DEST/server.env" ]; then
+    KEPT_MODEL="$(sed -n 's/^MODEL=//p' "$DEST/server.env" | tail -1)"
+    if [ -n "$KEPT_MODEL" ] && [ -d "$DEST/$KEPT_MODEL" ]; then
+        MODEL_SRC="$DEST/$KEPT_MODEL"
+    else
+        KEPT_MODEL=""
+    fi
+fi
+if [ -z "$MODEL_SRC" ]; then
+    MODEL_SRC="$REPO/models/$DEFAULT_MODEL"
+    [ -d "$MODEL_SRC" ] || die "the default model is not in $MODEL_SRC. Download it first (see 'Download models and generate tokenizer' in README.md):
+  hf download Qwen/$DEFAULT_MODEL --local-dir models/$DEFAULT_MODEL
+and generate its tokenizer.json, or name another model directory"
 fi
 
 [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] ||
@@ -89,6 +130,13 @@ case "$PRECISION_OPT" in
 esac
 
 [ -d "$MODEL_SRC" ] || die "model directory not found: $MODEL_SRC"
+if [ -n "$VOICES_SRC" ]; then
+    [ -d "$VOICES_SRC" ] || die "voices folder not found: $VOICES_SRC"
+    for clip in "$VOICES_SRC"/*.wav; do
+        [ -e "$clip" ] || continue
+        [ -e "${clip%.wav}.txt" ] || die "voice $(basename "$clip") has no transcript (${clip%.wav}.txt)"
+    done
+fi
 MODEL_SRC="$(cd "$MODEL_SRC" && pwd -P)"
 for f in config.json model.safetensors speech_tokenizer/model.safetensors; do
     [ -e "$MODEL_SRC/$f" ] || die "the model directory has no $f"
@@ -149,6 +197,49 @@ fi
 for s in start.sh stop.sh status.sh settings.sh; do
     cp "$REPO/deploy/$s" "$DEST/$s"
 done
+
+# Reference voices: the recordings, their transcripts and languages, and
+# the name of the default voice. Voices the folder already has under other
+# names stay, and so does a default voice chosen there.
+mkdir -p "$DEST/voices"
+if [ -n "$VOICES_SRC" ]; then
+    for f in "$VOICES_SRC"/*.wav "$VOICES_SRC"/*.txt "$VOICES_SRC"/*.lang "$VOICES_SRC"/README.md; do
+        [ -e "$f" ] || continue
+        cp "$f" "$DEST/voices/"
+    done
+    if [ -e "$VOICES_SRC/default" ] && [ ! -e "$DEST/voices/default" ]; then
+        cp "$VOICES_SRC/default" "$DEST/voices/default"
+    fi
+fi
+# The voice a recording belongs to: vivian.zh.wav and vivian.en.wav are both
+# recordings of vivian (see src/voices.rs for the rule).
+voice_name() {
+    local stem="$1" suffix code
+    suffix="$(printf '%s' "${stem##*.}" | tr '[:upper:]' '[:lower:]')"
+    code="${suffix%%[-_]*}"
+    if [ "$suffix" != "$stem" ]; then
+        case "$code" in
+            zh | en | fr | de | it | ja | ko | pt | ru | es | yue) stem="${stem%.*}" ;;
+            *)
+                case "$suffix" in
+                    chinese | english | french | german | italian | japanese | korean | portuguese | russian | spanish | cantonese)
+                        stem="${stem%.*}"
+                        ;;
+                esac
+                ;;
+        esac
+    fi
+    printf '%s' "$stem" | tr '[:upper:]' '[:lower:]'
+}
+VOICE_NAMES=""
+for clip in "$DEST"/voices/*.wav; do
+    [ -e "$clip" ] || continue
+    name="$(voice_name "$(basename "$clip" .wav)")"
+    case " $VOICE_NAMES " in
+        *" $name "*) ;;
+        *) VOICE_NAMES="${VOICE_NAMES:+$VOICE_NAMES }$name" ;;
+    esac
+done
 chmod +x "$DEST/start.sh" "$DEST/stop.sh" "$DEST/status.sh"
 
 # Keep the folder's current settings unless an option replaces them.
@@ -162,6 +253,8 @@ PRECISION="${PRECISION_OPT:-$(setting PRECISION)}"
 PRECISION="${PRECISION:-int8}"
 HOST="$(setting HOST)"
 HOST="${HOST:-127.0.0.1}"
+VOICES="$(setting VOICES)"
+VOICES="${VOICES:-voices}"
 cat >"$DEST/server.env" <<ENV
 # Settings for start.sh and status.sh. A value given on the command line
 # wins: PORT=9000 ./start.sh
@@ -169,6 +262,7 @@ HOST=$HOST
 PORT=$PORT
 PRECISION=$PRECISION
 MODEL=models/$NAME
+VOICES=$VOICES
 ENV
 
 COMMIT="$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown)"
@@ -185,3 +279,21 @@ echo "  Stop  : $DEST/stop.sh"
 echo "  Status: $DEST/status.sh"
 echo "  URL   : http://$HOST:$PORT/v1 (no API key)"
 echo "  Model : $NAME, precision $PRECISION"
+echo "  Voices: ${VOICE_NAMES:-none} (in $DEST/voices)"
+# Models the folder holds but this server does not use.
+for other in "$DEST"/models/*; do
+    [ -e "$other" ] || continue
+    [ "$(basename "$other")" = "$NAME" ] && continue
+    echo
+    echo "Note: $other is no longer used by this server."
+    if [ -L "$other" ]; then
+        echo "      It is a link to a model elsewhere and can be removed."
+    else
+        echo "      Delete it to free $(du -sh "$other" 2>/dev/null | cut -f1) of disk space."
+    fi
+done
+if [ -n "$KEPT_MODEL" ] && [ "$NAME" != "$DEFAULT_MODEL" ]; then
+    echo
+    echo "Note: the folder keeps its model, $NAME. To switch to $DEFAULT_MODEL,"
+    echo "      name it: deploy/create.sh $DEST models/$DEFAULT_MODEL"
+fi

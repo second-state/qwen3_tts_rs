@@ -440,6 +440,101 @@ enum EncoderConvLayer {
     Elu,
 }
 
+impl EncoderConvLayer {
+    fn forward(&self, x: &Tensor) -> Tensor {
+        match self {
+            EncoderConvLayer::Conv(conv) => conv.forward(x),
+            EncoderConvLayer::ResBlock(block) => block.forward(x),
+            EncoderConvLayer::Elu => x.elu(),
+        }
+    }
+
+    /// How many inputs before the current one the layer reads, and its stride.
+    #[cfg(any(feature = "mlx", test))]
+    fn reach(&self) -> (usize, usize) {
+        match self {
+            EncoderConvLayer::Conv(conv) => (
+                (conv.kernel_size - conv.stride) as usize,
+                conv.stride as usize,
+            ),
+            EncoderConvLayer::ResBlock(_) => (2, 1),
+            EncoderConvLayer::Elu => (0, 1),
+        }
+    }
+}
+
+/// Run the convolution stack on a waveform `[1, 1, samples]`.
+fn conv_stack(layers: &[EncoderConvLayer], waveform: &Tensor) -> Tensor {
+    let mut h = layers[0].forward(waveform);
+    for layer in &layers[1..] {
+        h = layer.forward(&h);
+    }
+    h
+}
+
+/// Samples per output position of the stack, and how many earlier positions
+/// an output depends on (960 and 4 for the Qwen3 TTS encoder).
+#[cfg(any(feature = "mlx", test))]
+fn stack_geometry(layers: &[EncoderConvLayer]) -> (usize, usize) {
+    let (mut hop, mut reach) = (1, 0);
+    for layer in layers {
+        let (left, stride) = layer.reach();
+        reach += left * hop;
+        hop *= stride;
+    }
+    (hop, reach.div_ceil(hop))
+}
+
+/// Output positions per pass of the convolution stack on MLX: 3 seconds.
+#[cfg(feature = "mlx")]
+const CONV_SEGMENT: usize = 75;
+
+/// Memory the convolution stack may add to what is in use before MLX holds
+/// back new work.
+#[cfg(feature = "mlx")]
+const CONV_WORKING_BYTES: usize = 384 << 20;
+
+/// The convolution stack over a recording, `segment` output positions at a
+/// time. The layers are causal and reach back a fixed number of samples, so
+/// each pass starts that far before its first position and drops the
+/// positions it recomputes. The values are those of one pass over the whole
+/// recording. Samples after the last whole position are not used, as there.
+///
+/// With MLX's memory limit set, one pass at a time is in memory: 0.4 GB for
+/// any length instead of 0.7 GB for 6 seconds and 1.5 GB for 15.
+#[cfg(any(feature = "mlx", test))]
+fn conv_stack_in_segments(
+    layers: &[EncoderConvLayer],
+    samples: &[f32],
+    segment: usize,
+    device: Device,
+) -> Tensor {
+    let (hop, context) = stack_geometry(layers);
+    let positions = samples.len() / hop;
+    let waveform = |samples: &[f32]| {
+        Tensor::from_slice_f32(samples)
+            .to_device(device)
+            .to_dtype(DType::Float32)
+            .unsqueeze(0)
+            .unsqueeze(0)
+    };
+    if positions <= segment {
+        return conv_stack(layers, &waveform(samples));
+    }
+    let mut parts = Vec::new();
+    let mut from = 0;
+    while from < positions {
+        let to = (from + segment).min(positions);
+        let lead = from.min(context);
+        let input = waveform(&samples[(from - lead) * hop..to * hop]);
+        let h = conv_stack(layers, &input).narrow(2, lead as i64, (to - from) as i64);
+        Tensor::start(&[&h]);
+        parts.push(h);
+        from = to;
+    }
+    Tensor::cat(&parts, 2)
+}
+
 impl AudioEncoder {
     /// Load the audio encoder from a safetensors file.
     pub fn load(weights_path: &Path, device: Device) -> Result<Self> {
@@ -638,23 +733,23 @@ impl AudioEncoder {
     /// Input: f32 audio samples at 24kHz
     /// Output: Vec of frames, each frame is 16 codec codes (1 semantic + 15 acoustic)
     pub fn encode(&self, samples: &[f32]) -> Result<Vec<Vec<i64>>> {
-        let waveform = Tensor::from_slice_f32(samples)
-            .to_device(self.device)
-            .to_dtype(DType::Float32)
-            .unsqueeze(0) // [1, T]
-            .unsqueeze(0); // [1, 1, T]
-
-        tracing::debug!("Audio encoder input: {:?}", waveform.size());
-
         // Conv encoder
-        let mut h = waveform;
-        for layer in &self.conv_layers {
-            h = match layer {
-                EncoderConvLayer::Conv(conv) => conv.forward(&h),
-                EncoderConvLayer::ResBlock(block) => block.forward(&h),
-                EncoderConvLayer::Elu => h.elu(),
-            };
-        }
+        #[cfg(feature = "mlx")]
+        let h = {
+            // MLX would allocate the activations of the whole recording at
+            // once, 0.1 GB per second of audio. See `conv_stack_in_segments`.
+            let _limit = crate::backend::mlx::stream::WorkingMemoryLimit::new(CONV_WORKING_BYTES);
+            conv_stack_in_segments(&self.conv_layers, samples, CONV_SEGMENT, self.device)
+        };
+        #[cfg(not(feature = "mlx"))]
+        let h = {
+            let waveform = Tensor::from_slice_f32(samples)
+                .to_device(self.device)
+                .to_dtype(DType::Float32)
+                .unsqueeze(0) // [1, T]
+                .unsqueeze(0); // [1, 1, T]
+            conv_stack(&self.conv_layers, &waveform)
+        };
         tracing::debug!("After conv encoder: {:?}", h.size());
 
         // Transpose for transformer: [B, C, T] → [B, T, C]
@@ -716,5 +811,79 @@ impl AudioEncoder {
         );
 
         Ok(frames)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn values(shape: &[i64], seed: f32, scale: f32) -> Tensor {
+        let count: i64 = shape.iter().product();
+        let data: Vec<f32> = (0..count)
+            .map(|i| (i as f32 * 0.731 + seed).sin() * scale)
+            .collect();
+        Tensor::from_slice_f32(&data).view(shape)
+    }
+
+    fn conv(cin: i64, cout: i64, kernel: i64, stride: i64, seed: f32) -> EncoderConvLayer {
+        let scale = 1.0 / ((cin * kernel) as f32).sqrt();
+        let weight = values(&[cout, cin, kernel], seed, scale);
+        let bias = values(&[cout], seed + 1.0, 0.1);
+        EncoderConvLayer::Conv(CausalConv1d::from_weights(weight, bias).with_stride(stride))
+    }
+
+    fn block(dim: i64, seed: f32) -> EncoderConvLayer {
+        EncoderConvLayer::ResBlock(EncoderResBlock {
+            conv1_weight: values(&[dim / 2, dim, 3], seed, 0.3),
+            conv1_bias: values(&[dim / 2], seed + 1.0, 0.1),
+            conv2_weight: values(&[dim, dim / 2, 1], seed + 2.0, 0.3),
+            conv2_bias: values(&[dim], seed + 3.0, 0.1),
+        })
+    }
+
+    // The reference recording of a cloned voice is encoded a few seconds at
+    // a time. The codes must not depend on where the passes begin.
+    #[test]
+    fn segments_of_the_convolution_stack_match_one_pass() {
+        let device = Device::select("cpu").unwrap();
+        let layers = vec![
+            conv(1, 4, 7, 1, 0.0),
+            block(4, 10.0),
+            EncoderConvLayer::Elu,
+            conv(4, 8, 8, 4, 20.0),
+            block(8, 30.0),
+            EncoderConvLayer::Elu,
+            conv(8, 8, 10, 5, 40.0),
+            EncoderConvLayer::Elu,
+            conv(8, 6, 3, 1, 50.0),
+        ];
+        // Reach in samples: 6 + 2, then 4 + 2 * 4, then 5 * 4, then 2 * 20.
+        assert_eq!(stack_geometry(&layers), (20, 4));
+
+        // 57 positions and a remainder that no position covers.
+        let samples: Vec<f32> = (0..20 * 57 + 13)
+            .map(|i| (i as f32 * 0.05).sin() * 0.5 + (i as f32 * 0.313).cos() * 0.2)
+            .collect();
+        let host = |t: &Tensor| t.to_dtype(DType::Float32).contiguous().to_vec_f32();
+        let waveform = Tensor::from_slice_f32(&samples)
+            .to_device(device)
+            .unsqueeze(0)
+            .unsqueeze(0);
+        let whole = conv_stack(&layers, &waveform);
+        assert_eq!(whole.size(), vec![1, 6, 57]);
+        let expected = host(&whole);
+        assert!(expected.iter().any(|v| v.abs() > 0.05));
+
+        for segment in [5, 8, 19, 56, 57, 100] {
+            let actual = conv_stack_in_segments(&layers, &samples, segment, device);
+            assert_eq!(actual.size(), whole.size(), "segment {segment}");
+            let worst = host(&actual)
+                .iter()
+                .zip(&expected)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(worst < 1e-5, "segment {segment}: differs by {worst}");
+        }
     }
 }

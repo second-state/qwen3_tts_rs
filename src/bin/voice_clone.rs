@@ -123,7 +123,15 @@ fn main() -> anyhow::Result<()> {
     }
     println!();
 
-    let chunks = chunk_text(text, 400);
+    // Chinese as the model reads it best, in the text and in the transcript
+    // of the reference recording: Simplified characters, and Taiwan's
+    // readings for `zh-TW`. See `qwen3_tts_rs::chinese`.
+    let chunks: Vec<String> = chunk_text(text, 400)
+        .iter()
+        .map(|chunk| qwen3_tts_rs::chinese::for_model(chunk, language).into_owned())
+        .collect();
+    let ref_text = ref_text.map(|text| qwen3_tts_rs::chinese::for_model(text, language));
+    let ref_text = ref_text.as_deref();
     let num_chunks = chunks.len();
 
     // Pre-load audio encoder and encode reference audio once (for ICL mode)

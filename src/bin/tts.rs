@@ -7,14 +7,19 @@ use clap::Parser;
 use qwen3_tts_rs::api::narration::Narration;
 use qwen3_tts_rs::api::prosody::Prosody;
 use qwen3_tts_rs::audio::write_wav;
-use qwen3_tts_rs::inference::{language_name, TTSInference};
-use qwen3_tts_rs::tensor::{Device, Precision};
+use qwen3_tts_rs::audio_encoder::AudioEncoder;
+use qwen3_tts_rs::config::Qwen3TTSConfig;
+use qwen3_tts_rs::inference::{detect_language, language_name, TTSInference};
+use qwen3_tts_rs::speaker_encoder::SpeakerEncoder;
+use qwen3_tts_rs::tensor::{Device, Precision, Tensor};
+use qwen3_tts_rs::voices::VoiceFolder;
 use same_file::Handle;
 use std::fs::File;
 use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 
-/// Generate speech with a Qwen3 CustomVoice model.
+/// Generate speech with a preset voice of a Qwen3 CustomVoice model, or with
+/// a reference voice of a voices folder on any model.
 #[derive(Parser, Debug)]
 struct Args {
     /// Compute device (auto, cpu, cuda, cuda:N or metal, depending on backend).
@@ -27,10 +32,13 @@ struct Args {
     model_path: PathBuf,
     #[arg(default_value = "Hello! This is a test of the Qwen3 TTS system.")]
     text: String,
+    /// A preset voice of the model, or a voice of the --voices folder.
     #[arg(default_value = "Vivian")]
     speaker: String,
-    #[arg(default_value = "english")]
-    language: String,
+    /// Language name or code. Without it a voice of the --voices folder
+    /// speaks its own language, or else the language of the text, and a
+    /// preset voice speaks English.
+    language: Option<String>,
     /// Optional style direction for 1.7B CustomVoice.
     #[arg(default_value = "")]
     instruction: String,
@@ -41,6 +49,10 @@ struct Args {
     /// WAV to guide pitch variation and pauses while keeping the preset voice.
     #[arg(long)]
     prosody_reference: Option<PathBuf>,
+    /// Folder of reference voices: `<name>.wav` with `<name>.txt`, and
+    /// `<name>.<language>.wav` for a recording per language.
+    #[arg(long)]
+    voices: Option<PathBuf>,
     /// Destination WAV. Must differ from the prosody reference.
     #[arg(long, default_value = "output.wav")]
     output: PathBuf,
@@ -93,11 +105,44 @@ fn main() -> anyhow::Result<()> {
         prosody,
         narration,
         prosody_reference,
+        voices,
         output,
     } = Args::parse();
     anyhow::ensure!(!text.trim().is_empty(), "Input text is empty");
+    // A voice of the folder, if the name is one. Its language tags are
+    // checked once the model is loaded.
+    let folder = voices
+        .as_deref()
+        .map(|dir| VoiceFolder::load(dir, |_| Ok(())))
+        .transpose()?;
+    // A model's own preset of that name comes first.
+    let presets: Vec<String> = Qwen3TTSConfig::from_file(&model_path.join("config.json"))
+        .ok()
+        .and_then(|config| config.talker_config.spk_id)
+        .map(|ids| ids.keys().map(|name| name.to_lowercase()).collect())
+        .unwrap_or_default();
+    let named = folder
+        .as_ref()
+        .and_then(|folder| folder.resolve(&speaker, &presets));
+    // A model without presets has only the folder's voices to name.
+    if let (Some(folder), None, true) = (&folder, named, presets.is_empty()) {
+        let names: Vec<&str> = folder.voices.keys().map(String::as_str).collect();
+        anyhow::ensure!(
+            names.is_empty(),
+            "Unknown voice '{speaker}'. Reference voices: {}",
+            names.join(", ")
+        );
+    }
+    // The language: the one given, else the voice's. Without either, a
+    // reference voice takes it from the text and a preset speaks English.
+    let tag = language
+        .or_else(|| named.and_then(|(_, voice)| voice.language.clone()))
+        .or_else(|| named.is_none().then(|| "english".to_owned()));
     // The narration planner compares names, so a code becomes a name here.
-    let language = language_name(&language).to_owned();
+    let language = match &tag {
+        Some(tag) => language_name(tag).to_owned(),
+        None => detect_language(&text).to_owned(),
+    };
     let reference = prosody_reference
         .as_deref()
         .map(|path| open_reference(path, &output))
@@ -105,8 +150,16 @@ fn main() -> anyhow::Result<()> {
     let reader = reference
         .as_ref()
         .map(|file| BufReader::new(file.as_file()));
-    let chunks =
+    let mut chunks =
         narration.plan_with_reader(prosody, &text, &language, &instruction, false, reader)?;
+    // Chinese as the model reads it best: Simplified characters, and
+    // Taiwan's readings for `zh-TW`. See `qwen3_tts_rs::chinese`.
+    for chunk in &mut chunks {
+        let tag = tag
+            .as_deref()
+            .unwrap_or_else(|| detect_language(&chunk.text));
+        chunk.text = qwen3_tts_rs::chinese::for_model(&chunk.text, tag).into_owned();
+    }
 
     let device = Device::select(&device)?;
     println!("Device: {device}, precision: {}", precision.resolve(device));
@@ -118,17 +171,47 @@ fn main() -> anyhow::Result<()> {
     println!();
     println!("Generating speech...");
     println!("  Text: \"{}\"", text);
-    println!("  Speaker: {}", speaker);
+    match named {
+        Some((name, _)) => println!("  Voice: {name} (reference voice)"),
+        None => println!("  Speaker: {}", speaker),
+    }
     println!("  Language: {}", language);
     if !instruction.is_empty() {
         println!("  Instruction: \"{}\"", instruction);
     }
     println!();
 
+    if let Some(tag) = &tag {
+        inference.validate_language(tag)?;
+    }
     prosody
-        .validate_plan(inference.config(), &chunks, false)
+        .validate_plan(inference.config(), &chunks, named.is_some())
         .map_err(anyhow::Error::msg)?;
     let num_chunks = chunks.len();
+
+    // A reference voice is cloned as the API server does it: the model
+    // continues the recording. The speaker encoder of a Base model adds the
+    // speaker's x-vector; other models use zeros in its place.
+    let encoders = match named {
+        Some(_) => {
+            let tokenizer = model_path
+                .join("speech_tokenizer")
+                .join("model.safetensors");
+            let config = inference.config().speaker_encoder_config.clone();
+            let speaker = SpeakerEncoder::load(inference.weights(), &config, device).ok();
+            Some((
+                AudioEncoder::load(&tokenizer, device)?,
+                speaker,
+                config.sample_rate,
+            ))
+        }
+        None => None,
+    };
+    // Each recording of the voice, encoded when a chunk first needs it.
+    let mut encoded: Vec<Option<(Tensor, Vec<Vec<i64>>)>> = Vec::new();
+    encoded.resize_with(named.map_or(0, |(_, voice)| voice.recordings.len()), || {
+        None
+    });
 
     let mut all_waveform: Vec<f32> = Vec::new();
     let mut sample_rate = 24000u32;
@@ -139,15 +222,54 @@ fn main() -> anyhow::Result<()> {
             println!("  Chunk: \"{}\"", chunk.text);
         }
 
-        let (mut waveform, sr) = inference.generate_with_instruct(
-            &chunk.text,
-            &speaker,
-            &language,
-            &chunk.instruction,
-            0.9,  // temperature
-            50,   // top_k
-            2048, // max_codes
-        )?;
+        let language = match &tag {
+            Some(_) => language.as_str(),
+            None => detect_language(&chunk.text),
+        };
+        let (mut waveform, sr) = if let (Some((_, voice)), Some((audio, speaker, rate))) =
+            (named, &encoders)
+        {
+            let at = voice.recording_for(language);
+            let recording = &voice.recordings[at];
+            if encoded[at].is_none() {
+                let samples = if recording.rate == *rate {
+                    recording.samples.clone()
+                } else {
+                    qwen3_tts_rs::audio::resample(&recording.samples, recording.rate, *rate)?
+                };
+                let embedding = match speaker {
+                    Some(speaker) => speaker.extract_embedding(&samples)?,
+                    None => {
+                        Tensor::from_slice_f32(&vec![
+                            0.0;
+                            inference.config().talker_config.hidden_size
+                        ])
+                    }
+                };
+                encoded[at] = Some((embedding, audio.encode(&samples)?));
+            }
+            let (embedding, codes) = encoded[at].as_ref().expect("encoded above");
+            inference.generate_with_icl(
+                &chunk.text,
+                &recording.text,
+                codes,
+                embedding,
+                language,
+                0.9,
+                50,
+                2048,
+            )?
+        } else {
+            inference.generate_with_instruct(
+                &chunk.text,
+                &speaker,
+                language,
+                &chunk.instruction,
+                0.9,  // temperature
+                50,   // top_k
+                2048, // max_codes
+            )?
+        };
 
         sample_rate = sr;
         prosody.limit_pauses(&mut waveform, sr);

@@ -26,3 +26,6 @@ models/
 
 # Python virtual environment for the model download tools
 .venv/
+
+# Reference voices are part of the repository.
+!voices/*.wav

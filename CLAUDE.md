@@ -16,10 +16,11 @@ The crate supports two computation backends:
 | `Qwen3-TTS-12Hz-0.6B-CustomVoice` | Preset speaker voices | 9 built-in speakers. Talker hidden size 1024 |
 | `Qwen3-TTS-12Hz-0.6B-Base` | Voice cloning (ICL) | Has speaker encoder weights |
 | `Qwen3-TTS-12Hz-1.7B-CustomVoice` | Preset voices + voice instruction control | Supports style instructions like "Speak urgently". Talker hidden size 2048 |
+| `Qwen3-TTS-12Hz-1.7B-Base` | Voice cloning (ICL) | The deployment default, with the reference voices of `voices/`. No presets, no style instructions |
 
 The release workflow also packages tokenizers for `Qwen3-TTS-12Hz-1.7B-Base` and `Qwen3-TTS-12Hz-1.7B-VoiceDesign`. Neither is covered by the integration tests.
 
-Available speakers: `serena`, `vivian`, `uncle_fu`, `ryan`, `aiden`, `ono_anna`, `sohee`, `eric`, `dylan`.
+Preset speakers of the CustomVoice models: `serena`, `vivian`, `uncle_fu`, `ryan`, `aiden`, `ono_anna`, `sohee`, `eric`, `dylan`. Reference voices in `voices/`, for any model: `vivian`, `serena`, `ryan`, `aiden` (recordings of those presets), `yating`, `chiahao` (Taiwanese Mandarin), `kaman`, `chunkit` (Cantonese).
 
 ## Build & Run
 
@@ -40,6 +41,9 @@ cargo run --release --bin voice_clone -- models/Qwen3-TTS-12Hz-0.6B-Base referen
 
 # API server (OpenAI-compatible)
 cargo run --release --bin api_server -- models/Qwen3-TTS-12Hz-0.6B-CustomVoice --port 8080
+
+# API server with the eight reference voices of voices/ (what deploy/create.sh sets up)
+cargo run --release --bin api_server -- models/Qwen3-TTS-12Hz-1.7B-Base --voices voices --port 8080
 ```
 
 ## Architecture
@@ -75,7 +79,9 @@ Target text ──────────────────────�
 | `Cargo.toml` | Package manifest. Defines `tch-backend` (default) and `mlx` features as mutually exclusive. |
 | `build.rs` | Build script. When `mlx` feature is active, builds the mlx-c git submodule via CMake and links Metal/Accelerate/MPS frameworks. No-op for tch backend. |
 | `install.sh` | Installation helper script. |
-| `deploy/` | Self-contained server folder for Apple Silicon. `create.sh` builds the MLX backend and assembles binaries, `mlx.metallib`, one model, `start.sh`/`stop.sh`/`status.sh`, `settings.sh`, `server.env` and a README made from `README.template.md`. |
+| `deploy/` | Self-contained server folder for Apple Silicon. `create.sh` builds the MLX backend and assembles binaries, `mlx.metallib`, one model (`Qwen3-TTS-12Hz-1.7B-Base` for a new folder unless another is named; an existing folder keeps its model), the reference voices, `start.sh`/`stop.sh`/`status.sh`, `settings.sh`, `server.env` and a README made from `README.template.md`. |
+| `voices/` | Reference voices served by name with `api_server --voices` and `tts --voices`: `<name>.wav` and `<name>.txt` (transcript), or one pair per language as `<name>.<language>.wav`, optionally `<name>.lang`, and a `default` file. Holds `vivian`, `serena`, `ryan` and `aiden` (English and Mandarin, recorded with the CustomVoice presets of those names) `yating` and `chiahao` (Mandarin with a Taiwanese accent, `.lang` = `zh-TW`), and `kaman` and `chunkit` (Cantonese, `.lang` = `yue`). `voices/README.md` gives their source and terms. |
+| `resource/` | Text tables compiled into the crate by `src/chinese.rs`: `taiwan_readings.txt` and `traditional_to_simplified.txt` (derived from OpenCC, Apache-2.0). |
 
 ### `src/lib.rs`
 
@@ -97,6 +103,14 @@ Core domain types: `Language` (English/Chinese/Japanese/Korean/Auto), `Speaker`,
 
 Error types using `thiserror`. `Qwen3TTSError` covers model loading, tokenization, inference, audio processing, and I/O failures. Exports a `Result<T>` type alias.
 
+### `src/chinese.rs`
+
+Rewrites Chinese text before it is tokenized. `for_model(text, language)` is what the binaries and the API call: `simplified()` writes Traditional characters as Simplified ones, and for `zh-TW` `taiwan_readings()` first respells the words that Taiwan reads differently (垃圾 as 勒色, 星期 as 星旗). Text in other languages, and `auto`, is returned unchanged. The result is for the model only. See "Taiwanese Mandarin" below.
+
+### `src/voices.rs`
+
+`VoiceFolder::load()` reads a folder of reference voices: a `Voice` is one or more `Recording`s (samples, transcript, optional language from the file name), an optional default language (`.lang`) and the folder may name a `default` voice. `Voice::recording_for(language)` picks the recording to continue: the one in that language, else the one without a language, else the first; Cantonese falls back on a Chinese recording. `resolve(name, presets)` maps a requested name to a voice of the folder: a model's own preset of that name wins, then the folder's voice, then for an OpenAI name the first of `voice_choices()` the folder has, then the default voice. See "Voices for a Base model".
+
 ### `src/tokenizer.rs`
 
 Wraps HuggingFace `tokenizers` crate. Loads `tokenizer.json`, handles special token IDs (`<|audio_bos|>`, `<|audio_eos|>`, `<|text_eos|>`, codec tokens), and formats chat-template prompts for different generation modes.
@@ -107,7 +121,7 @@ High-level model API (`Qwen3TTSModel`). Provides `generate_custom_voice()`, `gen
 
 ### `src/inference.rs`
 
-Core inference engine (`TTSInference`). Loads transformer weights from safetensors, implements autoregressive token generation with KV cache, top-k/temperature sampling, and codec token extraction. Provides `generate_with_params()`, `generate_with_instruct()`, `generate_with_xvector()`, and `generate_with_icl()`. The two voice cloning entry points return an error when the speaker embedding length differs from the Talker hidden size. Speaker and language names resolve through `lookup_id()`, which rejects a name the model does not list; `validate_voice()` and `validate_language()` expose that check. Diagnostics go through `tracing` (debug level), not stdout.
+Core inference engine (`TTSInference`). Loads transformer weights from safetensors, implements autoregressive token generation with KV cache, top-k/temperature sampling, and codec token extraction. Provides `generate_with_params()`, `generate_with_instruct()`, `generate_with_xvector()`, and `generate_with_icl()`. The two voice cloning entry points return an error when the speaker embedding length differs from the Talker hidden size. `generate_with_icl()` builds the prompt of the official implementation (see "Voice Cloning: ICL Architecture"), and `reference_state()` keeps the vocoder state after each of the last eight reference recordings so that only the new frames are decoded. Speaker and language names resolve through `lookup_id()`, which rejects a name the model does not list; `validate_voice()` and `validate_language()` expose that check. `auto` and Cantonese (`yue`, `zh-HK`; `is_cantonese()`) have no language ID: `think_tokens()` then builds the official prefix without a language (`codec_nothink_id`), one position shorter. `detect_language()` tells the language of a text from its script for requests that name none. Diagnostics go through `tracing` (debug level), not stdout.
 
 | Submodule | Description |
 |-----------|-------------|
@@ -132,7 +146,7 @@ Weight management. Loads `.safetensors` files from model directories, provides t
 
 BigVGAN vocoder that converts codec token embeddings to audio waveforms. Implements `ResBlock`, `AMPBlock`, upsampling layers with Snake activation, and the full BigVGAN generator architecture.
 
-`src/vocoder/stream.rs` keeps the per-utterance state (`VocoderStream`) that lets the causal decoder emit audio batch by batch for frame streaming. `decode()` keeps histories for the next batch; `finish()` (MLX) decodes the last batch and keeps nothing, so a single call costs the same as a pass without streaming state.
+`src/vocoder/stream.rs` keeps the per-utterance state (`VocoderStream`) that lets the causal decoder emit audio batch by batch for frame streaming. `decode()` keeps histories for the next batch; `finish()` (MLX) decodes the last batch and keeps nothing, so a single call costs the same as a pass without streaming state. `prime()` runs a reference recording's frames through the decoder without producing audio and `into_state()` returns the resulting `VocoderState`; `resume()` continues from a copy of it. Voice cloning uses these to decode only the generated frames.
 
 On MLX the vocoder layers keep their data channels-last behind a transposed view, compute upsampling as an ordinary convolution (`Polyphase`) and run the Snake activation as one custom Metal kernel. Whole utterances are decoded under an MLX memory limit, at most 192 frames per pass (`decode_in_segments` in `inference.rs`), to bound working memory without losing speed. See "MLX Performance" below.
 
@@ -146,6 +160,8 @@ Audio I/O and processing utilities. WAV file reading/writing (via `hound`), resa
 
 Speech tokenizer that encodes reference audio into codec tokens for ICL voice cloning. Loads from `speech_tokenizer/model.safetensors`. Uses a VQ-VAE-style encoder with residual vector quantization.
 
+On MLX the convolution stack runs in segments of 75 output positions (6 s of audio) with the left context each layer needs, under a `WorkingMemoryLimit` (`conv_stack_in_segments`). The codes are identical to one pass. libtorch runs one pass.
+
 ### `src/speaker_encoder.rs`
 
 ECAPA-TDNN speaker encoder that extracts x-vector speaker embeddings from reference audio. Used in voice cloning to condition generation on speaker identity. Only present in Base model variants.
@@ -155,8 +171,8 @@ ECAPA-TDNN speaker encoder that extracts x-vector speaker embeddings from refere
 | File | Description |
 |------|-------------|
 | `mod.rs` | Module declaration. |
-| `types.rs` | Request/response types: `SpeechRequest`, `SseAudioDelta`, `SseAudioDone`, `ApiError`, `HealthResponse`, `ModelsResponse`. Maps OpenAI voice names (alloy→serena, echo→ryan, etc.) to Qwen3 speakers. |
-| `routes.rs` | Axum route handlers. `POST /v1/audio/speech` dispatches to `speech_full` (returns complete audio in any format) or `speech_stream` (SSE with base64 PCM chunks; `stream_frames` sends PCM every N codec frames). Voice cloning always uses ICL mode. `CloneData` stores speaker embedding as `Vec<f32>` for thread safety. `zero_speaker_embedding()` supplies the stand-in embedding for models without a speaker encoder. Rejects unknown voices and languages and empty reference audio with HTTP 400. `lock_models()` and `task_error()` keep the server usable after a request panics. Logs one info line per request and one on completion. |
+| `types.rs` | Request/response types: `SpeechRequest`, `SseAudioDelta`, `SseAudioDone`, `ApiError`, `HealthResponse`, `ModelsResponse`, `VoicesResponse`. Maps OpenAI voice names (alloy→serena, echo→ryan, etc.) to Qwen3 speakers (`map_voice`); `voice_choices()` lists the stand-ins a voices folder may offer instead. |
+| `routes.rs` | Axum route handlers. `POST /v1/audio/speech` dispatches to `speech_full` (returns complete audio in any format) or `speech_stream` (SSE with base64 PCM chunks; `stream_frames` sends PCM every N codec frames). `GET /v1/voices` lists reference voices and presets. Voice cloning always uses ICL mode, from an `audio_sample` in the request or from a reference voice of the `--voices` folder named in `voice` (`Models::load_voices`, `named_voice`). Without a `language` in the request a reference voice uses its own, else the language of each chunk (`detect_language`), and `named_voice` continues the voice's recording in that language. A reference is stored encoded as `ReferenceVoice` (speaker embedding as `Vec<f32>` for thread safety, codec frames, transcript): a named voice when it is first used, a request's sample in a cache of the last eight (`request_voice`). `zero_speaker_embedding()` supplies the stand-in embedding for models without a speaker encoder. Rejects unknown voices and languages and empty reference audio with HTTP 400 (`unknown_voice`). `lock_models()` and `task_error()` keep the server usable after a request panics. Logs one info line per request and one on completion. |
 | `encode.rs` | Audio encoding for multiple output formats. `encode_audio()` dispatches to format-specific encoders: WAV (via `write_wav_bytes`), raw PCM (16-bit LE), MP3 (128 kbps CBR, resampled to 44.1 kHz), FLAC (lossless 16-bit), OGG Opus (resampled to 48 kHz, 20ms frames, RFC 7845 headers). |
 | `chunking.rs` | Text chunking. `chunk_text_streaming()` splits aggressively at clause boundaries (≤60 chars) for first chunk, then sentence boundaries for rest. `chunk_text()` convenience wrapper uses uniform sentence-level splitting for non-streaming paths (CLI and API full responses). |
 | `prosody.rs` | `Prosody` options shared by the `tts` CLI and the API: `expressive` (a delivery instruction per sentence, 1.7B CustomVoice only) and `max_pause_ms` (shortens long pauses). Turns text into `Utterance { text, instruction }` items. |
@@ -166,9 +182,9 @@ ECAPA-TDNN speaker encoder that extracts x-vector speaker embeddings from refere
 
 | File | Description |
 |------|-------------|
-| `tts.rs` | CLI for preset-voice speech generation. Args: `<model_path> [text] [speaker] [language] [instruction]`, plus `--output`, `--expressive`, `--max-pause-ms`, `--emotion`, `--emphasis`, `--pace`, `--prosody-reference`. Chunks long text at sentence boundaries (~400 chars), generates per chunk, concatenates waveforms. |
+| `tts.rs` | CLI for speech with a preset or, with `--voices <dir>`, a reference voice of that folder (cloned in ICL mode; a Base model needs this). Args: `<model_path> [text] [speaker] [language] [instruction]`, plus `--output`, `--voices`, `--expressive`, `--max-pause-ms`, `--emotion`, `--emphasis`, `--pace`, `--prosody-reference`. Chunks long text at sentence boundaries (~400 chars), generates per chunk, concatenates waveforms. |
 | `voice_clone.rs` | CLI for voice cloning. Args: `<model_path> <reference.wav> [text] [language] [reference_transcript]`. Uses ICL mode when the transcript is given and x-vector-only mode otherwise. Requires the speaker encoder, so it needs a Base model. Chunks synthesis text (not reference text), reuses pre-computed reference data across chunks. Writes `output_voice_clone.wav`. |
-| `api_server.rs` | Axum HTTP server. Loads model, optional speaker encoder, optional audio encoder. Serves `/health`, `/v1/models`, `/v1/audio/speech`. Options: `--host`, `--port`. No authentication. |
+| `api_server.rs` | Axum HTTP server. Loads model, optional speaker encoder, optional audio encoder. Serves `/health`, `/v1/models`, `/v1/voices`, `/v1/audio/speech`. Options: `--host`, `--port`, `--voices <dir>`. No authentication. |
 
 All three binaries accept `--device` and `--precision`.
 
@@ -225,7 +241,111 @@ When the speaker encoder is available (Base models), it extracts an x-vector emb
 
 **The `voice_clone` CLI differs from the API.** It always loads the speaker encoder and fails without one, so it needs a Base model. It uses ICL mode when a reference transcript is given and x-vector-only mode otherwise.
 
-**API server note:** `CloneData` stores speaker embeddings as `Vec<f32>` instead of `Tensor` because tch's raw C pointers are not `Send + Sync`, which is required by `tokio::task::spawn_blocking`. The tensor is reconstructed via `Tensor::from_slice_f32()` inside the blocking task.
+**API server note:** `ReferenceVoice` stores speaker embeddings as `Vec<f32>` instead of `Tensor` because tch's raw C pointers are not `Send + Sync`, which is required by `tokio::task::spawn_blocking`. The tensor is reconstructed via `Tensor::from_slice_f32()` inside the blocking task.
+
+### Prompt layout
+
+`build_input_embeddings_with_icl()` follows `generate_icl_prompt` of the official implementation in its non-streaming mode:
+
+```
+codec prefix (6 positions, with the speaker embedding)
+reference transcript + target text + tts_eos     each paired with codec_pad
+codec_bos + reference frames                     each paired with tts_pad
+```
+
+The prompt ends at the last reference frame, so the model continues the reference recording. This port used to append a second `codec_bos` after the reference. That starts a new utterance instead. Without it the accent score of the result rose from 0.75 to 0.81 with synthetic studio-quality references and from 0.60 to 0.76 with Common Voice references, and speaker similarity from 0.78 to 0.84 and from 0.70 to 0.79 (96 clips each, 1.7B Base). English cloning is unchanged (word errors 2.3% both ways on 1.7B, 2.6% and 2.3% on 0.6B). The official streaming layout (text and reference frames interleaved) was tried too: same accent, but runaway clips (character error 27% in one run).
+
+### Decoding continues the reference
+
+The vocoder is causal, and speech that continues a recording must be decoded with the recording as its past, or the first frames click. The released code decoded reference and result together and cut the reference's audio off, so a 23 s reference added 23 s of vocoder work to every request. `reference_state()` now runs the reference through the decoder once (`VocoderStream::prime`), keeps the `VocoderState` for the last eight references, and each request decodes only its own frames from a copy of that state (`VocoderStream::resume`).
+
+`prime()` runs the attention layers over the whole reference and the convolutions over its last 16 frames only. The convolutions see a short past: the state from 16 frames gives audio within 1 of 32768 of the full pass in under 0.03% of samples; from 4 frames it differs by 106 in 2.6%.
+
+### Reference voices
+
+A reference is encoded once: speaker embedding, codec frames, and the vocoder state above. The API keeps the encoded form of a named voice of the `--voices` folder for the life of the process (encoded at first use, so startup stays fast and an unused voice costs nothing) and of the last eight `audio_sample` recordings, keyed by a hash of sample and transcript. After the first request a reference voice costs the prompt pass over its frames and nothing else; see "Cloned speech" under "MLX Performance".
+
+## Voices for a Base model
+
+The deployment default is `Qwen3-TTS-12Hz-1.7B-Base` with the eight voices of `voices/`. A Base model has no presets, so every voice is a recording that the model continues (ICL). The four regular voices (`vivian`, `serena`, `ryan`, `aiden`) are recordings made with the 1.7B CustomVoice presets of the same names, so clients keep the voice IDs.
+
+What was measured to get there (1.7B Base `bf16`, five presets, 12 English and 12 Chinese test sentences each; word and character error from a speech recognizer, `simP` = a WavLM speaker-verification model's similarity to the preset reading the same sentences, where two readings by the preset itself score 0.96 to 0.99):
+
+| Recording used for the voice | English: errors, simP | Chinese: errors, simP |
+|------------------------------|-----------------------|-----------------------|
+| In the language of the text (about 10 s) | 3.3%, 0.955 | 0.4%, 0.962 |
+| The same, prompt without a language tag (`auto`) | 2.9%, 0.957 | 0.7%, 0.959 |
+| First sentence only (about 5 s) | 2.7%, 0.938 | 0.4%, 0.967 |
+| In the other language | 3.2%, 0.884 | 0.6%, 0.962 |
+| English and Chinese recordings joined | 2.5%, 0.920 | 0.4%, 0.965 |
+| Chinese and English joined | 3.3%, 0.952 | 0.3%, 0.959 |
+| Speaker embedding only (x-vector mode) | 2.9%, 0.856 | 0.4%, 0.921 |
+
+- **One recording per language, chosen by the language of the text.** A Chinese recording gives English a Chinese accent and a different voice (0.884); the reverse costs less. Joined recordings are no better than the right single one and lengthen every prompt. This is why a voice can have `<name>.en.wav` and `<name>.zh.wav` and why `detect_language()` exists.
+- **Which take is recorded matters as much as the setup.** Four candidate recordings per voice and language (the best of three takes of four texts) scored 0.86 to 0.99 for `serena` in English and 0.87 to 0.96 for `ryan`. `voices/README.md` describes the selection. Score candidates on test sentences; the recording's own quality score (UTMOS) did not predict the result.
+- **`uncle_fu` was left out**: its clones were the furthest from the preset (0.92 in English) and its English recordings scored lowest.
+- **INT8 costs nothing measurable.** The regular and Taiwanese voices through the API, requests without a language, 200 clips per setting: English errors 2.9% `bf16` and 2.8% `int8`, Chinese 0.1% and 0.3%, simP 0.97 in both, Taiwanese accent 0.945 and 0.940, no clip that ran on. 0.6B Base: 2.7%, 0.6%, 0.97, 0.91. So `int8` stays the deployment default.
+- **No cost in speed or memory.** Seconds of computing per second of audio through the API on 1.7B Base `int8`, clips of about 5 / 10 / 27 s: no reference 0.238 / 0.236 / 0.236 (0.241 / 0.237 / 0.238 before this work), `yating` 0.268 / 0.253 / 0.246 (0.269 / 0.254 / 0.248), `serena` with Chinese text 0.257 / 0.249 / 0.243. Highest footprint in that run 3.55 GB, the same as before (3.56 GB); `bf16` 4.93 GB both. Each recording holds about 8 MB once encoded, and `active_mb` is constant after the tenth.
+- **Measure memory with the GPU to yourself.** The same server peaked at 5.4 GB while another process was synthesizing on the GPU and at 4.9 GB alone: a busy GPU lengthens MLX's backlog of scheduled work, and the backlog is memory.
+- **Presets win over folder voices of the same name** (`VoiceFolder::resolve`), so the same folder serves a CustomVoice model without replacing its presets.
+- Mixed-language sentences score 6 to 10% character error with every setup and with the presets themselves (9.2%); most of it is the recognizer.
+
+## Cantonese
+
+Cantonese is not among the ten languages of the open models, and the config has no language ID for it. The Base models speak it when the prompt continues a Cantonese recording. `language: "yue"` (`zh-HK`, `cantonese`) selects the prompt without a language tag and leaves the text as written (`chinese::for_model` does not touch it).
+
+Measured with a language identifier (SenseVoiceSmall; it named the language of 100 of 100 real Cantonese and Mandarin FLEURS clips correctly) and the character error of its Cantonese transcript (real studio Cantonese 1.0%, real FLEURS read speech 6.0%), on colloquial sentences (你食咗飯未呀) and formal ones:
+
+| Setup, 1.7B Base | Heard as Cantonese | Errors: colloquial, formal |
+|------------------|--------------------|----------------------------|
+| Two studio recordings as reference, no tag, text as written (60 clips) | 100% | 4.0%, 1.8% |
+| ... `int8` | 100% | 3.7%, 1.5% |
+| ... 0.6B Base | 100% | 3.7%, 6.6% |
+| ... text converted to Simplified | 100% | 2.1%, 1.5% |
+| Five FLEURS recordings (room noise), no tag, as written | 98% | 6 to 14% for four, run-on clips for one |
+| ... text converted to Simplified | 92% | 14 to 18% for two, run-on clips for three |
+| Mandarin recording of `vivian` or `serena` as reference (50 clips) | 0% | |
+| Speaker embedding only, Cantonese speaker | 74% colloquial, 0% formal | |
+| Speaker embedding only, the four regular voices (200 clips) | 0% | |
+
+- **The recording decides the language.** Cantonese text with a Mandarin recording is read in Mandarin, with any tag.
+- **A clean recording is needed.** The noisy FLEURS clips gave run-on speech; the same pattern as with noisy Taiwanese references.
+- **Script is a language cue.** Simplified text fixed three misread characters with the studio recordings (錶, 尋, 鍾) but pushed weaker recordings towards Mandarin and run-on clips. Text is therefore left as written for `yue`.
+- **No tag beats the `chinese` tag slightly** (Mandarin in 2 of 112 clips against 5).
+- **A noisy recording can be re-recorded by the model.** The model's continuation of a noisy FLEURS clip is clean speech in the same voice. Takes that the recognizer transcribed exactly, used as the reference, did as well as the studio recordings: 100% Cantonese, 3.5 to 4.5% and 0.9% errors for five of eight candidates, where the original clip of one of them had 24% errors on formal text. `voices/` holds the two best (`kaman`, `chunkit`), made from CC BY 4.0 clips; `voices/README.md` carries the attribution, which must stay with them. Through the API with `.lang` = `yue`: 60 of 60 clips Cantonese on each of 1.7B `bf16`, 1.7B `int8` and 0.6B `int8`, errors 3.7% colloquial and 0.2 to 0.4% formal on 1.7B, 6.1% and 3.1% on 0.6B.
+- They are among the default voices. On the 1.7B CustomVoice model (`int8`) they gave Cantonese in 60 of 60 clips too, errors 3.6% colloquial and 1.3% formal. In the same run the preset `serena` with `language: yue` was heard as Cantonese in 6 of 6 clips (8.5% errors), where the recording `serena` on a Base model gives Mandarin; six clips are too few to rely on.
+- `VoiceFolder::load` and `deploy/create.sh` read only the top level of a voices folder.
+- The studio recordings used for the measurements above (MagicData `magicdata-dialect-cantonese-tts-lite`) carry an Apache-2.0 tag but their dataset card states CC BY-NC-ND 4.0, so they were used for evaluation only.
+- A text processor cannot add a language to a model that reads characters: it can only select what the model learned. That is what the Taiwan table does for a few dozen words of Mandarin. Other systems that speak Cantonese were trained on Cantonese audio.
+
+## Taiwanese Mandarin
+
+The request was speech that sounds like a speaker from Taiwan. What was measured, with an accent classifier (probability of Taiwan against Mainland Mandarin; real Taiwanese speech scores 0.98, Mainland speech 0.07), a speech recognizer and a speaker-similarity model:
+
+| What | Result |
+|------|--------|
+| Preset voices with Traditional text and `zh-TW` | Mainland accent: `vivian` 0.39, `uncle_fu` 0.13 |
+| ... with a style instruction asking for a Taiwanese accent, in Chinese or English | No change: `vivian` 0.30 and 0.36 against 0.31 without, `serena` 0.21 and 0.23 against 0.18 |
+| Speaker embedding alone (x-vector mode) from a Taiwanese recording | 0.45 |
+| ICL cloning of a Mainland speaker | 0.04 |
+| ICL cloning of Common Voice recordings of Taiwanese speakers, one clip | 0.60 with the old prompt layout, 0.76 with the official one |
+| ... four clips of the speaker joined (about 20 s) | 0.88 |
+| ICL cloning of synthetic Taiwanese voices, one sentence | 0.75 with the old layout, 0.81 with the official one; 0.92 for the best sentence |
+| ... two sentences (the shipped voices), 1.7B Base | 0.92 to 0.96, all 128 clips judged Taiwanese |
+| Temperature 0.5 to 1.0, top-k 20, zero speaker embedding, language `auto` | No change beyond noise (0.93 to 0.96) |
+
+**The accent comes from the reference frames in the prompt and from nothing else.** Clean studio-quality references beat noisy real recordings, two sentences beat one and three, and Base models beat CustomVoice models: the shipped voices score 0.92 to 0.96 on 1.7B Base, 0.84 and 0.90 on 0.6B Base, 0.87 and 0.75 on 1.7B CustomVoice and 0.92 and 0.78 on 0.6B CustomVoice (`yating` and `chiahao`, 32 sentences each, standard error 0.01 to 0.04). A reference whose sentence ends in a particle (喔) makes the model start one clip in six with it.
+
+**Readings.** A cloned Taiwanese voice still says 垃圾 as lājī and 星期 as xīngqī: readings come from the text. The model takes no phonemes, and pinyin in the text is read unreliably, but a word written with other characters is read as those characters. `resource/taiwan_readings.txt` lists such respellings (垃圾 as 勒色, 期 as 旗) and `chinese::taiwan_readings()` applies them for `zh-TW`, to the request text and to the reference transcript.
+
+- Check a new entry with a phone recognizer (`facebook/wav2vec2-lv-60-espeak-cv-ft`): synthesize the word as written and respelled and compare. The rules that change vowels or consonants showed the intended change (垃圾, 血, 液, 攜, 蝸, 姊, 堤, 噸, 驟 and others); 咖哩 as 喀理 changed nothing and was removed. Two clips of the same text differ in a phone or two, so repeat before judging. The recognizer's tone digits are not reliable.
+- Tone-only rules (期, 微, 究) rest on the replacement character having one reading. A pitch measurement on the last syllable of 14 words agreed with the intended tone for 7, disagreed for 3 and was unclear for 4, with four clips per word: not evidence either way.
+- The respelled text did not cost intelligibility: character error 1.4% with the rules and 1.3% without on 12 sentences full of such words, most of it the recognizer writing 身份 for 身分.
+- A replacement must be a common character with a single reading and must not itself be a key of the table (a test checks this).
+
+**Traditional characters.** The models read Simplified text better. On 28 sentences written in Traditional characters, character error fell from 2.2% to 0.7% (reference voices, 1.7B Base), 3.9% to 0.5% (0.6B Base), 5.4% to 0.7% (reference voices on 1.7B CustomVoice) and 4.7% to 1.3% (presets) when the same text was given in Simplified characters, with the same accent scores. Characters that have no Simplified twin in common use were the trouble: 颱風 was read as a different word in every clip and once ran on for 164 seconds. `chinese::simplified()` therefore converts all Chinese text (`resource/traditional_to_simplified.txt`, from OpenCC's character and phrase tables). It is not applied to `auto`, because Japanese text shares characters.
+
+**Scoring pitfalls.** The recognizer writes numbers as digits, 身份 for 身分 and 的 for 地; compare after normalizing numbers, and read the errors before blaming the model. The accent classifier is noisy on short clips: a voice's mean over 20 to 30 clips moves by 0.02 to 0.04 between runs.
 
 ---
 
@@ -392,6 +512,44 @@ Measured on an M4 Pro (64 GB), greedy decoding of 96 frames (7.7 s of audio), wh
 | Buffer cache of 128 MB | Same on clips up to 15 s, 1 to 2.5% slower on 48 s clips. |
 | A 64 MB cache during the vocoder pass | Peak 0.3 GB lower, 0.2 to 0.4% slower. |
 
+### Cloned speech
+
+A request with a reference recording used to pay for the recording four times: the speaker encoder, the audio encoder, the Talker's pass over the prompt (which holds one position per reference frame), and a vocoder pass over reference and result together. Stage times on 1.7B for a recording of 5.6 / 15 / 23 / 47 s: audio encoder 24 / 62 / 93 / 192 ms, prompt pass 97 / 164 / 226 / 370 ms (41 ms for a preset), and a vocoder pass that decoded the recording's frames along with the result's.
+
+Seconds of computing per second of audio through the API server, best of three, clips of about 5 / 10 / 27 s, 15 s recording:
+
+| Model | Preset or no reference | Reference, release 0.3.0 | Reference voice now |
+|-------|------------------------|--------------------------|---------------------|
+| 1.7B CustomVoice `int8` | 0.240 / 0.238 / 0.237 | 0.335 / 0.288 / 0.262 | 0.266 / 0.255 / 0.249 |
+| 1.7B Base `bf16` | 0.384 / 0.381 / 0.381 | 0.505 / 0.452 / 0.408 | 0.412 / 0.401 / 0.393 |
+| 1.7B Base `int8` | 0.238 / 0.237 / 0.238 | 0.348 / 0.304 / 0.265 | 0.271 / 0.256 / 0.249 |
+| 0.6B Base `bf16` | 0.279 / 0.275 / 0.275 | 0.370 / 0.333 / 0.299 | 0.292 / 0.286 / 0.284 |
+
+On a 5 s clip a reference of 6 / 15 / 23 s costs 7 / 13 / 20% over a preset on 1.7B CustomVoice `int8`, against 20 / 39 / 64% in release 0.3.0. Preset speech is unchanged.
+
+**What is in place**
+
+- **Encoded references are kept** (`ReferenceVoice` in `routes.rs`): named voices for the life of the process, the last eight `audio_sample` recordings by hash.
+- **The vocoder resumes after the reference** (`reference_state`, `VocoderStream::prime`): see "Decoding continues the reference". Only the generated frames are decoded.
+- **The audio encoder's convolutions run in segments under a memory limit** (`conv_stack_in_segments`, 75 positions, 384 MB). MLX scheduled the whole stack at once: 0.7 GB of working memory for a 5.6 s recording and 2.1 GB for 47 s. Now about 0.4 GB at any length, with identical codes; 1.5 ms slower for the 5.6 s recording and faster for longer ones.
+- **The prompt pass runs under a memory limit** when the prompt has more than 128 positions (`PROMPT_LIMIT_POSITIONS`, 352 MB): peak working memory 0.36 GB instead of up to 0.72 GB, time within 0.7%.
+- **The speaker encoder runs under a memory limit** (384 MB).
+
+**What is left** is the prompt pass: 0.5 to 0.75 ms per reference frame, 0.15 s for a 15 s recording, plus attention over a longer cache in every step (about 0.5 ms per frame). The reference frames sit after the target text in the prompt, so their keys and values depend on the text and cannot be kept between requests. A shorter recording is the only lever, and one sentence gives a weaker accent than two.
+
+**Tried and rejected**
+
+| Idea | Result |
+|------|--------|
+| Vocoder state from the last 4 reference frames | Audio differs by up to 106 of 32768 in 2.6% of samples. 16 frames: 1 of 32768 in under 0.03%. |
+| Encoder segments of 50 positions with a 256 MB limit | 0.27 to 0.31 GB instead of 0.39 to 0.42 GB, but 7% slower on a 5.6 s recording. |
+| The official streaming prompt layout (text and reference interleaved) | It would let the reference's keys and values be cached. Runaway clips: character error 27% in one run of 48. |
+| x-vector mode (speaker embedding only, no reference frames in the prompt) | As fast as a preset, but the accent is lost (0.45 against 0.75 and more). |
+
+Memory with reference voices, whole process: highest footprint 3.6 GB on 1.7B CustomVoice `int8` (3.3 GB with presets only, 3.7 GB in release 0.3.0), 5.0 GB on 1.7B Base `bf16`, 3.7 GB on 1.7B Base `int8`, 3.0 GB on 0.6B Base `bf16`. An encoded reference holds about 10 MB for a 15 s recording, and at most eight request recordings are kept: over 56 requests with 14 different recordings `active_mb` stayed between 2513 and 2517 MB after every request and the footprint between 3027 and 3066 MB (1.7B Base `int8`). The first cloning request also loads the audio and speaker encoders (0.26 GB).
+
+**Measuring a per-request cost through the API.** The API has no temperature setting, so every request is sampled and its clip has its own length. Send a dozen requests, fit time against audio duration, and compare the fits: with the 15 s recording kept, a request took 0.237 s per second of audio plus 0.163 s (residual 3 ms); with a new recording every time, 82 ms more. That 82 ms is the whole cost of encoding a reference. A single first-against-second request comparison gave 0.2 s, which was mostly the two clips differing in length.
+
 ### MLX memory
 
 API server on an M4 Pro, whole process (`footprint`), over 200 to 300 requests of mixed kinds and lengths:
@@ -492,7 +650,7 @@ For the MLX backend add `--no-default-features --features mlx` to each command. 
 
 `cargo test --release` — no model weights required.
 
-Tests cover: core types (Language, Speaker, AudioInput), audio utilities (URL detection, base64 detection, normalization), configuration (defaults, serialization), tokenizer config, model params builder, Snake activation, vocoder config defaults, text chunking strategies, the `topk` ordering contract, the top-k threshold and sampling, host copies of strided tensors, the causal upsampling layer against its definition, voice and language lookup, lock recovery after a panicking request, and (MLX only) error reporting, the working-memory limit guard, the 8-bit linear layer, releasing quantized matrices from the checkpoint, and reading text table rows from a safetensors file.
+Tests cover: core types (Language, Speaker, AudioInput), audio utilities (URL detection, base64 detection, normalization), configuration (defaults, serialization), tokenizer config, model params builder, Snake activation, vocoder config defaults, text chunking strategies, the `topk` ordering contract, the top-k threshold and sampling, host copies of strided tensors, the causal upsampling layer against its definition, voice and language lookup, the prompt prefix with and without a language, the language of a text by its script, loading a voices folder (recordings per language, default voice, preset precedence, OpenAI names), rejecting an unknown voice when the server has reference voices, Chinese text rewriting (Taiwan readings, Traditional to Simplified, and both tables), the audio encoder's convolution stack in segments against one pass, lock recovery after a panicking request, and (MLX only) error reporting, the working-memory limit guard, the 8-bit linear layer, releasing quantized matrices from the checkpoint, and reading text table rows from a safetensors file.
 
 Run the unit tests under both backends. Tests that create tensors must call `Device::select("cpu")` first, because MLX has no device until one is selected.
 
@@ -511,6 +669,9 @@ Run the unit tests under both backends. Tests that create tensors must call `Dev
 | 3.6b Voice clone API (1.7B) | 1.7B CustomVoice | `curl -d @clone_request.json` | HTTP 200, valid WAV, server still answers `/health` afterwards. Not in the integration workflow; run it by hand |
 | 3.7 Instruction (urgent) | 1.7B CustomVoice | `tts <model> "..." Vivian english "Speak urgently"` | Valid WAV with urgent style |
 | 3.8 Instruction (happy) | 1.7B CustomVoice | `tts <model> "..." Vivian english "Speak happily"` | Valid WAV with happy style |
+| 3.9 Reference voice API | 1.7B Base, and a CustomVoice model | `api_server <model> --voices voices`, then `curl -d '{"input":"颱風過後，星期五再清理垃圾。","voice":"yating"}'` and `curl /v1/voices` | HTTP 200, valid WAV, the list names `yating`, `chiahao`, `kaman` and `chunkit`. `"voice":"yatin"` returns HTTP 400 on a Base model. Not in the integration workflow; run it by hand |
+| 3.9b Regular voices | 1.7B Base and 0.6B Base | Same server: `"voice":"vivian"` with English text, then with Chinese text, `"voice":"alloy"`, `"voice":"onyx"`, and `tts <model> "Hello" serena --voices voices` | HTTP 200 and valid WAVs without a `language` in the request. `RUST_LOG=info,qwen3_tts_rs::api=debug` logs the language chosen for each chunk. `/v1/voices` lists eight reference voices with `languages` and `"default":"serena"`. On a CustomVoice model the four names are listed as presets |
+| 3.10 Taiwanese voice CLI | 1.7B Base | `voice_clone <model> voices/yating.wav "..." zh-TW "$(cat voices/yating.txt)"` | Valid WAV |
 
 ### 4. API Server Tests (in CI integration workflow)
 
@@ -574,7 +735,7 @@ All three workflows are manual (`workflow_dispatch`). Nothing runs automatically
 
 15. **A poisoned lock outlives the request that caused it.** The models sit behind one `std::sync::Mutex`. A panic while it is held poisons it, and `lock().map_err(..)` then fails every later request until restart. Generation only reads the models, so recovering the guard is safe.
 
-16. **Fallback IDs hide typos.** An unknown speaker or language used to map to codec ID 0, so a misspelled name returned audio in an unintended voice or language setting. Models that list voices or languages now reject other names (HTTP 400 in the API). `auto` and models without such a table still use ID 0; `auto` is not implemented as a real language-free prompt.
+16. **Fallback IDs hide typos.** An unknown speaker or language used to map to codec ID 0, so a misspelled name returned audio in an unintended voice or language setting. Models that list voices or languages now reject other names (HTTP 400 in the API). Models without such a table still use ID 0. `auto` was ID 0 in the language slot until lesson 33.
 
 17. **Find the bottleneck before optimizing MLX code.** Single-position decoding is limited by weight bytes, not by kernel launches or graph building. Merging projections, fusing activations and preallocating the KV cache each removed kernels and gained nothing. Halving the bytes (BF16 instead of FP32, then INT8) gained 1.6 times each. The largest gain needed no new code: the default precision converted BF16 checkpoints to FP32.
 
@@ -593,3 +754,25 @@ All three workflows are manual (`workflow_dispatch`). Nothing runs automatically
 24. **Report a cost only after trying to remove it.** The first memory fix decoded speech in 12-frame segments and was 2 to 3% slower. That was measured and written down as the price. The price was not needed: the memory came from MLX scheduling far ahead of the GPU, and its memory limit holds scheduling back at no cost. When a fix for one resource costs another, find out what the cost is made of (here a fixed 6 ms per pass and 12 ms per boundary) before accepting it.
 
 25. **Do not hard-code Cargo's build directory.** The release workflow and `deploy/create.sh` copied `mlx.metallib` from `target/release/build/qwen3-tts-rs-<hash>/out/lib/`. Cargo 1.101 writes to `target/release/build/qwen3-tts-rs/<hash>/out/lib/`, so the macOS release build compiled and then failed at packaging. Both now look in both places. The workflows delete `Cargo.lock` and install the latest stable Rust, so they meet toolchain changes before a local build does: run the release workflow on a pre-release first, and promote the release once all five assets are there.
+
+26. **An accent is cloned from audio, not requested in text.** Traditional characters, a `zh-TW` tag and style instructions left the presets with a Mainland accent. A two-sentence reference recording of a Taiwanese voice gave speech that an accent classifier scored 0.95, against 0.98 for real Taiwanese speech and 0.13 to 0.39 for the presets. When a quality is in the training audio but not in the text interface, put an example of it in the prompt.
+
+27. **Compare a port's prompt with the reference implementation token by token.** The cloning prompt had one extra `codec_bos` after the reference frames. Nothing failed and the clones sounded like the speaker, so it went unnoticed until an accent classifier scored the same recordings 0.06 to 0.16 higher with the official layout.
+
+28. **Give the model the script it was trained on.** Traditional characters without a common Simplified twin were misread or started runaway clips, on every model and voice. Converting the text cut character errors by a factor of three to eight. Look at which words the errors fall on before tuning sampling or prompts.
+
+29. **Read the errors before trusting an error rate.** A 5 to 11% character error rate was mostly the recognizer writing numbers as digits. After normalizing, the real rate was 2 to 3%, and reading those errors pointed at the Traditional characters of lesson 28.
+
+30. **Cache what a reference costs, at every stage.** A cloned request paid for the audio encoder, the speaker encoder and a vocoder pass over the whole reference, every time. Keeping the encoded reference and the vocoder's state after it left only the prompt pass, and a 23 s reference went from 64% slower than a preset to 20% slower on a 5 s clip. The vocoder state needs only the last 16 frames of the reference for its convolutions; measure how much past a causal layer really uses before replaying all of it.
+
+31. **A check that cannot fail in one direction is not a check.** The pitch measurement for tone-only respellings agreed with the intended tone for half the words, with four clips per word. That was reported as unverified instead of as support. The phone recognizer, which did show clear changes for vowels and consonants, carried only those rules.
+
+32. **A cloned voice brings its recording's language habits along.** A Mandarin recording gave English a Chinese accent and a voice further from the speaker (similarity 0.88 against 0.96); joining an English and a Chinese recording did not fix it. The fix was a recording per language and choosing by the language of the text. When a voice must work in two languages, test each with the recording of the other before settling on one recording.
+
+33. **Read how the reference implementation spells "none".** `auto` was implemented as language ID 0 in the language slot. The official code leaves the slot out and uses a different opening token (`codec_nothink_id`). Nothing failed, because ID 0 is a valid embedding row. Cantonese depends on the real thing.
+
+34. **Select recordings by what they produce.** Candidate recordings of one preset, all transcribed exactly and all with high quality scores, gave clones with similarity 0.86 to 0.99. Only synthesizing test sentences from each candidate told them apart.
+
+35. **Let the model clean its own reference.** Noisy recordings make poor references (run-on clips), and good open recordings are rare. The model's continuation of a noisy clip is clean, keeps the voice and the language, and works as a reference as well as a studio recording once takes with an exact transcript are selected. The preset recordings of the regular voices and the Cantonese voices were both made this way.
+
+36. **Check a dataset's card, not its license tag.** The Cantonese studio corpus is tagged Apache-2.0 and its card says CC BY-NC-ND 4.0. The recordings were used for measurement and not shipped.

@@ -12,7 +12,7 @@ use std::collections::HashMap;
 
 mod stream;
 use stream::AttentionHistory;
-pub(crate) use stream::VocoderStream;
+pub(crate) use stream::{VocoderState, VocoderStream};
 
 /// Configuration for the vocoder decoder.
 #[derive(Debug, Clone)]
