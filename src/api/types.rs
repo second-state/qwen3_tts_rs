@@ -20,8 +20,9 @@ pub struct SpeechRequest {
     pub input: String,
 
     /// Voice name. Accepts OpenAI voice names (alloy, echo, fable, onyx, nova, shimmer)
-    /// or Qwen3 speaker names directly (serena, vivian, ryan, etc.).
-    #[serde(default = "default_voice")]
+    /// or Qwen3 speaker names directly (serena, vivian, ryan, etc.). OpenAI's
+    /// object form, `{"id": "serena"}`, names the same voices.
+    #[serde(default = "default_voice", deserialize_with = "voice_name")]
     pub voice: String,
 
     /// Model name (accepted for compatibility, ignored).
@@ -66,16 +67,136 @@ pub struct SpeechRequest {
     #[serde(default)]
     pub prosody_reference: Option<String>,
 
-    /// Base64-encoded reference audio for voice cloning (ICL mode).
-    /// Must be accompanied by `audio_sample_text` with the reference transcript.
+    /// A reference recording for this request: the speech is in its voice.
+    /// The bytes of an audio file (WAV, MP3, FLAC, Ogg, M4A, WebM) in
+    /// base64, bare or as a `data:` URL. The name is the one the Qwen3-TTS
+    /// Python API and other OpenAI-style servers use.
+    #[serde(default)]
+    pub ref_audio: Option<String>,
+
+    /// What the reference recording says. With it the model continues the
+    /// recording (ICL mode), which copies voice and accent best. Without it
+    /// only the speaker embedding of the recording is used, which needs a
+    /// Base model.
+    #[serde(default)]
+    pub ref_text: Option<String>,
+
+    /// Use only the speaker embedding of the recording, also when a
+    /// transcript is given.
+    #[serde(default)]
+    pub x_vector_only_mode: bool,
+
+    /// The recording as a list of `{"audio", "text"}`, the form of Fish
+    /// Audio's API. One entry is supported.
+    #[serde(default)]
+    pub references: Vec<ReferenceItem>,
+
+    /// `ref_audio` under the name some hosted Qwen3-TTS APIs use.
+    #[serde(default)]
+    pub reference_audio: Option<String>,
+
+    /// `ref_text` under that naming.
+    #[serde(default)]
+    pub reference_text: Option<String>,
+
+    /// The earlier name of `ref_audio`.
     #[serde(default)]
     pub audio_sample: Option<String>,
 
-    /// Transcript of the reference audio (required for voice cloning).
-    /// Voice cloning uses ICL (in-context learning) mode, which conditions generation
-    /// on both the reference audio codec tokens and this text transcript.
+    /// The earlier name of `ref_text`.
     #[serde(default)]
     pub audio_sample_text: Option<String>,
+}
+
+/// One entry of `references` in a [`SpeechRequest`].
+#[derive(Debug, Deserialize)]
+pub struct ReferenceItem {
+    /// The audio file in base64, bare or as a `data:` URL.
+    pub audio: String,
+    /// What the recording says.
+    #[serde(default)]
+    pub text: Option<String>,
+}
+
+/// The reference recording of a request, whichever fields carried it.
+#[derive(Debug, PartialEq)]
+pub struct ReferenceInput<'a> {
+    /// The audio file in base64, bare or as a `data:` URL.
+    pub audio: &'a str,
+    /// What the recording says, when the model is to continue the recording.
+    pub text: Option<&'a str>,
+    /// The request field the audio came in, for error messages.
+    pub field: &'static str,
+}
+
+impl SpeechRequest {
+    /// Whether the request brings a reference recording.
+    pub fn has_reference(&self) -> bool {
+        self.ref_audio.is_some()
+            || self.reference_audio.is_some()
+            || self.audio_sample.is_some()
+            || !self.references.is_empty()
+    }
+
+    /// The reference recording and its transcript, from `ref_audio` and
+    /// `ref_text`, from `reference_audio` and `reference_text`, from
+    /// `audio_sample` and `audio_sample_text`, or from the one entry of
+    /// `references`.
+    pub fn reference(&self) -> Result<Option<ReferenceInput<'_>>, ApiError> {
+        if self.references.len() > 1 {
+            return Err(ApiError::bad_request(
+                "One reference recording per request is supported: send one entry in references",
+            ));
+        }
+        let entry = self.references.first();
+        let mut sources = [
+            ("ref_audio", self.ref_audio.as_deref()),
+            ("reference_audio", self.reference_audio.as_deref()),
+            ("audio_sample", self.audio_sample.as_deref()),
+            ("references", entry.map(|item| item.audio.as_str())),
+        ]
+        .into_iter()
+        .filter_map(|(field, audio)| audio.map(|audio| (field, audio)));
+        // A blank transcript counts as none.
+        fn filled(text: Option<&str>) -> Option<&str> {
+            text.filter(|text| !text.trim().is_empty())
+        }
+        let text = filled(self.ref_text.as_deref())
+            .or(filled(self.reference_text.as_deref()))
+            .or(filled(self.audio_sample_text.as_deref()))
+            .or(filled(entry.and_then(|item| item.text.as_deref())));
+        let Some((field, audio)) = sources.next() else {
+            return match text {
+                Some(_) => Err(ApiError::bad_request(
+                    "ref_text is the transcript of a reference recording: send the recording as ref_audio",
+                )),
+                None => Ok(None),
+            };
+        };
+        if let Some((other, _)) = sources.next() {
+            return Err(ApiError::bad_request(format!(
+                "Send the reference recording once: both {field} and {other} are set"
+            )));
+        }
+        Ok(Some(ReferenceInput {
+            audio,
+            text: text.filter(|_| !self.x_vector_only_mode),
+            field,
+        }))
+    }
+}
+
+/// `voice` as a name or as OpenAI's object form `{"id": "<name>"}`.
+fn voice_name<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Voice {
+        Name(String),
+        Object { id: String },
+    }
+    Ok(match Voice::deserialize(deserializer)? {
+        Voice::Name(name) | Voice::Object { id: name } => name,
+    })
 }
 
 fn default_voice() -> String {
@@ -100,6 +221,11 @@ pub fn map_voice(voice: &str) -> &str {
         "onyx" => "eric",
         "nova" => "ono_anna",
         "shimmer" => "sohee",
+        // The voices OpenAI added later.
+        "coral" | "marin" => "vivian",
+        "sage" => "serena",
+        "ash" | "cedar" => "aiden",
+        "ballad" | "verse" => "ryan",
         // Pass through Qwen3 native speaker names
         other => {
             // Return original voice string for native names
@@ -109,6 +235,13 @@ pub fn map_voice(voice: &str) -> &str {
         }
     }
 }
+
+/// The voice names of OpenAI's speech API. Each maps to a Qwen3 voice, so a
+/// client written for OpenAI works unchanged.
+pub const OPENAI_VOICES: [&str; 13] = [
+    "alloy", "ash", "ballad", "coral", "echo", "fable", "onyx", "nova", "sage", "shimmer", "verse",
+    "marin", "cedar",
+];
 
 /// The Qwen3 voices that can stand in for an OpenAI voice name, best first:
 /// the one [`map_voice`] gives, then others of the same kind. A server whose
@@ -122,13 +255,17 @@ pub fn voice_choices(voice: &str) -> &'static [&'static str] {
         "onyx" => &["eric", "aiden", "uncle_fu", "ryan"],
         "nova" => &["ono_anna", "vivian", "serena"],
         "shimmer" => &["sohee", "serena", "vivian"],
+        "coral" | "marin" => &["vivian", "serena"],
+        "sage" => &["serena", "vivian"],
+        "ash" | "cedar" => &["aiden", "ryan"],
+        "ballad" | "verse" => &["ryan", "aiden"],
         _ => &[],
     }
 }
 
 #[test]
 fn every_openai_voice_starts_with_its_qwen3_voice() {
-    for name in ["alloy", "echo", "fable", "onyx", "nova", "shimmer"] {
+    for name in OPENAI_VOICES {
         assert_eq!(voice_choices(name)[0], map_voice(name), "{name}");
     }
     assert!(voice_choices("vivian").is_empty());
@@ -219,6 +356,7 @@ pub struct VoicesResponse {
 }
 
 /// API error type with OpenAI-compatible error response format.
+#[derive(Debug)]
 pub struct ApiError {
     /// HTTP status code.
     pub status: StatusCode,
@@ -264,5 +402,102 @@ impl From<crate::error::Qwen3TTSError> for ApiError {
             crate::error::Qwen3TTSError::InvalidInput(_) => ApiError::bad_request(e.to_string()),
             _ => ApiError::internal(e.to_string()),
         }
+    }
+}
+
+#[test]
+fn voice_is_a_name_or_an_object_with_an_id() {
+    let parse = |json: &str| serde_json::from_str::<SpeechRequest>(json);
+    assert_eq!(parse(r#"{"input":"Hi"}"#).unwrap().voice, "alloy");
+    assert_eq!(
+        parse(r#"{"input":"Hi","voice":"serena"}"#).unwrap().voice,
+        "serena"
+    );
+    assert_eq!(
+        parse(r#"{"input":"Hi","voice":{"id":"serena"}}"#)
+            .unwrap()
+            .voice,
+        "serena"
+    );
+    assert!(parse(r#"{"input":"Hi","voice":{"name":"serena"}}"#).is_err());
+    assert!(parse(r#"{"input":"Hi","voice":7}"#).is_err());
+}
+
+#[test]
+fn the_reference_recording_comes_in_one_of_three_forms() {
+    let reference = |json: serde_json::Value| {
+        let mut body = serde_json::json!({"input": "Hi"});
+        body.as_object_mut()
+            .unwrap()
+            .extend(json.as_object().unwrap().clone());
+        let req: SpeechRequest = serde_json::from_value(body).unwrap();
+        let found = req
+            .reference()
+            .map(|r| r.map(|r| (r.audio.to_owned(), r.text.map(str::to_owned), r.field)))
+            .map_err(|e| e.message);
+        (req.has_reference(), found)
+    };
+    let json = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+    let both = |field| Ok(Some(("QQ==".to_owned(), Some("Hello.".to_owned()), field)));
+    let alone = |field| Ok(Some(("QQ==".to_owned(), None, field)));
+
+    // A plain OpenAI request has none.
+    assert_eq!(reference(json("{}")), (false, Ok(None)));
+    assert_eq!(
+        reference(json(r#"{"ref_audio":"QQ==","ref_text":"Hello."}"#)),
+        (true, both("ref_audio"))
+    );
+    assert_eq!(
+        reference(json(
+            r#"{"audio_sample":"QQ==","audio_sample_text":"Hello."}"#
+        )),
+        (true, both("audio_sample"))
+    );
+    assert_eq!(
+        reference(json(
+            r#"{"reference_audio":"QQ==","reference_text":"Hello."}"#
+        )),
+        (true, both("reference_audio"))
+    );
+    assert_eq!(
+        reference(json(r#"{"references":[{"audio":"QQ==","text":"Hello."}]}"#)),
+        (true, both("references"))
+    );
+    // The transcript is optional, and a blank one counts as none.
+    assert_eq!(
+        reference(json(r#"{"ref_audio":"QQ=="}"#)),
+        (true, alone("ref_audio"))
+    );
+    assert_eq!(
+        reference(json(r#"{"ref_audio":"QQ==","ref_text":"  "}"#)),
+        (true, alone("ref_audio"))
+    );
+    assert_eq!(
+        reference(json(r#"{"references":[{"audio":"QQ=="}]}"#)),
+        (true, alone("references"))
+    );
+    assert_eq!(
+        reference(json(
+            r#"{"ref_audio":"QQ==","ref_text":"Hello.","x_vector_only_mode":true}"#
+        )),
+        (true, alone("ref_audio"))
+    );
+    // Mistakes are named.
+    for (body, part) in [
+        (
+            r#"{"ref_audio":"QQ==","audio_sample":"QQ=="}"#,
+            "both ref_audio and audio_sample",
+        ),
+        (
+            r#"{"references":[{"audio":"QQ=="},{"audio":"QQ=="}]}"#,
+            "One reference recording",
+        ),
+        (
+            r#"{"ref_text":"Hello."}"#,
+            "send the recording as ref_audio",
+        ),
+    ] {
+        let (_, found) = reference(json(body));
+        assert!(found.clone().unwrap_err().contains(part), "{found:?}");
     }
 }

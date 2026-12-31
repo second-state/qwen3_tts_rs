@@ -14,6 +14,7 @@ use std::io::{BufWriter, Cursor, Seek, Write};
 use url::Url;
 
 pub mod analysis;
+pub mod decode;
 
 /// Supported audio input types.
 #[derive(Debug, Clone)]

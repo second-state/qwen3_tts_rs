@@ -38,7 +38,7 @@ server keeps running after you close the terminal. It does not start again
 after a reboot; run `./start.sh` again.
 
 - Base URL: `http://localhost:@PORT@/v1`
-- API key: none. The server ignores the `Authorization` header, so an empty key works.
+- API key: none. The server ignores the `Authorization` header, so any key or an empty one works.
 - Listens on `127.0.0.1` only. `HOST=0.0.0.0 ./start.sh` exposes it to the network,
   and since there is no authentication anyone who can reach the port can use it.
 
@@ -140,24 +140,31 @@ With the OpenAI Python client:
 ```python
 from openai import OpenAI
 
-client = OpenAI(base_url="http://localhost:@PORT@/v1", api_key="")
+# The SDK refuses an empty key; any text will do.
+client = OpenAI(base_url="http://localhost:@PORT@/v1", api_key="none")
 client.audio.speech.create(
-    model="qwen3-tts", voice="vivian", input="Hello from Qwen3 TTS."
+    model="qwen3-tts", voice="vivian", input="Hello from Qwen3 TTS.",
+    response_format="wav",
 ).write_to_file("hello.wav")
 ```
+
+A request written for OpenAI works as it is. Two things differ: without
+`response_format` the answer is WAV (OpenAI sends MP3), and `aac` is not
+offered.
 
 ### Request fields
 
 | Field | Values |
 |-------|--------|
 | `input` | Text, up to 4096 characters. Long text is split at sentence boundaries |
-| `voice` | A voice of `voices/`: `vivian`, `serena`, `ryan`, `aiden`, `yating`, `chiahao`, `kaman`, `chunkit`. OpenAI names also work: `alloy` and `shimmer` are `serena`, `fable` and `nova` are `vivian`, `echo` is `ryan`, `onyx` is `aiden`. A CustomVoice model also has its nine presets |
+| `voice` | A voice of `voices/`: `vivian`, `serena`, `ryan`, `aiden`, `yating`, `chiahao`, `kaman`, `chunkit`. OpenAI names also work: `alloy`, `shimmer` and `sage` are `serena`, `fable`, `nova`, `coral` and `marin` are `vivian`, `echo`, `ballad` and `verse` are `ryan`, `onyx`, `ash` and `cedar` are `aiden`. The object form `{"id": "serena"}` works too. A CustomVoice model also has its nine presets |
 | `language` | Optional. Without it the voice's own language applies (`zh-TW` for `yating` and `chiahao`, `yue` for `kaman` and `chunkit`), else the language of the text: Chinese, Japanese, Korean, and English for everything else. Name it for other languages: `german`, `french`, `spanish`, `italian`, `portuguese`, `russian`, or the code (`de`, `fr`, `es`, `it`, `pt`, `ru`, and `en`, `zh`, `ja`, `ko`). `zh-TW` is Chinese with Taiwan's readings (星期 as xīngqí, 垃圾 as lèsè). `yue` is Cantonese and needs a voice with a Cantonese recording. `auto` leaves the choice to the model |
 | `response_format` | `wav` (default), `mp3`, `flac`, `opus`, `ogg`, `pcm` |
 | `speed` | 0.25 to 4.0 (default 1.0) |
 | `stream` | `true` for server-sent events; requires `response_format: "pcm"` |
-| `audio_sample`, `audio_sample_text` | Voice cloning for one request: a base64 WAV and its transcript (both required) |
-| `instructions`, `expressive`, `emotions`, `emphasis`, `pace`, `stream_frames` | Style direction and frame streaming. Only with a preset of a CustomVoice model (`instructions` and the delivery controls need the 1.7B one) |
+| `ref_audio`, `ref_text` | A voice for one request: a recording as base64 (WAV, MP3, FLAC, Ogg, M4A or WebM, 1 to 60 s) and what it says. See [A voice in the request](#a-voice-in-the-request) |
+| `instructions` | Style direction. Followed by the presets of the 1.7B CustomVoice model. Other voices speak without it |
+| `expressive`, `emotions`, `emphasis`, `pace`, `stream_frames` | Delivery controls and frame streaming. Only with a preset of a CustomVoice model (the delivery controls need the 1.7B one); HTTP 400 otherwise |
 
 Other endpoints: `GET /health`, `GET /v1/models`, `GET /v1/voices`. The
 project README documents every field.
@@ -205,8 +212,9 @@ To add a voice, put files in `voices/` and restart the server:
 
 A recording is encoded the first time it is used (under 0.1 s) and kept in
 memory after that (about 10 MB). The model reads the recording with every
-request, which takes 0.1 to 0.2 s. `instructions`, `expressive` and
-`stream_frames` do not work with these voices.
+request, which takes 0.1 to 0.2 s. These voices do not follow
+`instructions` (the request is served without them), and `expressive` and
+`stream_frames` return HTTP 400 with them.
 
 With a CustomVoice model in this folder, the model's own nine presets keep
 their names (`vivian`, `serena`, `ryan`, `aiden` among them) and take style
@@ -217,6 +225,29 @@ the measurements.
 
 `VOICES=` in `server.env` names another folder. A folder without recordings
 starts the server without these voices.
+
+### A voice in the request
+
+A request can bring a recording of a speaker instead of naming a voice. The
+recording goes in `ref_audio` as base64, and what it says in `ref_text`:
+
+```bash
+curl http://localhost:@PORT@/v1/audio/speech \
+  -H "Authorization: Bearer " -H "Content-Type: application/json" \
+  -d "{\"input\":\"Hello from a cloned voice.\",
+       \"ref_audio\":\"$(base64 < reference.mp3 | tr -d '\n')\",
+       \"ref_text\":\"What the recording says, word for word.\"}" \
+  -o cloned.wav
+```
+
+- The recording can be WAV, MP3, FLAC, Ogg, M4A or WebM, mono or stereo, 1
+  to 60 seconds long. 5 to 15 seconds of clean speech work best.
+- `ref_text` is optional with a Base model. Without it the speech is less
+  like the speaker (similarity 0.71 against 0.9), and an accent is not
+  carried over.
+- With the OpenAI SDK, pass both fields in `extra_body`.
+- A voice used all the time is better placed in `voices/`: requests then
+  name it and do not carry the audio.
 
 ### Cantonese
 
@@ -240,7 +271,7 @@ Cantonese readings. The project README has the measurements.
 ## Errors and logging
 
 - An unknown `voice` or `language` returns HTTP 400, and the message lists the
-  valid names, reference voices included. So does a voice cloning request whose `audio_sample` has no audio.
+  valid names, reference voices included. So does a request whose `ref_audio` is not a recording of 1 to 60 seconds.
 - A failure inside the model returns HTTP 500 with the reason. The server keeps
   running and answers the next request.
 - The same request gives slightly different audio each time, because speech
@@ -254,7 +285,7 @@ Cantonese readings. The project README has the measurements.
 - Requests are handled one at a time. A second request waits for the first.
 - The model files must stay in place while the server runs: it reads text
   embeddings from `model.safetensors` as requests arrive.
-- A voice cloning request (`audio_sample`) must stay under 2 MiB as a whole.
+- A request can be up to 32 MB as a whole, reference recording included.
 - The language of a text is told from its script. German, French, Spanish,
   Italian, Portuguese and Russian text is taken for English unless the
   request names the language.

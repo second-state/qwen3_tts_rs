@@ -4,9 +4,10 @@
 //! Route handlers for the OpenAI-compatible TTS API.
 
 use crate::api::encode::encode_audio;
-use crate::api::prosody::{Prosody, Utterance};
+use crate::api::prosody::{follows_instructions, Prosody, Utterance};
 use crate::api::types::*;
-use crate::audio::{load_wav_bytes, resample};
+use crate::audio::decode::decode_audio;
+use crate::audio::resample;
 use crate::audio_encoder::AudioEncoder;
 use crate::inference::{detect_language, language_name, TTSInference};
 use crate::speaker_encoder::SpeakerEncoder;
@@ -42,8 +43,8 @@ pub struct Models {
     /// encoder's weights are 0.2 GB).
     encoded: BTreeMap<String, Vec<Option<Arc<ReferenceVoice>>>>,
     /// The recordings of recent cloning requests, newest last, so that a
-    /// client that sends the same `audio_sample` again does not wait for it
-    /// to be encoded again.
+    /// client that sends the same `ref_audio` again does not wait for it to
+    /// be encoded again.
     recent: Vec<(u64, Arc<ReferenceVoice>)>,
 }
 
@@ -106,7 +107,7 @@ impl Models {
         let encoded = Arc::new(self.encode_reference(
             recording.samples.clone(),
             recording.rate,
-            recording.text.clone(),
+            Some(recording.text.clone()),
         )?);
         // The samples are not needed again.
         if let Some(voice) = self.voices.voices.get_mut(name) {
@@ -150,20 +151,25 @@ impl Models {
         &self,
         samples: Vec<f32>,
         rate: u32,
-        text: String,
+        text: Option<String>,
     ) -> Result<ReferenceVoice, ApiError> {
-        let audio_encoder = self.audio_encoder.as_ref().ok_or_else(|| {
-            ApiError::bad_request("Voice cloning requires an audio encoder (speech_tokenizer)")
-        })?;
         // The audio encoder cannot convolve an empty signal.
         if samples.is_empty() {
             return Err(ApiError::bad_request(
                 "The reference recording contains no audio",
             ));
         }
-        if text.is_empty() {
+        if text.as_deref().is_some_and(str::is_empty) {
             return Err(ApiError::bad_request(
                 "The transcript of the reference recording is empty",
+            ));
+        }
+        // Without a transcript the speaker embedding is all there is, so
+        // the model must be able to compute one.
+        if text.is_none() && self.speaker_encoder.is_none() {
+            return Err(ApiError::bad_request(
+                "This model has no speaker encoder, so it needs the transcript of the reference \
+                 recording: send ref_text. A Base model can clone a voice without one",
             ));
         }
         let se_sr = self.inference.config().speaker_encoder_config.sample_rate;
@@ -184,37 +190,44 @@ impl Models {
             zero_speaker_embedding(self.inference.config())
         };
 
-        // Encode reference audio to codec tokens
-        let codes = audio_encoder
-            .encode(&samples)
-            .map_err(|e| ApiError::internal(format!("Audio encoding failed: {}", e)))?;
+        // With a transcript the model continues the recording: encode it
+        // to codec frames.
+        let prompt = match text {
+            Some(text) => {
+                let audio_encoder = self.audio_encoder.as_ref().ok_or_else(|| {
+                    ApiError::bad_request(
+                        "Voice cloning requires an audio encoder (speech_tokenizer)",
+                    )
+                })?;
+                let codes = audio_encoder
+                    .encode(&samples)
+                    .map_err(|e| ApiError::internal(format!("Audio encoding failed: {}", e)))?;
+                Some(ReferencePrompt { codes, text })
+            }
+            None => None,
+        };
 
         Ok(ReferenceVoice {
             speaker_embedding,
-            codes,
-            text,
+            prompt,
         })
     }
 
-    /// The voice of a request's `audio_sample`, encoded now or taken from
-    /// the recordings of recent requests.
+    /// The voice of the recording a request brings, encoded now or taken
+    /// from the recordings of recent requests.
     fn request_voice(
         &mut self,
-        req: &SpeechRequest,
+        reference: &ReferenceInput<'_>,
         tag: Option<&str>,
     ) -> Result<Arc<ReferenceVoice>, ApiError> {
-        let text = req.audio_sample_text.as_ref().ok_or_else(|| {
-            ApiError::bad_request(
-                "Voice cloning requires audio_sample_text (transcript of the reference audio)",
-            )
-        })?;
         // The transcript as the model reads it best. With `zh-TW` the
         // recording is taken to be a Taiwanese speaker's.
-        let tag = tag.unwrap_or_else(|| detect_language(text));
-        let text = &crate::chinese::for_model(text, tag).into_owned();
-        let audio_b64 = req.audio_sample.as_ref().unwrap();
+        let text = reference.text.map(|text| {
+            let tag = tag.unwrap_or_else(|| detect_language(text));
+            crate::chinese::for_model(text, tag).into_owned()
+        });
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        (audio_b64, text).hash(&mut hasher);
+        (reference.audio, &text).hash(&mut hasher);
         let key = hasher.finish();
         if let Some(at) = self.recent.iter().position(|(k, _)| *k == key) {
             let entry = self.recent.remove(at);
@@ -223,21 +236,154 @@ impl Models {
             return Ok(voice);
         }
 
-        let audio_bytes = BASE64_STANDARD
-            .decode(audio_b64)
-            .map_err(|e| ApiError::bad_request(format!("Invalid base64 audio_sample: {}", e)))?;
-        let (samples, rate) = load_wav_bytes(&audio_bytes).map_err(|e| {
-            ApiError::bad_request(format!("Failed to decode audio_sample WAV: {}", e))
-        })?;
-        if samples.is_empty() {
-            return Err(ApiError::bad_request("audio_sample contains no audio"));
-        }
-        let voice = Arc::new(self.encode_reference(samples, rate, text.clone())?);
+        let (samples, rate) = decode_reference(reference.audio, reference.field)?;
+        let voice = Arc::new(self.encode_reference(samples, rate, text)?);
         if self.recent.len() >= RECENT_REFERENCES {
             self.recent.remove(0);
         }
         self.recent.push((key, voice.clone()));
         Ok(voice)
+    }
+}
+
+/// The shortest and longest reference recording a request may bring, in
+/// seconds. A shorter one does not carry a voice. A longer one copies the
+/// speaker no better and is read by the model with every request.
+const REFERENCE_SECONDS: std::ops::RangeInclusive<f32> = 1.0..=60.0;
+
+/// The peak level a request's recording is brought to.
+const REFERENCE_PEAK: f32 = 0.89;
+
+/// Base64 as clients send it: with or without padding.
+const BASE64_LENIENT: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
+    &base64::alphabet::STANDARD,
+    base64::engine::GeneralPurposeConfig::new()
+        .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent),
+);
+
+/// The bytes of a base64 string, bare or as a `data:` URL, line breaks
+/// allowed. `field` is the request field, for the message.
+fn decode_base64(value: &str, field: &str) -> Result<Vec<u8>, ApiError> {
+    let value = value.trim();
+    let scheme = value.split_once(':').map(|(scheme, _)| scheme);
+    if matches!(scheme, Some("http" | "https" | "file" | "ftp" | "s3")) {
+        return Err(ApiError::bad_request(format!(
+            "{field} must be the recording itself in base64 (bare or as a data: URL). \
+             This server does not fetch URLs"
+        )));
+    }
+    let data = match value.strip_prefix("data:") {
+        Some(rest) => {
+            let (media, data) = rest.split_once(',').ok_or_else(|| {
+                ApiError::bad_request(format!("{field} is a data: URL without data"))
+            })?;
+            if !media.ends_with(";base64") {
+                return Err(ApiError::bad_request(format!(
+                    "{field} is a data: URL that is not base64 (data:audio/wav;base64,...)"
+                )));
+            }
+            data
+        }
+        None => value,
+    };
+    let invalid =
+        |e: base64::DecodeError| ApiError::bad_request(format!("Invalid base64 {field}: {e}"));
+    if data.bytes().any(|b| b.is_ascii_whitespace()) {
+        let joined: String = data.split_ascii_whitespace().collect();
+        return BASE64_LENIENT.decode(joined).map_err(invalid);
+    }
+    BASE64_LENIENT.decode(data).map_err(invalid)
+}
+
+/// Mono samples and sample rate of a request's reference recording.
+fn decode_reference(audio: &str, field: &str) -> Result<(Vec<f32>, u32), ApiError> {
+    let bytes = decode_base64(audio, field)?;
+    if bytes.is_empty() {
+        return Err(ApiError::bad_request(format!("{field} contains no audio")));
+    }
+    let (mut samples, rate) = decode_audio(&bytes)
+        .map_err(|e| ApiError::bad_request(format!("Failed to decode {field}: {e}")))?;
+    if samples.is_empty() || rate == 0 {
+        return Err(ApiError::bad_request(format!("{field} contains no audio")));
+    }
+    // The model continues the recording at its level, and a quiet one is
+    // copied worse (similarity 0.72 at a tenth of full scale against 0.88).
+    // Bring every recording to the level of the voices in `voices/`.
+    let peak = samples.iter().fold(0f32, |peak, s| peak.max(s.abs()));
+    if peak == 0.0 {
+        return Err(ApiError::bad_request(format!("{field} is silent")));
+    }
+    let gain = REFERENCE_PEAK / peak;
+    samples.iter_mut().for_each(|s| *s *= gain);
+    let seconds = samples.len() as f32 / rate as f32;
+    if !REFERENCE_SECONDS.contains(&seconds) {
+        return Err(ApiError::bad_request(format!(
+            "{field} is {seconds:.1} s long. Send {} to {} seconds of one speaker; 5 to 15 work best",
+            REFERENCE_SECONDS.start(),
+            REFERENCE_SECONDS.end()
+        )));
+    }
+    Ok((samples, rate))
+}
+
+#[test]
+fn reference_audio_is_base64_bare_or_as_a_data_url() {
+    let bytes = b"RIFF\x00\x01\x02\xff".to_vec();
+    let b64 = BASE64_STANDARD.encode(&bytes);
+    assert!(b64.ends_with('='));
+    for value in [
+        b64.clone(),
+        b64.trim_end_matches('=').to_owned(),
+        format!("data:audio/wav;base64,{b64}"),
+        format!("data:audio/x-wav;codecs=1;base64,{b64}"),
+        format!("  {}\n{}\r\n", &b64[..4], &b64[4..]),
+    ] {
+        assert_eq!(
+            decode_base64(&value, "ref_audio").unwrap(),
+            bytes,
+            "{value}"
+        );
+    }
+    for (value, part) in [
+        ("https://example.com/voice.wav", "does not fetch URLs"),
+        ("file:///tmp/voice.wav", "does not fetch URLs"),
+        ("data:audio/wav,abc", "not base64"),
+        ("data:audio/wav;base64", "without data"),
+        ("not base64!", "Invalid base64 ref_audio"),
+    ] {
+        let error = decode_base64(value, "ref_audio").unwrap_err();
+        assert_eq!(error.status, 400);
+        assert!(error.message.contains(part), "{value}: {}", error.message);
+    }
+}
+
+#[test]
+fn a_reference_recording_has_a_sensible_length() {
+    let wav = |seconds: f32| {
+        let samples = vec![0.1f32; (seconds * 8000.0) as usize];
+        BASE64_STANDARD.encode(crate::audio::write_wav_bytes(&samples, 8000).unwrap())
+    };
+    let (samples, rate) = decode_reference(&wav(2.0), "ref_audio").unwrap();
+    assert_eq!((samples.len(), rate), (16000, 8000));
+    // Brought from a peak of 0.1 to the level of the shipped voices.
+    assert!(samples.iter().all(|s| (s - REFERENCE_PEAK).abs() < 1e-3));
+    let silence =
+        BASE64_STANDARD.encode(crate::audio::write_wav_bytes(&[0.0; 16000], 8000).unwrap());
+    let error = decode_reference(&silence, "ref_audio").unwrap_err();
+    assert!(error.message.contains("is silent"), "{}", error.message);
+    for (audio, part) in [
+        (wav(0.5), "is 0.5 s long"),
+        (wav(61.0), "is 61.0 s long"),
+        (wav(0.0), "contains no audio"),
+        (String::new(), "contains no audio"),
+        (
+            BASE64_STANDARD.encode(b"just some text, no audio in here at all"),
+            "Unrecognized audio format",
+        ),
+    ] {
+        let error = decode_reference(&audio, "ref_audio").unwrap_err();
+        assert_eq!(error.status, 400);
+        assert!(error.message.contains(part), "{}", error.message);
     }
 }
 
@@ -405,7 +551,7 @@ pub async fn speech(
         voice = %req.voice,
         format = %format,
         stream = req.stream,
-        clone = req.audio_sample.is_some(),
+        clone = req.has_reference(),
         "Speech request"
     );
     let streaming = req.stream;
@@ -464,7 +610,7 @@ fn validate_incremental(req: &SpeechRequest) -> Result<(), ApiError> {
             "stream_frames requires stream=true and a batch size of 1 to 64",
         ));
     }
-    if req.audio_sample.is_some() || req.speed != 1.0 {
+    if req.has_reference() || req.speed != 1.0 {
         return Err(ApiError::bad_request(
             "stream_frames requires a preset voice and speed=1",
         ));
@@ -492,6 +638,9 @@ fn frame_streaming_rejects_incompatible_options() {
         ("stream_frames", json!(65)),
         ("speed", json!(1.5)),
         ("audio_sample", json!("audio")),
+        ("ref_audio", json!("audio")),
+        ("reference_audio", json!("audio")),
+        ("references", json!([{"audio": "audio"}])),
         ("max_pause_ms", json!(25)),
         ("expressive", json!(true)),
     ] {
@@ -558,8 +707,7 @@ async fn speech_stream(
         .into_response())
 }
 
-/// A voice given by a recording: what cloning (always ICL mode) needs from
-/// it.
+/// A voice given by a recording: what cloning needs from it.
 ///
 /// Stores the speaker embedding as `Vec<f32>` instead of `Tensor` so that
 /// it is `Send + Sync` (required for `tokio::task::spawn_blocking`
@@ -567,6 +715,13 @@ async fn speech_stream(
 pub struct ReferenceVoice {
     /// X-vector speaker embedding data, or zeros without a speaker encoder.
     speaker_embedding: Vec<f32>,
+    /// The recording for the model to continue (ICL mode). Without it the
+    /// speaker embedding alone gives the voice (x-vector mode).
+    prompt: Option<ReferencePrompt>,
+}
+
+/// A recording as the model's prompt takes it.
+struct ReferencePrompt {
     /// Codec frames of the recording.
     codes: Vec<Vec<i64>>,
     /// What the recording says.
@@ -671,19 +826,20 @@ fn an_unknown_voice_is_rejected_when_the_server_has_voices_to_name() {
 
 impl Speech {
     fn prepare(state: AppState, req: SpeechRequest) -> Result<(Self, Vec<Utterance>), ApiError> {
-        let instruction = req.instructions.as_deref().unwrap_or_default();
+        let mut instruction = req.instructions.as_deref().unwrap_or_default();
         let (clone_data, tag) = {
             let mut models = lock_models(&state);
             // A voice given by a recording, unless the request brings its own.
             let presets = models.inference.preset_voices();
-            let named = match req.audio_sample {
+            let sample = req.reference()?;
+            let named = match sample {
                 Some(_) => None,
                 None => models
                     .voices
                     .resolve(&req.voice, &presets)
                     .map(|(name, voice)| (name.to_owned(), voice.language.clone())),
             };
-            let cloning = req.audio_sample.is_some() || named.is_some();
+            let cloning = sample.is_some() || named.is_some();
             // The language: the request's, else the voice's. Without either,
             // a cloned voice takes it from the text and a preset speaks
             // English, as it always has.
@@ -721,6 +877,23 @@ impl Speech {
                     .validate_stream(map_voice(&req.voice))
                     .map_err(|e| ApiError::bad_request(e.to_string()))?;
             }
+            // OpenAI clients send `instructions` with any voice. A voice that
+            // cannot follow them speaks without, as OpenAI's own models
+            // without that ability do. Asking for it together with a
+            // recording, or through this server's own style options, stays
+            // an error.
+            let follows = !cloning && follows_instructions(models.inference.config());
+            if !instruction.trim().is_empty()
+                && !follows
+                && sample.is_none()
+                && !req.prosody.expressive
+            {
+                tracing::warn!(
+                    voice = %req.voice,
+                    "Ignoring instructions: this voice does not follow style instructions"
+                );
+                instruction = "";
+            }
             req.prosody
                 .validate_style(
                     models.inference.config(),
@@ -739,9 +912,9 @@ impl Speech {
                     .unwrap_or_else(|| detect_language(&req.input));
                 models.named_voice(&name, language)?;
                 Some(Reference::Named(name))
-            } else if req.audio_sample.is_some() {
+            } else if let Some(sample) = &sample {
                 Some(Reference::Sample(
-                    models.request_voice(&req, tag.as_deref())?,
+                    models.request_voice(sample, tag.as_deref())?,
                 ))
             } else {
                 None
@@ -844,16 +1017,26 @@ impl Speech {
         };
         let (mut samples, sr) = if let Some(cd) = &reference {
             let embedding = Tensor::from_slice_f32(&cd.speaker_embedding);
-            models.inference.generate_with_icl(
-                &chunk.text,
-                &cd.text,
-                &cd.codes,
-                &embedding,
-                language,
-                0.9,
-                50,
-                2048,
-            )?
+            match &cd.prompt {
+                Some(prompt) => models.inference.generate_with_icl(
+                    &chunk.text,
+                    &prompt.text,
+                    &prompt.codes,
+                    &embedding,
+                    language,
+                    0.9,
+                    50,
+                    2048,
+                )?,
+                None => models.inference.generate_with_xvector(
+                    &chunk.text,
+                    &embedding,
+                    language,
+                    0.9,
+                    50,
+                    2048,
+                )?,
+            }
         } else if chunk.instruction.is_empty() {
             models
                 .inference
