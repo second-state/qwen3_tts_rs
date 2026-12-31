@@ -8,9 +8,10 @@ use crate::api::prosody::{Prosody, Utterance};
 use crate::api::types::*;
 use crate::audio::{load_wav_bytes, resample};
 use crate::audio_encoder::AudioEncoder;
-use crate::inference::{language_name, TTSInference};
+use crate::inference::{detect_language, language_name, TTSInference};
 use crate::speaker_encoder::SpeakerEncoder;
 use crate::tensor::Tensor;
+use crate::voices::VoiceFolder;
 
 use axum::extract::State;
 use axum::http::header;
@@ -18,7 +19,10 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine};
+use std::collections::BTreeMap;
 use std::convert::Infallible;
+use std::hash::{Hash, Hasher};
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// Shared application state containing loaded models.
@@ -29,6 +33,212 @@ pub struct Models {
     pub speaker_encoder: Option<SpeakerEncoder>,
     /// Audio encoder for ICL voice cloning (optional, requires speech_tokenizer).
     pub audio_encoder: Option<AudioEncoder>,
+    /// The voices of the `--voices` folder. See [`Models::load_voices`].
+    voices: VoiceFolder,
+    /// The encoded recordings of those voices, by voice name and in the
+    /// order of the voice's recordings. A recording is encoded when a
+    /// request first needs it, so a server whose voices are not used starts
+    /// as fast and holds as little as one without voices (the audio
+    /// encoder's weights are 0.2 GB).
+    encoded: BTreeMap<String, Vec<Option<Arc<ReferenceVoice>>>>,
+    /// The recordings of recent cloning requests, newest last, so that a
+    /// client that sends the same `audio_sample` again does not wait for it
+    /// to be encoded again.
+    recent: Vec<(u64, Arc<ReferenceVoice>)>,
+}
+
+/// How many request recordings stay encoded. Each holds a few kilobytes.
+const RECENT_REFERENCES: usize = 8;
+
+impl Models {
+    /// Models without reference voices.
+    pub fn new(
+        inference: TTSInference,
+        speaker_encoder: Option<SpeakerEncoder>,
+        audio_encoder: Option<AudioEncoder>,
+    ) -> Self {
+        Self {
+            inference,
+            speaker_encoder,
+            audio_encoder,
+            voices: VoiceFolder::default(),
+            encoded: BTreeMap::new(),
+            recent: Vec::new(),
+        }
+    }
+
+    /// Register the voices of a folder: see [`crate::voices`] for its files.
+    /// Returns the names. A voice named like a preset voice replaces it.
+    ///
+    /// The files are read and checked here; a recording is encoded when a
+    /// request first uses it.
+    pub fn load_voices(&mut self, dir: &Path) -> crate::error::Result<Vec<String>> {
+        if self.audio_encoder.is_none() {
+            return Err(crate::error::Qwen3TTSError::InvalidInput(
+                "Reference voices need the model's audio encoder (speech_tokenizer)".to_owned(),
+            ));
+        }
+        self.voices = VoiceFolder::load(dir, |tag| self.inference.validate_language(tag))?;
+        self.encoded = self
+            .voices
+            .voices
+            .iter()
+            .map(|(name, voice)| (name.clone(), vec![None; voice.recordings.len()]))
+            .collect();
+        Ok(self.voices.voices.keys().cloned().collect())
+    }
+
+    /// The voice the server uses for OpenAI's voice names it has no voice for.
+    pub fn default_voice(&self) -> Option<&str> {
+        self.voices.default.as_deref()
+    }
+
+    /// The encoded recording of a voice of the `--voices` folder for text in
+    /// `language`. `name` is the voice's name in the folder.
+    fn named_voice(&mut self, name: &str, language: &str) -> Result<Arc<ReferenceVoice>, ApiError> {
+        let unknown = || ApiError::bad_request(format!("Unknown voice '{name}'"));
+        let voice = self.voices.voices.get(name).ok_or_else(unknown)?;
+        let at = voice.recording_for(language);
+        if let Some(encoded) = self.encoded.get(name).and_then(|all| all[at].clone()) {
+            return Ok(encoded);
+        }
+        let recording = &voice.recordings[at];
+        let encoded = Arc::new(self.encode_reference(
+            recording.samples.clone(),
+            recording.rate,
+            recording.text.clone(),
+        )?);
+        // The samples are not needed again.
+        if let Some(voice) = self.voices.voices.get_mut(name) {
+            voice.recordings[at].samples = Vec::new();
+        }
+        self.encoded.get_mut(name).ok_or_else(unknown)?[at] = Some(encoded.clone());
+        Ok(encoded)
+    }
+
+    /// The voices a request can name: reference voices, then presets. A
+    /// preset keeps its name when the folder has a voice of the same name.
+    fn voice_list(&self) -> Vec<VoiceInfo> {
+        let presets = self.inference.preset_voices();
+        let references = self
+            .voices
+            .voices
+            .iter()
+            .filter(|(name, _)| !presets.contains(name))
+            .map(|(name, voice)| VoiceInfo {
+                id: name.clone(),
+                kind: "reference",
+                language: voice.language.clone(),
+                languages: voice.languages(),
+            });
+        let presets = presets.iter().map(|id| VoiceInfo {
+            id: id.clone(),
+            kind: "preset",
+            language: None,
+            languages: Vec::new(),
+        });
+        references.chain(presets).collect()
+    }
+
+    /// Encode a recording and its transcript for cloning.
+    ///
+    /// All voice cloning goes through ICL (in-context learning), which uses
+    /// the audio encoder to extract codec tokens from the recording. The
+    /// speaker encoder gives the x-vector embedding when the model has one;
+    /// otherwise a zero embedding is used.
+    fn encode_reference(
+        &self,
+        samples: Vec<f32>,
+        rate: u32,
+        text: String,
+    ) -> Result<ReferenceVoice, ApiError> {
+        let audio_encoder = self.audio_encoder.as_ref().ok_or_else(|| {
+            ApiError::bad_request("Voice cloning requires an audio encoder (speech_tokenizer)")
+        })?;
+        // The audio encoder cannot convolve an empty signal.
+        if samples.is_empty() {
+            return Err(ApiError::bad_request(
+                "The reference recording contains no audio",
+            ));
+        }
+        if text.is_empty() {
+            return Err(ApiError::bad_request(
+                "The transcript of the reference recording is empty",
+            ));
+        }
+        let se_sr = self.inference.config().speaker_encoder_config.sample_rate;
+        let samples = if rate != se_sr {
+            resample(&samples, rate, se_sr)
+                .map_err(|e| ApiError::internal(format!("Resampling error: {}", e)))?
+        } else {
+            samples
+        };
+
+        // Extract speaker embedding if speaker encoder is available, otherwise use zeros
+        let speaker_embedding = if let Some(speaker_encoder) = &self.speaker_encoder {
+            let emb = speaker_encoder.extract_embedding(&samples).map_err(|e| {
+                ApiError::internal(format!("Speaker embedding extraction failed: {}", e))
+            })?;
+            emb.to_vec_f32()
+        } else {
+            zero_speaker_embedding(self.inference.config())
+        };
+
+        // Encode reference audio to codec tokens
+        let codes = audio_encoder
+            .encode(&samples)
+            .map_err(|e| ApiError::internal(format!("Audio encoding failed: {}", e)))?;
+
+        Ok(ReferenceVoice {
+            speaker_embedding,
+            codes,
+            text,
+        })
+    }
+
+    /// The voice of a request's `audio_sample`, encoded now or taken from
+    /// the recordings of recent requests.
+    fn request_voice(
+        &mut self,
+        req: &SpeechRequest,
+        tag: Option<&str>,
+    ) -> Result<Arc<ReferenceVoice>, ApiError> {
+        let text = req.audio_sample_text.as_ref().ok_or_else(|| {
+            ApiError::bad_request(
+                "Voice cloning requires audio_sample_text (transcript of the reference audio)",
+            )
+        })?;
+        // The transcript as the model reads it best. With `zh-TW` the
+        // recording is taken to be a Taiwanese speaker's.
+        let tag = tag.unwrap_or_else(|| detect_language(text));
+        let text = &crate::chinese::for_model(text, tag).into_owned();
+        let audio_b64 = req.audio_sample.as_ref().unwrap();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (audio_b64, text).hash(&mut hasher);
+        let key = hasher.finish();
+        if let Some(at) = self.recent.iter().position(|(k, _)| *k == key) {
+            let entry = self.recent.remove(at);
+            let voice = entry.1.clone();
+            self.recent.push(entry);
+            return Ok(voice);
+        }
+
+        let audio_bytes = BASE64_STANDARD
+            .decode(audio_b64)
+            .map_err(|e| ApiError::bad_request(format!("Invalid base64 audio_sample: {}", e)))?;
+        let (samples, rate) = load_wav_bytes(&audio_bytes).map_err(|e| {
+            ApiError::bad_request(format!("Failed to decode audio_sample WAV: {}", e))
+        })?;
+        if samples.is_empty() {
+            return Err(ApiError::bad_request("audio_sample contains no audio"));
+        }
+        let voice = Arc::new(self.encode_reference(samples, rate, text.clone())?);
+        if self.recent.len() >= RECENT_REFERENCES {
+            self.recent.remove(0);
+        }
+        self.recent.push((key, voice.clone()));
+        Ok(voice)
+    }
 }
 
 /// Thread-safe shared state type.
@@ -95,6 +305,26 @@ async fn a_panicking_request_becomes_an_error_and_leaves_the_lock_usable() {
 /// GET /health
 pub async fn health() -> Json<HealthResponse> {
     Json(HealthResponse { status: "ok" })
+}
+
+/// GET /v1/voices
+pub async fn list_voices(State(state): State<AppState>) -> Result<Json<VoicesResponse>, ApiError> {
+    // The lock is held while speech is generated. Wait for it off the
+    // async threads.
+    let (data, default) = tokio::task::spawn_blocking(move || {
+        let models = lock_models(&state);
+        (
+            models.voice_list(),
+            models.default_voice().map(str::to_owned),
+        )
+    })
+    .await
+    .map_err(task_error)?;
+    Ok(Json(VoicesResponse {
+        object: "list",
+        data,
+        default,
+    }))
 }
 
 /// GET /v1/models
@@ -328,15 +558,19 @@ async fn speech_stream(
         .into_response())
 }
 
-/// Voice cloning data prepared from the request (always ICL mode).
+/// A voice given by a recording: what cloning (always ICL mode) needs from
+/// it.
 ///
 /// Stores the speaker embedding as `Vec<f32>` instead of `Tensor` so that
-/// `CloneData` is `Send + Sync` (required for `tokio::task::spawn_blocking`
+/// it is `Send + Sync` (required for `tokio::task::spawn_blocking`
 /// with the tch backend whose raw tensor pointers are not thread-safe).
-struct CloneData {
-    speaker_embedding_data: Vec<f32>,
-    ref_codes: Vec<Vec<i64>>,
-    ref_text: String,
+pub struct ReferenceVoice {
+    /// X-vector speaker embedding data, or zeros without a speaker encoder.
+    speaker_embedding: Vec<f32>,
+    /// Codec frames of the recording.
+    codes: Vec<Vec<i64>>,
+    /// What the recording says.
+    text: String,
 }
 
 /// Stand-in speaker embedding for models without a speaker encoder.
@@ -358,89 +592,130 @@ fn zero_speaker_embedding_matches_talker_width_without_speaker_encoder_config() 
     assert_eq!(zero_speaker_embedding(&config).len(), 2048);
 }
 
-/// Prepare voice cloning data using ICL mode.
-///
-/// All voice cloning goes through ICL (in-context learning) which uses the audio encoder
-/// to extract codec tokens from the reference audio. The speaker encoder is used for the
-/// x-vector embedding when available; otherwise a zero embedding is used.
-fn prepare_clone_data(models: &Models, req: &SpeechRequest) -> Result<CloneData, ApiError> {
-    let audio_encoder = models.audio_encoder.as_ref().ok_or_else(|| {
-        ApiError::bad_request("Voice cloning requires an audio encoder (speech_tokenizer)")
-    })?;
-
-    let ref_text = req.audio_sample_text.as_ref().ok_or_else(|| {
-        ApiError::bad_request(
-            "Voice cloning requires audio_sample_text (transcript of the reference audio)",
-        )
-    })?;
-
-    // Decode base64 audio
-    let audio_b64 = req.audio_sample.as_ref().unwrap();
-    let audio_bytes = BASE64_STANDARD
-        .decode(audio_b64)
-        .map_err(|e| ApiError::bad_request(format!("Invalid base64 audio_sample: {}", e)))?;
-
-    // Load WAV and resample to 24kHz
-    let (samples, sr) = load_wav_bytes(&audio_bytes)
-        .map_err(|e| ApiError::bad_request(format!("Failed to decode audio_sample WAV: {}", e)))?;
-    // The audio encoder cannot convolve an empty signal.
-    if samples.is_empty() {
-        return Err(ApiError::bad_request("audio_sample contains no audio"));
-    }
-
-    let se_sr = models.inference.config().speaker_encoder_config.sample_rate;
-    let samples = if sr != se_sr {
-        resample(&samples, sr, se_sr)
-            .map_err(|e| ApiError::internal(format!("Resampling error: {}", e)))?
-    } else {
-        samples
-    };
-
-    // Extract speaker embedding if speaker encoder is available, otherwise use zeros
-    let speaker_embedding_data = if let Some(speaker_encoder) = &models.speaker_encoder {
-        let emb = speaker_encoder.extract_embedding(&samples).map_err(|e| {
-            ApiError::internal(format!("Speaker embedding extraction failed: {}", e))
-        })?;
-        emb.to_vec_f32()
-    } else {
-        zero_speaker_embedding(models.inference.config())
-    };
-
-    // Encode reference audio to codec tokens
-    let ref_codes = audio_encoder
-        .encode(&samples)
-        .map_err(|e| ApiError::internal(format!("Audio encoding failed: {}", e)))?;
-
-    Ok(CloneData {
-        speaker_embedding_data,
-        ref_codes,
-        ref_text: ref_text.clone(),
-    })
-}
-
 /// Reuse the same prompts, voice conditioning and pause handling for both transports.
 struct Speech {
     state: AppState,
     voice: String,
-    language: String,
+    /// The language as the models name it, or `None` to take it from the
+    /// text of each chunk (see [`detect_language`]).
+    language: Option<String>,
     prosody: Prosody,
-    clone_data: Option<CloneData>,
+    clone_data: Option<Reference>,
+}
+
+/// Where the speech of a cloning request takes its voice from.
+enum Reference {
+    /// The recording the request brought.
+    Sample(Arc<ReferenceVoice>),
+    /// A voice of the `--voices` folder, by its name there. Which of its
+    /// recordings is used depends on the language of each chunk.
+    Named(String),
+}
+
+/// The message for a voice name no request can use, or `None` when the name
+/// is fine. `presets` are the model's own voices, `references` those of the
+/// `--voices` folder.
+///
+/// A model without presets (Base, VoiceDesign) gives every name the same
+/// unconditioned voice, and that stays so when it has no reference voices.
+/// With reference voices, a name that is none of them is most likely a typo
+/// and is rejected. OpenAI's names still pass, because clients send `alloy`
+/// when they name no voice.
+fn unknown_voice(voice: &str, presets: &[String], references: &[&str]) -> Option<String> {
+    let preset = map_voice(voice).to_lowercase();
+    let alias = preset != voice.to_lowercase();
+    let known = if presets.is_empty() {
+        references.is_empty() || alias
+    } else {
+        presets.contains(&preset)
+    };
+    if known {
+        return None;
+    }
+    let mut message = format!("Unknown voice '{voice}'.");
+    if !presets.is_empty() {
+        let mut presets = presets.to_vec();
+        presets.sort_unstable();
+        message += &format!(" Available: {}.", presets.join(", "));
+    }
+    if !references.is_empty() {
+        message += &format!(" Reference voices: {}.", references.join(", "));
+    }
+    Some(message)
+}
+
+#[test]
+fn an_unknown_voice_is_rejected_when_the_server_has_voices_to_name() {
+    let presets = vec!["vivian".to_string(), "serena".to_string()];
+    let references = ["chiahao", "yating"];
+    // A CustomVoice model: its presets, by name or by OpenAI alias.
+    assert_eq!(unknown_voice("Vivian", &presets, &[]), None);
+    assert_eq!(unknown_voice("alloy", &presets, &[]), None);
+    assert_eq!(
+        unknown_voice("vivien", &presets, &references).unwrap(),
+        "Unknown voice 'vivien'. Available: serena, vivian. Reference voices: chiahao, yating."
+    );
+    assert_eq!(
+        unknown_voice("vivien", &presets, &[]).unwrap(),
+        "Unknown voice 'vivien'. Available: serena, vivian."
+    );
+    // A Base model without reference voices accepts any name, as before.
+    assert_eq!(unknown_voice("anything", &[], &[]), None);
+    // With reference voices a misspelled one is caught; the default passes.
+    assert_eq!(
+        unknown_voice("yatin", &[], &references).unwrap(),
+        "Unknown voice 'yatin'. Reference voices: chiahao, yating."
+    );
+    assert_eq!(unknown_voice("alloy", &[], &references), None);
 }
 
 impl Speech {
     fn prepare(state: AppState, req: SpeechRequest) -> Result<(Self, Vec<Utterance>), ApiError> {
         let instruction = req.instructions.as_deref().unwrap_or_default();
-        let clone_data = {
-            let models = lock_models(&state);
+        let (clone_data, tag) = {
+            let mut models = lock_models(&state);
+            // A voice given by a recording, unless the request brings its own.
+            let presets = models.inference.preset_voices();
+            let named = match req.audio_sample {
+                Some(_) => None,
+                None => models
+                    .voices
+                    .resolve(&req.voice, &presets)
+                    .map(|(name, voice)| (name.to_owned(), voice.language.clone())),
+            };
+            let cloning = req.audio_sample.is_some() || named.is_some();
+            // The language: the request's, else the voice's. Without either,
+            // a cloned voice takes it from the text and a preset speaks
+            // English, as it always has.
+            let tag = req
+                .language
+                .clone()
+                .or(named.as_ref().and_then(|(_, language)| language.clone()))
+                .or((!cloning).then(|| "english".to_owned()));
             // Reject a misspelled language or voice before generating audio.
             // A cloning request does not use the preset voice.
-            models
-                .inference
-                .validate_language(req.language.as_deref().unwrap_or("english"))?;
-            if req.audio_sample.is_none() {
-                models.inference.validate_voice(map_voice(&req.voice))?;
+            if let Some(tag) = &tag {
+                models.inference.validate_language(tag)?;
+            }
+            if !cloning {
+                // A folder voice named like a preset is the preset here.
+                let references: Vec<&str> = models
+                    .voices
+                    .voices
+                    .keys()
+                    .filter(|name| !presets.contains(name))
+                    .map(String::as_str)
+                    .collect();
+                if let Some(message) = unknown_voice(&req.voice, &presets, &references) {
+                    return Err(ApiError::bad_request(message));
+                }
             }
             if req.stream_frames.is_some() {
+                if named.is_some() {
+                    return Err(ApiError::bad_request(
+                        "stream_frames requires a preset voice and speed=1",
+                    ));
+                }
                 models
                     .inference
                     .validate_stream(map_voice(&req.voice))
@@ -453,17 +728,28 @@ impl Speech {
                         || req
                             .narration
                             .has_directions(req.prosody_reference.is_some()),
-                    req.audio_sample.is_some(),
+                    cloning,
                 )
                 .map_err(ApiError::bad_request)?;
-            if req.audio_sample.is_some() {
-                Some(prepare_clone_data(&models, &req)?)
+            let clone_data = if let Some((name, _)) = named {
+                // Encode the recording now, so a failure is an HTTP error
+                // and not an event in an open stream.
+                let language = tag
+                    .as_deref()
+                    .unwrap_or_else(|| detect_language(&req.input));
+                models.named_voice(&name, language)?;
+                Some(Reference::Named(name))
+            } else if req.audio_sample.is_some() {
+                Some(Reference::Sample(
+                    models.request_voice(&req, tag.as_deref())?,
+                ))
             } else {
                 None
-            }
+            };
+            (clone_data, tag)
         };
         // The narration planner compares names, so a code becomes a name here.
-        let language = language_name(req.language.as_deref().unwrap_or("english")).to_owned();
+        let language = tag.as_deref().map(|tag| language_name(tag).to_owned());
         // Analyze the recording outside the model lock and before opening SSE.
         let reference = req
             .prosody_reference
@@ -471,17 +757,30 @@ impl Speech {
             .map(|s| BASE64_STANDARD.decode(s))
             .transpose()
             .map_err(|_| ApiError::bad_request("Invalid base64 prosody_reference"))?;
-        let chunks = req
+        let mut chunks = req
             .narration
             .plan(
                 req.prosody,
                 &req.input,
-                &language,
+                language
+                    .as_deref()
+                    .unwrap_or_else(|| detect_language(&req.input)),
                 instruction,
                 req.stream,
                 reference.as_deref(),
             )
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        // Chinese as the model reads it best: Simplified characters, and
+        // Taiwan's readings for `zh-TW`. After planning, which matches
+        // phrases of the text as the client wrote them.
+        for chunk in &mut chunks {
+            let tag = tag
+                .as_deref()
+                .unwrap_or_else(|| detect_language(&chunk.text));
+            if let std::borrow::Cow::Owned(text) = crate::chinese::for_model(&chunk.text, tag) {
+                chunk.text = text;
+            }
+        }
         let speech = Self {
             state,
             voice: map_voice(&req.voice).to_owned(),
@@ -512,7 +811,7 @@ impl Speech {
         let finished = models.inference.stream_with_instruct(
             &chunk.text,
             &self.voice,
-            &self.language,
+            self.language.as_deref().unwrap_or("english"),
             &chunk.instruction,
             0.9,
             50,
@@ -527,15 +826,30 @@ impl Speech {
     }
 
     fn generate(&self, chunk: Utterance) -> Result<(Vec<f32>, u32), ApiError> {
-        let models = lock_models(&self.state);
-        let (mut samples, sr) = if let Some(cd) = &self.clone_data {
-            let embedding = Tensor::from_slice_f32(&cd.speaker_embedding_data);
+        let mut models = lock_models(&self.state);
+        let language = match &self.language {
+            Some(language) => language.as_str(),
+            None => detect_language(&chunk.text),
+        };
+        tracing::debug!(
+            language,
+            detected = self.language.is_none(),
+            chars = chunk.text.chars().count(),
+            "Speech chunk"
+        );
+        let reference = match &self.clone_data {
+            Some(Reference::Sample(voice)) => Some(voice.clone()),
+            Some(Reference::Named(name)) => Some(models.named_voice(name, language)?),
+            None => None,
+        };
+        let (mut samples, sr) = if let Some(cd) = &reference {
+            let embedding = Tensor::from_slice_f32(&cd.speaker_embedding);
             models.inference.generate_with_icl(
                 &chunk.text,
-                &cd.ref_text,
-                &cd.ref_codes,
+                &cd.text,
+                &cd.codes,
                 &embedding,
-                &self.language,
+                language,
                 0.9,
                 50,
                 2048,
@@ -543,12 +857,12 @@ impl Speech {
         } else if chunk.instruction.is_empty() {
             models
                 .inference
-                .generate(&chunk.text, &self.voice, &self.language)?
+                .generate(&chunk.text, &self.voice, language)?
         } else {
             models.inference.generate_with_instruct(
                 &chunk.text,
                 &self.voice,
-                &self.language,
+                language,
                 &chunk.instruction,
                 0.9,
                 50,

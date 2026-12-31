@@ -9,6 +9,13 @@ A Rust implementation of the Qwen3 Text-to-Speech (TTS) model inference. Provide
 - **voice_clone** — clone a voice from reference audio
 - **api_server** — OpenAI-compatible HTTP API server
 
+Eight voices come with the repository as recordings in [`voices/`](voices/), for
+the Base models, which copy a recorded voice best: `vivian`, `serena`, `ryan`
+and `aiden` speak English and Mandarin, `yating` and `chiahao` speak
+Mandarin with a Taiwanese accent, and `kaman` and `chunkit` speak Cantonese. See
+[Reference voices and Taiwanese Mandarin](#reference-voices-and-taiwanese-mandarin)
+and [Cantonese](#cantonese).
+
 Supports two backends: **libtorch** (via the `tch` crate, cross-platform with optional CUDA) and **MLX** (Apple Silicon native via Metal GPU).
 
 Learn more:
@@ -74,8 +81,16 @@ curl -X POST http://localhost:8080/v1/audio/speech \
   -o output.wav
 ```
 
-On an Apple Silicon Mac, `deploy/create.sh` packs the server, a model and
-start/stop scripts into one folder. See
+With a Base model, serve the voices of [`voices/`](voices/) by name:
+
+```bash
+./api_server models/Qwen3-TTS-12Hz-1.7B-Base --voices voices --port 8080
+curl http://localhost:8080/v1/audio/speech -H "Content-Type: application/json" \
+  -d '{"input": "你好，很高兴认识你。", "voice": "serena"}' -o nihao.wav
+```
+
+On an Apple Silicon Mac, `deploy/create.sh` packs the server, the 1.7B Base
+model, the eight voices and start/stop scripts into one folder. See
 [Deploy a self-contained server](#deploy-a-self-contained-server-apple-silicon).
 
 ## Reference
@@ -181,7 +196,10 @@ libtorch when loading the model. Compare audio and speed on your own CPU.
 `Qwen3-TTS-12Hz-0.6B-CustomVoice` and `Qwen3-TTS-12Hz-1.7B-CustomVoice` contain
 the same nine preset voices. The IDs below come from `talker_config.spk_id` in
 each model's `config.json` and are identical in both models. Base models have no
-preset voices; they are for voice cloning.
+preset voices; they speak with a recorded voice. The [`voices/`](voices/)
+folder gives them `vivian`, `serena`, `ryan` and `aiden` as recordings made
+with these presets: see
+[Reference voices and Taiwanese Mandarin](#reference-voices-and-taiwanese-mandarin).
 
 Pass the ID as the `speaker` argument of `tts` or as `voice` in the API. IDs are
 not case sensitive (`Vivian` and `vivian` are the same voice). An unknown ID is
@@ -217,30 +235,331 @@ rejected with a list of the valid ones.
 `german`, `french`, `russian`, `portuguese`, `spanish` and `italian`, plus
 `beijing_dialect` and `sichuan_dialect`. A language can also be given by its
 ISO 639-1 code: `zh`, `en`, `ja`, `ko`, `de`, `fr`, `ru`, `pt`, `es` or `it`. A
-region is ignored, so `zh-TW` is `chinese`. The two dialects are meant for `dylan`
-and `eric`. This crate does not switch to the dialect by itself, so name it:
+region is ignored, except that `zh-TW` is `chinese` with Taiwan's readings (see
+[Reference voices and Taiwanese Mandarin](#reference-voices-and-taiwanese-mandarin)).
+The two dialects are meant for `dylan`
+and `eric`. This crate does not switch to the dialect by itself, so name it.
+`auto` gives the model no language at all, and `yue` (or `zh-HK`,
+`cantonese`) is Cantonese, which needs a recorded Cantonese voice: see
+[Cantonese](#cantonese).
 
 ```bash
 ./tts models/Qwen3-TTS-12Hz-0.6B-CustomVoice "今天天气很好，我们一起去公园散步吧。" dylan beijing_dialect
 ./tts models/Qwen3-TTS-12Hz-0.6B-CustomVoice "今天天气很好，我们一起去公园散步吧。" eric sichuan_dialect
 ```
 
+### Reference voices and Taiwanese Mandarin
+
+A **reference voice** is a speaker given by a short recording and its
+transcript. The model continues the recording with the requested text and
+keeps the speaker's voice and accent. This is how a Base model speaks at
+all, since it has no built-in voices, and it is the only way to change an
+accent: the nine presets speak Mandarin with a Mainland accent whatever a
+request says (Traditional characters, `zh-TW` and style instructions change
+nothing).
+
+Eight reference voices are in [`voices/`](voices/):
+
+| Voice | | Speaks |
+|-------|---|--------|
+| `vivian` | female, bright | English and Mandarin |
+| `serena` | female, warm | English and Mandarin |
+| `ryan` | male, dynamic | English and Mandarin |
+| `aiden` | male, clear American | English and Mandarin |
+| `yating` | female | Mandarin with a Taiwanese accent |
+| `chiahao` | male | Mandarin with a Taiwanese accent |
+| `kaman` | female | Cantonese, see [Cantonese](#cantonese) |
+| `chunkit` | male | Cantonese |
+
+```bash
+# API server: serve the voices of a folder by name
+./api_server models/Qwen3-TTS-12Hz-1.7B-Base --voices voices
+curl http://localhost:8080/v1/voices      # the voices this server has
+curl http://localhost:8080/v1/audio/speech -H "Content-Type: application/json" \
+  -d '{"input": "The meeting has moved to Thursday afternoon.", "voice": "vivian"}' -o english.wav
+curl http://localhost:8080/v1/audio/speech -H "Content-Type: application/json" \
+  -d '{"input": "会议改到星期四下午三点。", "voice": "vivian"}' -o mandarin.wav
+curl http://localhost:8080/v1/audio/speech -H "Content-Type: application/json" \
+  -d '{"input": "歡迎光臨，請問今天想喝點什麼？", "voice": "yating"}' -o taiwan.wav
+
+# Command line
+./tts models/Qwen3-TTS-12Hz-1.7B-Base "Good morning!" ryan --voices voices
+./tts models/Qwen3-TTS-12Hz-1.7B-Base "歡迎光臨！" yating --voices voices
+```
+
+A request only names the voice. `stream: true` works; `instructions`,
+`expressive` and `stream_frames` do not apply to a reference voice.
+
+**The four regular voices** are the presets of the same names, as
+recordings: each has one recording in English and one in Mandarin, made with
+the 1.7B CustomVoice model. A voice carries the accent of its recording into
+another language, so the server continues the recording in the language of
+the text:
+
+- With a `language` in the request, the recording in that language.
+- Without one, the language of each chunk of text, told from its script:
+  Japanese with kana, Korean with hangul, Chinese when there are at least as
+  many Chinese characters as words in Latin letters, English otherwise. A
+  long text that changes language between sentences changes recording with
+  it.
+- German, French, Spanish, Italian, Portuguese and Russian cannot be told
+  from English this way. Name the language for those. A language without a
+  recording of its own uses the voice's first recording (English for these
+  four).
+
+How close they come to the presets, through the API server without a
+`language` in the requests, 12 English and 12 Chinese sentences per voice:
+a speech recognizer's word error rate (English) and character error rate
+(Chinese), and a speaker-verification model's similarity to the CustomVoice
+preset reading the same sentences. Two readings by the preset itself score
+0.96 to 0.99.
+
+| Model | Precision | English: errors, similarity to the preset | Chinese: errors, similarity to the preset |
+|-------|-----------|--------------------|--------------------|
+| 1.7B Base | `bf16` | 2.6%, 0.97 | 0.2%, 0.97 |
+| 1.7B Base | `int8` | 3.1%, 0.97 | 0.3%, 0.97 |
+| 0.6B Base | `bf16` | 2.9%, 0.97 | 0.6%, 0.97 |
+| 0.6B Base | `int8` | 2.9%, 0.97 | 0.8%, 0.97 |
+| The presets themselves, 1.7B CustomVoice | `bf16` | 2.7% | 1.1% |
+
+Per voice the similarity is 0.95 to 0.98 (`ryan` in Chinese is the lowest),
+and none of the 800 clips of this check ran on past its text. A recording in
+the language of the text matters: with the recording in the other language,
+similarity in English fell from 0.96 to 0.88 and the English took on a
+Chinese accent. One recording made of an English and a Chinese sentence
+was no better than the right single one and makes every request slower. The
+speaker embedding without a recording (x-vector mode) scored 0.86.
+
+**OpenAI voice names** go to the voice of the preset they stand for when the
+folder has it (`alloy` is `serena`, `echo` is `ryan`, `fable` is `vivian`),
+else to another voice of the same kind (`onyx` is `aiden`, `nova` is
+`vivian`, `shimmer` is `serena`), else to the voice named in the folder's
+`default` file. An unknown voice name is rejected with the list of names.
+
+**On a CustomVoice model** the model's own presets keep their names, so
+`vivian`, `serena`, `ryan` and `aiden` are the built-in voices there, with
+style instructions and frame streaming, and only the voices the model does
+not have (`yating`, `chiahao`, `kaman`, `chunkit`) come from the folder.
+
+**The Taiwanese voices** have one recording each and the language `zh-TW`,
+which a request without a `language` gets.
+
+**How Taiwanese it sounds.** Scores by machine on 32 sentences per voice (20
+of everyday Taiwanese text and 12 full of words that Taiwan reads its own
+way), through the API server with `zh-TW`: an accent classifier's
+probability that a clip is Taiwanese rather than Mainland Mandarin (a real
+recording of a Taiwanese speaker scores 0.98, a Mainland speaker 0.07), a
+speech recognizer's character error rate against the text, and speaker
+similarity to the recording.
+
+| Model | Precision | `yating`: accent, errors, similarity | `chiahao`: accent, errors, similarity |
+|-------|-----------|--------------------------------------|---------------------------------------|
+| 1.7B Base | `bf16` | 0.96, 1.0%, 0.90 | 0.95, 1.0%, 0.92 |
+| 1.7B Base | `int8` | 0.92, 0.7%, 0.88 | 0.94, 0.9%, 0.91 |
+| 0.6B Base | `bf16` | 0.84, 1.0%, 0.87 | 0.90, 0.6%, 0.89 |
+| 1.7B CustomVoice | `int8` | 0.87, 0.5%, 0.92 | 0.75, 1.5%, 0.91 |
+| 0.6B CustomVoice | `int8` | 0.92, 1.6%, 0.91 | 0.78, 1.2%, 0.90 |
+| 1.7B CustomVoice, preset `vivian` | `int8` | 0.39, 2.1% | |
+| 1.7B CustomVoice, preset `uncle_fu` | `int8` | 0.13, 1.6% | |
+
+The classifier judged all 128 clips of the reference voices on 1.7B Base
+Taiwanese, 117 of 128 on the two CustomVoice models, and 14 of 64 clips of
+the two presets. The accent score of a voice moves by about 0.02 to 0.04
+between runs of this size, because speech is sampled. A style instruction
+asking for a Taiwanese accent, in Chinese or in English, left the presets
+where they were (`vivian` 0.30 to 0.36 against 0.31 without it).
+
+- **Use a Base model for the best result**, 1.7B if memory allows.
+- A CustomVoice model also takes reference voices through the API, beside
+  its presets. The accent is weaker and less even there, for `chiahao` more
+  than for `yating`.
+- These are machine scores on a few sentences. Judge the voices by ear
+  before relying on them.
+
+**What `zh-TW` does to the text.** The models take text, not phonemes, and
+they read some words the Mainland way whatever the voice. With the language
+`zh-TW`, words that Taiwan reads differently are respelled for the model with
+characters that have the wanted reading. The text you send stays as it is.
+
+| Text | Mainland reading | With `zh-TW` |
+|------|------------------|--------------|
+| 垃圾 | lājī | lèsè |
+| 星期 | xīngqī | xīngqí |
+| 研究 | yánjiū | yánjiù |
+| 企業 | qǐyè | qìyè |
+| 液體 | yètǐ | yìtǐ |
+| 攜帶 | xiédài | xīdài |
+| 俄羅斯 | Éluósī | Èluósī |
+
+[`resource/taiwan_readings.txt`](resource/taiwan_readings.txt) holds the 96
+rules; add a line to add a word. A check with a phone recognizer confirmed
+the rules that change vowels or consonants. Rules that change only the tone
+could not be confirmed by a pitch measurement (7 of 14 words moved the
+expected way, 3 the other way, 4 unclear), so treat those as unverified.
+Not covered: 和 read as hàn, 法國 as Fàguó, 廣播 as guǎngbò, and words that
+have a neutral tone only on the Mainland (東西, 先生).
+
+**Traditional characters.** All Chinese text, with any voice, is written in
+Simplified characters before it reaches the model. The models misread some
+Traditional characters (颱風, 攜帶, 蝸牛, 畢業), and in one test a sentence
+about a 颱風 ran on for 164 seconds. On 28 sentences in Traditional
+characters the conversion lowered the character error rate from 2.2% to 0.7% for the
+reference voices on 1.7B Base, from 6.4% to 0.6% for a reference voice on
+1.7B CustomVoice, and from 4.7% to 1.3% for the presets `vivian` and
+`uncle_fu`. The conversion does not apply to `auto`, because Japanese text
+uses some of the same characters. Rust callers get the same text with
+`qwen3_tts_rs::chinese::for_model(text, language)`.
+
+**Your own voice.** Put `<name>.wav` and `<name>.txt` in the voices folder
+and restart the server. About ten seconds in two or three sentences works
+best. Optional: `<name>.lang` with the language of requests that name none,
+and a recording per language as `<name>.en.wav` and `<name>.zh.wav` (each
+with its `.txt`) for a voice without an accent in either.
+[`voices/README.md`](voices/README.md) has the details and says where the
+recordings come from and what terms apply to them. Sending the recording
+in each request as `audio_sample` works too, see
+[Voice cloning via API](#api-request-post-v1audiospeech).
+
+#### Cantonese
+
+The open Qwen3-TTS models list ten languages, and Cantonese is not one of
+them. The Base models speak it all the same when they continue a Cantonese
+recording. Two of the voices in [`voices/`](voices/) are such recordings:
+`kaman` (female) and `chunkit` (male).
+
+```bash
+curl http://localhost:8080/v1/audio/speech -H "Content-Type: application/json" \
+  -d '{"input": "你食咗飯未呀？不如我哋一齊去飲茶啦。", "voice": "kaman"}' -o cantonese.wav
+./tts models/Qwen3-TTS-12Hz-1.7B-Base "聽日下晝三點喺中環等，唔好遲到呀。" chunkit --voices voices
+```
+
+A request only names the voice: `kaman.lang` and `chunkit.lang` say `yue`,
+the language of Cantonese (also `zh-HK` or `cantonese`). With it the model
+gets no language tag and the text as it is written. Write the text as
+Cantonese is written (佢哋, 喺, 嘅, 咗), or in formal Chinese, which is read
+with Cantonese readings. Nothing rewrites standard Chinese into colloquial
+Cantonese (我們 into 我哋); that is translation and is left to the caller.
+
+Measured through the API server with these two voices, 30 sentences each: a
+language identifier (SenseVoice) on every clip, and the character error rate
+of its Cantonese transcript against the text. Real Cantonese speech scores
+1.0% (studio) and 6.0% (volunteers reading news text) with the same
+recognizer.
+
+| Model | Clips heard as Cantonese | Errors, colloquial text (你食咗飯未呀) | Errors, formal text read in Cantonese |
+|-------|--------------------------|----------------------|----------------------|
+| 1.7B Base `bf16` | 60 of 60 | 3.7% | 0.4% |
+| 1.7B Base `int8` | 60 of 60 | 3.7% | 0.2% |
+| 0.6B Base `int8` | 60 of 60 | 6.1% | 3.1% |
+| 1.7B CustomVoice `int8` | 60 of 60 | 3.6% | 1.3% |
+
+Most of the remaining errors are spellings the recognizer prefers (啊 for
+呀, 宜家 for 而家). What it takes:
+
+- **A Cantonese recording.** With the Mandarin recordings of the four
+  regular voices, all 250 clips of Cantonese text came out in Mandarin (50
+  that continued the recording and 200 from the speaker embedding alone).
+- **A clean recording.** Studio recordings of a Guangzhou speaker gave
+  Cantonese in 60 of 60 clips (errors 4.0% and 1.8%). Of five recordings by
+  volunteers with room noise, two gave usable speech (6 to 13% errors) and
+  three made the model run on past the text in part of the clips. The two
+  voices here are the model's own clean continuations of such recordings,
+  and work as well as the studio ones; [`voices/README.md`](voices/README.md)
+  says how they were made. The same can be done with a recording of your
+  own: `<name>.wav`, `<name>.txt` and a `<name>.lang` that says `yue`.
+- **The recording in the prompt.** The speaker embedding of a Cantonese
+  speaker alone (`voice_clone` without a transcript) gave Cantonese in 74%
+  of clips with colloquial text and in none with formal text.
+- **No language tag.** `yue` does that. Tagged as `chinese`, results were
+  slightly worse: Mandarin in 5 of 112 clips against 2, and more errors with
+  most recordings.
+- **The text as Cantonese is written.** Colloquial Cantonese in characters
+  (佢哋, 喺, 嘅, 咗), or formal written Chinese, which is then read with
+  Cantonese readings as a newsreader would. Unlike other Chinese text,
+  Cantonese text is not rewritten in Simplified characters: that fixed a few
+  characters with studio recordings (錶, 尋, 鍾; errors 2.1% against 4.0%),
+  but with weaker recordings Simplified text drifted to Mandarin and ran
+  on.
+
+There is no text step that makes the models speak Cantonese, and none is
+needed. `zh-TW` respells a few dozen words of a language the model already
+speaks; Cantonese is another spoken language, which the model either
+learned from its training audio or did not. It did, and the recording
+selects it. Rewriting standard written Chinese into colloquial Cantonese
+(我們 as 我哋, 是 as 係) is translation, a matter of style and not of
+pronunciation, and it is left to the caller.
+
+**Speed and memory** of a reference voice against a preset:
+
+| Model | Voice | 5 s clip | 10 s clip | 27 s clip |
+|-------|-------|----------|-----------|-----------|
+| 1.7B CustomVoice `int8` | preset | 0.240 | 0.238 | 0.237 |
+| | reference voice `yating` | 0.266 | 0.255 | 0.249 |
+| | the same recording as `audio_sample`, release 0.3.0 | 0.335 | 0.288 | 0.262 |
+| 1.7B Base `bf16` | no reference | 0.384 | 0.381 | 0.381 |
+| | reference voice `yating` | 0.412 | 0.401 | 0.393 |
+| | the same recording as `audio_sample`, release 0.3.0 | 0.505 | 0.452 | 0.408 |
+| 1.7B Base `int8` | no reference | 0.238 | 0.237 | 0.238 |
+| | reference voice `yating` | 0.271 | 0.256 | 0.249 |
+| | the same recording as `audio_sample`, release 0.3.0 | 0.348 | 0.304 | 0.265 |
+| 0.6B Base `bf16` | no reference | 0.279 | 0.275 | 0.275 |
+| | reference voice `yating` | 0.292 | 0.286 | 0.284 |
+| | the same recording as `audio_sample`, release 0.3.0 | 0.370 | 0.333 | 0.299 |
+
+Seconds of computing per second of audio on an M4 Pro, through the API
+server, best of three requests after the first.
+
+The four regular voices have shorter recordings (8 to 11 s) and cost less:
+
+| Model | Voice | 5 s clip | 10 s clip | 27 s clip |
+|-------|-------|----------|-----------|-----------|
+| 1.7B Base `int8` | no reference | 0.238 | 0.236 | 0.236 |
+| | `serena`, Chinese text (8 s recording) | 0.257 | 0.249 | 0.243 |
+| | `serena`, English text (11 s recording) | 0.264 | 0.248 | 0.260 |
+| 1.7B Base `bf16` | no reference | 0.387 | 0.377 | 0.379 |
+| | `serena`, Chinese text | 0.404 | 0.389 | 0.384 |
+| | `serena`, English text | 0.405 | 0.390 | 0.401 |
+| 0.6B Base `int8` | no reference | 0.176 | 0.175 | 0.177 |
+| | `serena`, Chinese text | 0.186 | 0.182 | 0.181 |
+| | `serena`, English text | 0.189 | 0.183 | 0.186 |
+
+The long English text is two chunks, and each chunk reads the recording.
+Choosing the recording by language and the prompt without a language tag
+cost nothing: `yating` and speech without a reference take the same time
+and memory as before them, within 1%.
+
+- A reference voice costs 0.15 to 0.2 s more per request than a preset: 5 to
+  13% depending on the length of the clip. That is the model reading the
+  recording's frames in its prompt, and it grows with the recording: 7% for
+  a 6 s recording, 13% for 15 s and 20% for 23 s on a 5 s clip.
+- The first request with a voice also encodes the recording: 0.08 s for a
+  15 s recording.
+- Release 0.3.0 encoded the recording and decoded its audio again in every
+  request: 39% slower than a preset with the 15 s recording and 64% with a
+  23 s one.
+- Memory: the highest footprint of the server during the measurement was
+  3.6 GB with reference voices against 3.3 GB with presets only (1.7B
+  CustomVoice `int8`; 3.7 GB in release 0.3.0). An encoded voice holds about
+  10 MB. Over 56 requests with 14 different recordings memory stayed level.
+- Preset speech is as fast as before.
+
 ### `tts` — Text-to-Speech
 
 ```
-tts [--device DEVICE] [--precision PRECISION] [--output PATH] [--expressive] [--max-pause-ms MS] <model_path> [text] [speaker] [language] [instruction]
+tts [--device DEVICE] [--precision PRECISION] [--output PATH] [--voices DIR] [--expressive] [--max-pause-ms MS] <model_path> [text] [speaker] [language] [instruction]
 ```
 
 | Argument | Default | Description |
 |----------|---------|-------------|
 | `model_path` | (required) | Path to model directory |
 | `text` | "Hello! This is a test..." | Text to synthesize (max ~4096 chars) |
-| `speaker` | Vivian | Voice ID (see [Preset voices](#preset-voices-speaker-ids)) |
-| `language` | english | Language name or code, for example `english` or `en`, `chinese` or `zh` (full list under [Preset voices](#preset-voices-speaker-ids)) |
+| `speaker` | Vivian | Voice ID: a preset (see [Preset voices](#preset-voices-speaker-ids)) or, with `--voices`, a voice of that folder |
+| `language` | english; with a voice of `--voices`, that voice's language or the language of the text | Language name or code, for example `english` or `en`, `chinese` or `zh` (full list under [Preset voices](#preset-voices-speaker-ids)) |
 | `instruction` | (empty) | Voice style instruction (1.7B models only) |
 | `--expressive` | off | Use sentence-specific delivery with 1.7B CustomVoice |
 | `--max-pause-ms` | 350 with `--expressive`, otherwise 0 | Limit long pauses at the original playback speed. Set 0 to disable. |
 | `--output` | `output.wav` | Destination WAV file (24 kHz, 16-bit PCM) |
+| `--voices` | (none) | Folder of [reference voices](#reference-voices-and-taiwanese-mandarin). Needed for any voice on a Base model: `./tts models/Qwen3-TTS-12Hz-1.7B-Base "你好！" serena --voices voices` |
 
 **Available speakers** (CustomVoice models): `vivian`, `serena`, `uncle_fu`, `dylan`, `eric`, `ryan`, `aiden`, `ono_anna`, `sohee`. See [Preset voices](#preset-voices-speaker-ids) for how each one sounds.
 
@@ -339,7 +658,7 @@ voice_clone [--device DEVICE] [--precision PRECISION] <model_path> <ref_audio> [
 | `model_path` | (required) | Path to model directory |
 | `ref_audio` | (required) | Path to reference WAV file |
 | `text` | "Hello! This is a test..." | Text to synthesize |
-| `language` | english | Language |
+| `language` | english | Language, by name or code. `zh-TW` reads Chinese with Taiwan's readings |
 | `ref_text` | (none) | Transcript of reference audio (enables ICL mode, higher quality) |
 
 Output: `output_voice_clone.wav` (24 kHz, 16-bit PCM)
@@ -356,12 +675,16 @@ ffmpeg -i input.m4a -ac 1 -ar 24000 -sample_fmt s16 reference.wav
 ./voice_clone models/Qwen3-TTS-12Hz-0.6B-Base reference_audio/trump.wav \
   "Hello, this is a voice cloning test." english \
   "Angered and appalled millions of Americans across the political spectrum"
+
+# Mandarin with a Taiwanese accent, from a reference voice of this repository
+./voice_clone models/Qwen3-TTS-12Hz-1.7B-Base voices/yating.wav \
+  "歡迎光臨，請問今天想喝點什麼？" zh-TW "$(cat voices/yating.txt)"
 ```
 
 ### `api_server` — OpenAI-Compatible API
 
 ```
-api_server [--device DEVICE] [--precision PRECISION] <model_path> [--host 127.0.0.1] [--port 8080]
+api_server [--device DEVICE] [--precision PRECISION] <model_path> [--host 127.0.0.1] [--port 8080] [--voices DIR]
 ```
 
 | Option | Default | Description |
@@ -369,6 +692,7 @@ api_server [--device DEVICE] [--precision PRECISION] <model_path> [--host 127.0.
 | `model_path` | (required) | Path to model directory |
 | `--host` | 127.0.0.1 | Bind address |
 | `--port` | 8080 | Listen port |
+| `--voices` | (none) | Folder of [reference voices](#reference-voices-and-taiwanese-mandarin) to serve by name, for example `voices` |
 
 **Endpoints:**
 
@@ -376,6 +700,7 @@ api_server [--device DEVICE] [--precision PRECISION] <model_path> [--host 127.0.
 |--------|------|-------------|
 | POST | `/v1/audio/speech` | Generate speech (OpenAI-compatible) |
 | GET | `/v1/models` | List available models |
+| GET | `/v1/voices` | List the voices a request can name: reference voices loaded with `--voices`, then the model's presets |
 | GET | `/health` | Health check |
 
 ### API Request: `POST /v1/audio/speech`
@@ -395,13 +720,13 @@ api_server [--device DEVICE] [--precision PRECISION] <model_path> [--host 127.0.
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `input` | string | (required) | Text to synthesize (max 4096 chars) |
-| `voice` | string | `"alloy"` | OpenAI name or Qwen3 speaker name (see mapping below) |
+| `voice` | string | `"alloy"` | A reference voice loaded with `--voices`, a preset of a CustomVoice model, or an OpenAI name (see mapping below) |
 | `model` | string | — | Accepted for compatibility, ignored |
 | `response_format` | string | `"wav"` | `"wav"`, `"pcm"`, `"mp3"`, `"flac"`, `"ogg"`, or `"opus"` |
 | `speed` | float | 1.0 | Speed multiplier (0.25–4.0) |
 | `stream` | bool | false | Enable SSE streaming (requires `"pcm"`) |
 | `stream_frames` | integer | omitted | Emit PCM every 1–64 codec frames during preset speech generation |
-| `language` | string | `"english"` | A name (`chinese`) or a code (`zh`, `zh-TW`): see [Preset voices](#preset-voices-speaker-ids). `auto` is also accepted |
+| `language` | string | A preset: `"english"`. A reference voice: its own language, else the language of the text | A name (`chinese`) or a code (`zh`, `zh-TW`, `yue`): see [Preset voices](#preset-voices-speaker-ids). `zh-TW` adds Taiwan's readings. `auto` gives the model no language |
 | `instructions` | string | — | Overall style direction, up to 1024 characters (1.7B CustomVoice only) |
 | `expressive` | bool | false | Add a delivery cue to each sentence (1.7B CustomVoice only) |
 | `max_pause_ms` | integer | 350 if expressive, otherwise 0 | Shorten long pauses, including between chunks. Set 0 to disable. |
@@ -414,14 +739,18 @@ api_server [--device DEVICE] [--precision PRECISION] <model_path> [--host 127.0.
 
 **Voice name mapping** (OpenAI → Qwen3):
 
-| OpenAI | Qwen3 |
-|--------|-------|
-| alloy | serena |
-| echo | ryan |
-| fable | vivian |
-| onyx | eric |
-| nova | ono_anna |
-| shimmer | sohee |
+| OpenAI | Qwen3 preset | With the voices of `voices/` on a Base model |
+|--------|--------------|------------------------|
+| alloy | serena | serena |
+| echo | ryan | ryan |
+| fable | vivian | vivian |
+| onyx | eric | aiden |
+| nova | ono_anna | vivian |
+| shimmer | sohee | serena |
+
+A server whose voices come from a folder takes the folder's voice of the
+preset's name, else another voice of the same kind (the third column), else
+the voice named in the folder's `default` file.
 
 You can also pass Qwen3 voice IDs directly (e.g., `"voice": "vivian"`). `uncle_fu`, `dylan` and `aiden` have no OpenAI alias and are only reachable by ID. See [Preset voices](#preset-voices-speaker-ids) for all nine voices.
 
@@ -529,6 +858,11 @@ curl -X POST http://localhost:8080/v1/audio/speech \
     \"audio_sample_text\": \"Transcript of the reference audio\"
   }" -o cloned.wav
 ```
+
+The server keeps the encoded form of the last eight recordings it was sent,
+so repeated requests with the same `audio_sample` and transcript skip the
+encoding. A recording used all the time is better placed in the `--voices`
+folder: requests then name it in `voice` and do not carry the audio.
 
 ## Build from Source
 
@@ -688,17 +1022,36 @@ with its `tokenizer.json` (see
 ```bash
 git clone --recursive https://github.com/second-state/qwen3_tts_rs.git
 cd qwen3_tts_rs
-# download the model and generate tokenizer.json, then:
+# download models/Qwen3-TTS-12Hz-1.7B-Base and generate its tokenizer.json, then:
+deploy/create.sh ~/tts-server --port 8002
+```
+
+That serves the 1.7B Base model with the eight voices of [`voices/`](voices/):
+`vivian`, `serena`, `ryan` and `aiden` for English and Mandarin, `yating` and
+`chiahao` for Mandarin with a Taiwanese accent, `kaman` and `chunkit` for
+Cantonese. To serve another model, name
+its directory after the destination:
+
+```bash
 deploy/create.sh ~/tts-server models/Qwen3-TTS-12Hz-1.7B-CustomVoice --port 8002
 ```
+
+A CustomVoice model keeps its nine presets, style instructions and frame
+streaming, and takes `yating`, `chiahao`, `kaman` and `chunkit` from the
+folder. Its presets do
+not have a Taiwanese accent, and it copies a recorded voice less closely than
+a Base model: see
+[Reference voices and Taiwanese Mandarin](#reference-voices-and-taiwanese-mandarin).
 
 | Option | Default | Description |
 |--------|---------|-------------|
 | `<destination>` | (required) | Folder to create or update |
-| `<model directory>` | (required) | Model to include. One model per folder |
+| `<model directory>` | `models/Qwen3-TTS-12Hz-1.7B-Base`; for a folder that exists, the model it has | Model to include. One model per folder |
 | `--port N` | 8080 | Port the server listens on |
 | `--precision P` | `int8` | `int8`, `bf16`, `fp16`, `fp32` or `auto`. See [Inference precision](#inference-precision) |
 | `--link-model` | off | Symlink the model instead of copying it. Saves 2.5 to 4.5 GB of disk; the folder then needs the original model directory |
+| `--voices DIR` | `voices/` of the repository | Folder of [reference voices](#reference-voices-and-taiwanese-mandarin) to copy into the folder |
+| `--no-voices` | off | Copy no reference voices |
 | `--no-build` | off | Use the binaries already in `target/release` |
 
 The script stops with a message when the model directory is incomplete, when
@@ -711,10 +1064,11 @@ running. The result:
 │   ├── api_server            the API server
 │   ├── tts, voice_clone      command-line tools
 │   └── mlx.metallib          must stay beside the binaries
-├── models/Qwen3-TTS-12Hz-1.7B-CustomVoice/
+├── models/Qwen3-TTS-12Hz-1.7B-Base/
+├── voices/                   the eight voices, and your own
 ├── start.sh  stop.sh  status.sh
 ├── settings.sh               read by the scripts
-├── server.env                HOST, PORT, PRECISION, MODEL
+├── server.env                HOST, PORT, PRECISION, MODEL, VOICES
 ├── README.md                 usage notes for this folder
 ├── logs/api_server.log
 └── run/api_server.pid
@@ -737,8 +1091,9 @@ $ ./start.sh
 Qwen3 TTS API server is up (pid 87458)
   Base URL : http://127.0.0.1:8002/v1
   API key  : none required (send an empty key)
-  Model    : Qwen3-TTS-12Hz-1.7B-CustomVoice
+  Model    : Qwen3-TTS-12Hz-1.7B-Base
   Precision: int8
+  Voices   : aiden chiahao chunkit kaman ryan serena vivian yating
   Log      : /Users/you/tts-server/logs/api_server.log
 $ ./status.sh
 Process : running (pid 87458)
@@ -776,8 +1131,23 @@ missing, and prints the end of the log when the server exits during startup.
 
 Stop the server and run `deploy/create.sh` again with the same destination.
 It rebuilds, replaces the binaries, scripts and the folder's README, and
-keeps `server.env`, the logs and the model. Pass `--port` or `--precision` to
+keeps `server.env`, the logs, the model and the voices you added to `voices/`. Pass `--port` or `--precision` to
 change a setting at the same time.
+
+The folder keeps its model unless you name another one. To move a folder
+that serves a CustomVoice model to the Base model:
+
+```bash
+~/tts-server/stop.sh
+deploy/create.sh ~/tts-server models/Qwen3-TTS-12Hz-1.7B-Base
+~/tts-server/start.sh
+```
+
+The script then names the model directory the server no longer uses, which
+you can delete. Clients keep working if they name `vivian`, `serena`, `ryan`,
+`aiden` or an OpenAI voice name. The Base model has no `uncle_fu`, `dylan`,
+`eric`, `ono_anna` or `sohee`, and no `instructions`, `expressive` or
+`stream_frames`.
 
 ### Speed and memory to expect
 
@@ -789,9 +1159,21 @@ Measured on an M4 Pro; details in [MLX performance](#mlx-performance-apple-m4-pr
 | 0.6B CustomVoice | `bf16` | 0.28 s | 2.4 GB | 3.0 GB |
 | 1.7B CustomVoice | `int8` | 0.24 s | 3.0 GB | 3.8 GB |
 | 1.7B CustomVoice | `bf16` | 0.39 s | 4.4 GB | 4.9 GB |
+| 0.6B Base, voices of `voices/` | `int8` | 0.19 s | 2.0 GB | 2.7 GB |
+| 1.7B Base, voices of `voices/` (the default) | `int8` | 0.25 s | 3.1 GB | 3.7 GB |
+| 1.7B Base, voices of `voices/` | `bf16` | 0.40 s | 4.4 GB | 5.0 GB |
 
 Memory stays level with use: over 2,000 requests per model the footprint
-moved by less than 1 MB per 100 requests.
+moved by less than 1 MB per 100 requests. With the regular and Taiwanese
+voices, MLX's active memory rose by 8 MB as each of their ten recordings was
+first used and then stayed the same to the megabyte over 200 requests.
+
+`int8` is the default because it costs no quality that could be measured:
+with the regular and Taiwanese voices on the 1.7B Base model, 200 clips per
+setting, a speech
+recognizer's errors were 2.8% (`int8`) and 2.9% (`bf16`) in English and 0.3%
+and 0.1% in Chinese, similarity to the voices 0.97 in both, and the
+Taiwanese accent score 0.94 in both.
 
 ## Benchmark inference
 
@@ -1230,3 +1612,8 @@ Apache-2.0
 ## Credits
 
 Based on the original Python implementation by the Alibaba Qwen team.
+
+`resource/traditional_to_simplified.txt` is derived from the dictionaries of
+[Open Chinese Convert (OpenCC)](https://github.com/BYVoid/OpenCC), copyright
+Carbo Kuo and contributors, Apache License 2.0. The file's header lists the
+changes.

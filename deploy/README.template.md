@@ -11,10 +11,11 @@ at commit `@COMMIT@`.
 | Path | What it is |
 |------|------------|
 | `bin/api_server` | The API server (MLX build) |
-| `bin/tts` | Command-line speech generator |
+| `bin/tts` | Command-line speech generator. `--voices voices` gives it the voices below |
 | `bin/voice_clone` | Command-line voice cloning tool. Needs a Base model; with a CustomVoice model, clone through the API instead |
 | `bin/mlx.metallib` | MLX Metal shader library. Must stay in the same folder as the binaries |
 | `models/@MODEL@/` | Model weights, speech tokenizer, config, and `tokenizer.json` |
+| `voices/` | The voices: recordings with their transcripts. See [Voices](#voices) |
 | `start.sh`, `stop.sh`, `status.sh` | Run the server in the background |
 | `settings.sh` | Read by the scripts; not run directly |
 | `server.env` | Port, precision and model the scripts use |
@@ -50,6 +51,7 @@ HOST=127.0.0.1
 PORT=@PORT@
 PRECISION=@PRECISION@
 MODEL=models/@MODEL@
+VOICES=voices
 ```
 
 Edit the file to change them for good, or override one for a single start:
@@ -66,7 +68,7 @@ The equivalent manual command, if you prefer not to use the script:
 
 ```bash
 NO_COLOR=1 nohup ./bin/api_server models/@MODEL@ \
-  --host 127.0.0.1 --port @PORT@ --precision @PRECISION@ >> logs/api_server.log 2>&1 &
+  --host 127.0.0.1 --port @PORT@ --precision @PRECISION@ --voices voices >> logs/api_server.log 2>&1 &
 ```
 
 ## Precision
@@ -88,37 +90,49 @@ between requests, and the highest at any moment including startup.
 | 0.6B CustomVoice | `bf16` | 0.28 s | 2.4 GB | 3.0 GB |
 | 1.7B CustomVoice | `int8` | 0.24 s | 3.0 GB | 3.8 GB |
 | 1.7B CustomVoice | `bf16` | 0.39 s | 4.4 GB | 4.9 GB |
+| 0.6B Base, voices of `voices/` | `int8` | 0.19 s | 2.0 GB | 2.7 GB |
+| 1.7B Base, voices of `voices/` | `int8` | 0.25 s | 3.1 GB | 3.7 GB |
+| 1.7B Base, voices of `voices/` | `bf16` | 0.40 s | 4.4 GB | 5.0 GB |
 
 Memory stays level with use: over 2,000 requests per model the footprint
 moved by less than 1 MB per 100 requests.
 
-In checks on 198 clips per setting on the 1.7B model, transcribed by a speech
-recognizer, 8-bit was as intelligible as BF16 (word error 0.7% and 1.8%) and
-the voices matched (speaker similarity 0.99).
+8-bit weights cost no quality that could be measured. With the regular and
+Taiwanese voices on the 1.7B Base model, 200 clips per setting, transcribed
+by a speech
+recognizer: errors 2.8% (`int8`) and 2.9% (`bf16`) in English, 0.3% and 0.1%
+in Chinese, similarity to the voices 0.97 in both, Taiwanese accent score
+0.94 in both.
 
 ## Using the API
 
 ```bash
-# List models
-curl -H "Authorization: Bearer " http://localhost:@PORT@/v1/models
+# The voices this server has
+curl http://localhost:@PORT@/v1/voices
 
-# Speech to a WAV file
+# Speech to a WAV file. No language is needed: the server reads it from the text
 curl http://localhost:@PORT@/v1/audio/speech \
   -H "Authorization: Bearer " -H "Content-Type: application/json" \
   -d '{"model":"qwen3-tts","input":"Hello from Qwen3 TTS.","voice":"vivian"}' \
   -o hello.wav
 
-# MP3 with a style instruction (1.7B CustomVoice models only)
+# Chinese, same voice
 curl http://localhost:@PORT@/v1/audio/speech \
   -H "Authorization: Bearer " -H "Content-Type: application/json" \
-  -d '{"input":"We need to leave right now!","voice":"ryan","response_format":"mp3","instructions":"Speak urgently"}' \
-  -o urgent.mp3
-
-# Chinese
-curl http://localhost:@PORT@/v1/audio/speech \
-  -H "Authorization: Bearer " -H "Content-Type: application/json" \
-  -d '{"input":"你好，欢迎使用语音合成服务。","voice":"serena","language":"chinese"}' \
+  -d '{"input":"你好，欢迎使用语音合成服务。","voice":"vivian"}' \
   -o nihao.wav
+
+# MP3
+curl http://localhost:@PORT@/v1/audio/speech \
+  -H "Authorization: Bearer " -H "Content-Type: application/json" \
+  -d '{"input":"We need to leave right now!","voice":"ryan","response_format":"mp3"}' \
+  -o leave.mp3
+
+# Mandarin with a Taiwanese accent
+curl http://localhost:@PORT@/v1/audio/speech \
+  -H "Authorization: Bearer " -H "Content-Type: application/json" \
+  -d '{"input":"歡迎光臨，請問今天想喝點什麼？","voice":"yating"}' \
+  -o taiwan.wav
 ```
 
 With the OpenAI Python client:
@@ -137,23 +151,96 @@ client.audio.speech.create(
 | Field | Values |
 |-------|--------|
 | `input` | Text, up to 4096 characters. Long text is split at sentence boundaries |
-| `voice` | `serena`, `vivian`, `uncle_fu`, `ryan`, `aiden`, `ono_anna`, `sohee`, `eric`, `dylan`. OpenAI names also work: `alloy`, `echo`, `fable`, `onyx`, `nova`, `shimmer` |
-| `language` | `english` (default), `chinese`, `japanese`, `korean`, `german`, `french`, `spanish`, `italian`, `portuguese`, `russian`; or the code: `en`, `zh`, `ja`, `ko`, `de`, `fr`, `es`, `it`, `pt`, `ru`. A region is ignored: `zh-TW` is `chinese` |
+| `voice` | A voice of `voices/`: `vivian`, `serena`, `ryan`, `aiden`, `yating`, `chiahao`, `kaman`, `chunkit`. OpenAI names also work: `alloy` and `shimmer` are `serena`, `fable` and `nova` are `vivian`, `echo` is `ryan`, `onyx` is `aiden`. A CustomVoice model also has its nine presets |
+| `language` | Optional. Without it the voice's own language applies (`zh-TW` for `yating` and `chiahao`, `yue` for `kaman` and `chunkit`), else the language of the text: Chinese, Japanese, Korean, and English for everything else. Name it for other languages: `german`, `french`, `spanish`, `italian`, `portuguese`, `russian`, or the code (`de`, `fr`, `es`, `it`, `pt`, `ru`, and `en`, `zh`, `ja`, `ko`). `zh-TW` is Chinese with Taiwan's readings (星期 as xīngqí, 垃圾 as lèsè). `yue` is Cantonese and needs a voice with a Cantonese recording. `auto` leaves the choice to the model |
 | `response_format` | `wav` (default), `mp3`, `flac`, `opus`, `ogg`, `pcm` |
-| `instructions` | Style direction, e.g. `"Speak happily"` (1.7B CustomVoice models) |
 | `speed` | 0.25 to 4.0 (default 1.0) |
 | `stream` | `true` for server-sent events; requires `response_format: "pcm"` |
-| `stream_frames` | 1 to 64; with `stream`, sends audio every N frames for lower latency |
-| `expressive`, `emotions`, `emphasis`, `pace` | Per-sentence delivery controls |
-| `audio_sample`, `audio_sample_text` | Voice cloning: a base64 WAV and its transcript (both required). Cannot be combined with `instructions` or `expressive` |
+| `audio_sample`, `audio_sample_text` | Voice cloning for one request: a base64 WAV and its transcript (both required) |
+| `instructions`, `expressive`, `emotions`, `emphasis`, `pace`, `stream_frames` | Style direction and frame streaming. Only with a preset of a CustomVoice model (`instructions` and the delivery controls need the 1.7B one) |
 
-Other endpoints: `GET /health`, `GET /v1/models`. The project README documents
-every field.
+Other endpoints: `GET /health`, `GET /v1/models`, `GET /v1/voices`. The
+project README documents every field.
+
+## Voices
+
+The voices are recordings: the model continues a recording of the speaker
+with the text of the request, so the result has that speaker's voice and
+accent. A Base model has no other voices.
+
+| Voice | | Speaks |
+|-------|---|--------|
+| `vivian` | female, bright | English and Mandarin |
+| `serena` | female, warm | English and Mandarin |
+| `ryan` | male, dynamic | English and Mandarin |
+| `aiden` | male, clear American | English and Mandarin |
+| `yating` | female | Mandarin with a Taiwanese accent (`zh-TW`) |
+| `chiahao` | male | Mandarin with a Taiwanese accent (`zh-TW`) |
+| `kaman` | female | Cantonese (`yue`) |
+| `chunkit` | male | Cantonese (`yue`) |
+
+- The first four are the presets of the same names of the CustomVoice
+  models, each as one recording in English and one in Mandarin. The server
+  continues the recording in the language of the text, so the voice has no
+  foreign accent in either. A text that mixes both uses the recording of
+  the language it has more of.
+- `yating` and `chiahao` read every request as Taiwanese Mandarin unless the
+  request names another language. Their English has a Taiwanese accent.
+- `kaman` and `chunkit` read every request as Cantonese, see
+  [Cantonese](#cantonese).
+- `voices/default` names the voice (`serena`) for OpenAI voice names that
+  have no counterpart here.
+- `voices/README.md` says where the recordings come from and what terms
+  apply to them.
+
+To add a voice, put files in `voices/` and restart the server:
+
+- `<name>.wav`: 5 to 15 seconds of one speaker, without music or noise.
+- `<name>.txt`: exactly what the recording says.
+- `<name>.lang` (optional): the language of requests that name none, for
+  example `zh-TW`, `yue` or `en`.
+- For a voice that speaks two languages without an accent, a recording in
+  each: `<name>.en.wav` with `<name>.en.txt`, and `<name>.zh.wav` with
+  `<name>.zh.txt`.
+
+A recording is encoded the first time it is used (under 0.1 s) and kept in
+memory after that (about 10 MB). The model reads the recording with every
+request, which takes 0.1 to 0.2 s. `instructions`, `expressive` and
+`stream_frames` do not work with these voices.
+
+With a CustomVoice model in this folder, the model's own nine presets keep
+their names (`vivian`, `serena`, `ryan`, `aiden` among them) and take style
+instructions, and only the voices the model does not have come from
+`voices/`. A Base model copies a recording more closely and makes fewer
+reading mistakes than a CustomVoice model does; see the project README for
+the measurements.
+
+`VOICES=` in `server.env` names another folder. A folder without recordings
+starts the server without these voices.
+
+### Cantonese
+
+The Base models speak Cantonese when the voice is a Cantonese recording.
+`kaman` (female) and `chunkit` (male) are such voices. Send Cantonese text
+with one of them; the request needs no `language`:
+
+```bash
+curl http://localhost:@PORT@/v1/audio/speech \
+  -H "Authorization: Bearer " -H "Content-Type: application/json" \
+  -d '{"input":"你食咗飯未呀？不如我哋一齊去飲茶啦。","voice":"kaman"}' \
+  -o cantonese.wav
+```
+
+A Cantonese voice of your own needs a clean recording (studio quality, no
+room noise), its transcript, and a `<name>.lang` that says `yue`. The other
+six voices of this folder read Cantonese text in Mandarin. Write the
+text as Cantonese is written, or in formal Chinese, which is then read with
+Cantonese readings. The project README has the measurements.
 
 ## Errors and logging
 
 - An unknown `voice` or `language` returns HTTP 400, and the message lists the
-  valid names. So does a voice cloning request whose `audio_sample` has no audio.
+  valid names, reference voices included. So does a voice cloning request whose `audio_sample` has no audio.
 - A failure inside the model returns HTTP 500 with the reason. The server keeps
   running and answers the next request.
 - The same request gives slightly different audio each time, because speech
@@ -167,10 +254,10 @@ every field.
 - Requests are handled one at a time. A second request waits for the first.
 - The model files must stay in place while the server runs: it reads text
   embeddings from `model.safetensors` as requests arrive.
-- With a CustomVoice model, voice cloning works through the API from the
-  reference audio and transcript alone. Keep the whole JSON request under 2 MiB.
-- `language: "auto"` is accepted but is not a real auto-detect mode. Name the
-  language.
+- A voice cloning request (`audio_sample`) must stay under 2 MiB as a whole.
+- The language of a text is told from its script. German, French, Spanish,
+  Italian, Portuguese and Russian text is taken for English unless the
+  request names the language.
 - About 1 request in 300 produces a clip that runs on into 20 seconds of
   murmur instead of the sentence. The model does this at every precision.
   Sending the request again gives a normal clip.
@@ -180,13 +267,21 @@ every field.
 ## Command-line use
 
 ```bash
-./bin/tts models/@MODEL@ "Hello world" Vivian english --output hello.wav --precision int8
+./bin/tts models/@MODEL@ "Hello world" vivian --voices voices --output hello.wav --precision int8
+./bin/tts models/@MODEL@ "歡迎光臨！" yating --voices voices --output taiwan.wav --precision int8
 ```
 
-Without `--precision` the command-line tools use BF16.
+Without `--precision` the command-line tools use BF16. With a CustomVoice
+model `--voices` is only needed for `yating`, `chiahao`, `kaman` and
+`chunkit`.
 
 ## Updating
 
 Run `deploy/create.sh` from the repository again with this folder as the
 destination, with the server stopped. It replaces the binaries, scripts and
-this file, and keeps `server.env`, the logs and the model.
+this file, and keeps `server.env`, the logs, the model and the voices you
+added to `voices/`. The voices that come with the repository are copied again.
+
+To change the model, name the new one:
+`deploy/create.sh <this folder> models/<model>`. The script then says which
+model directory in `models/` is no longer used and can be deleted.

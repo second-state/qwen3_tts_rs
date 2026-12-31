@@ -59,7 +59,7 @@ impl Prosody {
     ) -> Result<(), &'static str> {
         if self.expressive || has_instructions {
             if cloning {
-                return Err("audio_sample cannot be combined with expressive or instructions");
+                return Err("A cloned voice (audio_sample or a reference voice) cannot be combined with expressive or instructions");
             }
             if config.get_tts_model_type() != TTSModelType::CustomVoice
                 || config.tts_model_size.as_deref() != Some("1b7")

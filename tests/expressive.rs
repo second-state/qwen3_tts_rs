@@ -43,11 +43,7 @@ async fn vivian_expressive_wav_and_stream() {
         Err(_) => TTSInference::new(path, Device::Cpu).unwrap(),
     };
     assert!(inference.has_vocoder());
-    let state = Arc::new(Mutex::new(Models {
-        inference,
-        speaker_encoder: None,
-        audio_encoder: None,
-    }));
+    let state = Arc::new(Mutex::new(Models::new(inference, None, None)));
     // Validate before returning the SSE response, without polling its body.
     for (voice, expected) in [("missing", 400), ("ViViAn", 200), ("Fable", 200)] {
         let req = serde_json::from_value(json!({

@@ -14,7 +14,7 @@ struct PcmSink<'a, F> {
 
 impl<F: FnMut(&[f32]) -> bool> PcmSink<'_, F> {
     fn flush(&mut self, frames: &[Tensor]) -> bool {
-        let Some(codes) = vocoder_input(&frames[self.sent..], &[]) else {
+        let Some(codes) = vocoder_input(&frames[self.sent..]) else {
             return true;
         };
         let pcm = self

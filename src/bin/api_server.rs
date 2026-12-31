@@ -42,6 +42,14 @@ struct Args {
     /// Port to listen on
     #[arg(long, default_value_t = 8080)]
     port: u16,
+
+    /// Folder of reference voices: `<name>.wav` with its transcript in
+    /// `<name>.txt` and, optionally, a default language in `<name>.lang`.
+    /// A request with `"voice": "<name>"` then speaks in that voice. A voice
+    /// can have a recording per language (`<name>.en.wav`, `<name>.zh.wav`),
+    /// and a file `default` names the voice for OpenAI's voice names.
+    #[arg(long)]
+    voices: Option<std::path::PathBuf>,
 }
 
 #[tokio::main]
@@ -108,16 +116,29 @@ async fn main() -> anyhow::Result<()> {
     };
 
     // Build shared state
-    let state: AppState = Arc::new(Mutex::new(Models {
-        inference,
-        speaker_encoder,
-        audio_encoder,
-    }));
+    let mut models = Models::new(inference, speaker_encoder, audio_encoder);
+    if let Some(dir) = &args.voices {
+        let names = models.load_voices(dir)?;
+        tracing::info!(
+            "Reference voices from {}: {}",
+            dir.display(),
+            if names.is_empty() {
+                "none".to_owned()
+            } else {
+                names.join(", ")
+            }
+        );
+        if let Some(name) = models.default_voice() {
+            tracing::info!("Default voice: {name}");
+        }
+    }
+    let state: AppState = Arc::new(Mutex::new(models));
 
     // Build router
     let app = Router::new()
         .route("/health", get(routes::health))
         .route("/v1/models", get(routes::list_models))
+        .route("/v1/voices", get(routes::list_voices))
         .route("/v1/audio/speech", post(routes::speech))
         .layer(TraceLayer::new_for_http())
         .with_state(state);

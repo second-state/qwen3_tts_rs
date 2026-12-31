@@ -15,7 +15,7 @@ use crate::layers::{
     Checkpoint, KvCache, Linear, RMSNorm, RotaryEmbedding, TransformerLayer, WeightLoader,
 };
 use crate::tensor::{DType, Device, Precision, Tensor};
-use crate::vocoder::{load_vocoder_weights, Vocoder, VocoderConfig};
+use crate::vocoder::{load_vocoder_weights, Vocoder, VocoderConfig, VocoderState, VocoderStream};
 use std::collections::HashMap;
 use std::path::Path;
 use tokenizers::Tokenizer;
@@ -107,19 +107,9 @@ fn host_frames(frames: &[Tensor]) -> Vec<Vec<i64>> {
 
 /// Assemble [batch, codebooks, time] on the decoder device. Only the optional
 /// reference prefix comes from the host. Missing reference groups are zero.
-fn vocoder_input(frames: &[Tensor], reference: &[Vec<i64>]) -> Option<Tensor> {
-    let groups = frames.first()?.numel();
-    let mut codes = Tensor::stack(frames, 1).to_dtype(DType::Int64);
-    if !reference.is_empty() {
-        let mut prefix = Vec::with_capacity(groups as usize * reference.len());
-        for group in 0..groups as usize {
-            prefix.extend(reference.iter().map(|f| f.get(group).copied().unwrap_or(0)));
-        }
-        let prefix = Tensor::from_slice_i64(&prefix)
-            .view(&[groups, reference.len() as i64])
-            .to_device(codes.device());
-        codes = Tensor::cat(&[prefix, codes], 1);
-    }
+fn vocoder_input(frames: &[Tensor]) -> Option<Tensor> {
+    frames.first()?;
+    let codes = Tensor::stack(frames, 1).to_dtype(DType::Int64);
 
     // The Talker vocabulary also contains control tokens outside the vocoder
     // codebook. Read only the diagnostic count, once per utterance.
@@ -134,6 +124,23 @@ fn vocoder_input(frames: &[Tensor], reference: &[Vec<i64>]) -> Option<Tensor> {
         tracing::warn!("{out_of_range} codes out of range [0, 2048), clamped");
     }
     Some(clamped.unsqueeze(0))
+}
+
+/// The frames of a reference recording as the vocoder reads them:
+/// `[1, groups, frames]`, a missing code as 0, every code inside the
+/// codebook.
+fn reference_input(reference: &[Vec<i64>], groups: usize, device: Device) -> Tensor {
+    let mut codes = Vec::with_capacity(groups * reference.len());
+    for group in 0..groups {
+        codes.extend(
+            reference
+                .iter()
+                .map(|f| f.get(group).copied().unwrap_or(0).clamp(0, 2047)),
+        );
+    }
+    Tensor::from_slice_i64(&codes)
+        .view(&[1, groups as i64, reference.len() as i64])
+        .to_device(device)
 }
 
 /// Gather all reference frames together, once per codebook. A missing group
@@ -575,13 +582,10 @@ impl TalkerModel {
         &self,
         text_token_ids: &[i64],
         speaker_id: i64,
-        language_id: i64,
+        think: &[i64],
         tts_pad_id: i64,
         tts_bos_id: i64,
         tts_eos_id: i64,
-        codec_think_id: i64,
-        codec_think_bos_id: i64,
-        codec_think_eos_id: i64,
         codec_pad_id: i64,
         codec_bos_id: i64,
     ) -> Tensor {
@@ -596,24 +600,20 @@ impl TalkerModel {
         let tts_bos_embed = self.embed_text(&[tts_bos_id]); // [1, 1, 1024]
         let tts_eos_embed = self.embed_text(&[tts_eos_id]); // [1, 1, 1024]
 
-        // Codec prefix tokens: [think_id, think_bos_id, language_id, think_eos_id, speaker_id, codec_pad_id, codec_bos_id]
-        let codec_prefix = self.embed_codec(&[
-            codec_think_id,
-            codec_think_bos_id,
-            language_id,
-            codec_think_eos_id,
-            speaker_id,
-            codec_pad_id,
-            codec_bos_id,
-        ]); // [1, 7, 1024]
+        // Codec prefix tokens: the think tokens (see `think_tokens`), then
+        // [speaker_id, codec_pad_id, codec_bos_id]. 7 positions with a
+        // language tag, 6 without.
+        let mut prefix = think.to_vec();
+        prefix.extend([speaker_id, codec_pad_id, codec_bos_id]);
+        let last = prefix.len() as i64 - 1;
+        let codec_prefix = self.embed_codec(&prefix);
 
-        // Text side for codec prefix: tts_pad repeated 5 times + tts_bos
-        let tts_pad_5 = tts_pad_embed.expand(&[1, 5, self.hidden_size], false); // [1, 5, 1024]
-        let text_for_codec = Tensor::cat(&[tts_pad_5, tts_bos_embed.shallow_clone()], 1); // [1, 6, 1024]
+        // Text side for codec prefix: tts_pad for all but the last two, then tts_bos
+        let tts_pads = tts_pad_embed.expand(&[1, last - 1, self.hidden_size], false);
+        let text_for_codec = Tensor::cat(&[tts_pads, tts_bos_embed.shallow_clone()], 1);
 
-        // Sum text + codec (first 6 of 7 codec prefix positions)
-        let codec_prefix_6 = codec_prefix.narrow(1, 0, 6); // [1, 6, 1024]
-        let phase2 = &text_for_codec + &codec_prefix_6; // [1, 6, 1024]
+        // Sum text + codec (all but the last codec prefix position)
+        let phase2 = &text_for_codec + &codec_prefix.narrow(1, 0, last);
 
         // Phase 3: Text content (N positions + tts_eos)
         // text_token_ids[3..] contains the text content + tail tokens
@@ -645,7 +645,7 @@ impl TalkerModel {
         let phase3 = &text_with_eos + &codec_pad_repeated; // [1, N+1, 1024]
 
         // Phase 4: Final codec_bos
-        let codec_bos_embed = codec_prefix.narrow(1, 6, 1); // Last position of codec prefix [1, 1, 1024]
+        let codec_bos_embed = codec_prefix.narrow(1, last, 1); // Last position of codec prefix [1, 1, 1024]
         let phase4 = &tts_pad_embed + &codec_bos_embed; // [1, 1, 1024]
 
         // Concatenate all phases
@@ -667,13 +667,10 @@ impl TalkerModel {
         &self,
         text_token_ids: &[i64],
         speaker_embedding: &Tensor,
-        language_id: i64,
+        think: &[i64],
         tts_pad_id: i64,
         tts_bos_id: i64,
         tts_eos_id: i64,
-        codec_think_id: i64,
-        codec_think_bos_id: i64,
-        codec_think_eos_id: i64,
         codec_pad_id: i64,
         codec_bos_id: i64,
     ) -> Tensor {
@@ -687,12 +684,8 @@ impl TalkerModel {
         let tts_eos_embed = self.embed_text(&[tts_eos_id]); // [1, 1, 1024]
 
         // Codec prefix tokens (without speaker_id — we inject x-vector at position 4)
-        let codec_tokens_before_speaker = self.embed_codec(&[
-            codec_think_id,
-            codec_think_bos_id,
-            language_id,
-            codec_think_eos_id,
-        ]); // [1, 4, 1024]
+        let codec_tokens_before_speaker = self.embed_codec(think);
+        let last = think.len() as i64 + 2;
 
         // Speaker embedding: use provided x-vector directly (reshape to [1, 1, 1024])
         let spk_embed = speaker_embedding
@@ -718,13 +711,12 @@ impl TalkerModel {
             1,
         );
 
-        // Text side for codec prefix: tts_pad repeated 5 times + tts_bos
-        let tts_pad_5 = tts_pad_embed.expand(&[1, 5, self.hidden_size], false);
-        let text_for_codec = Tensor::cat(&[tts_pad_5, tts_bos_embed.shallow_clone()], 1); // [1, 6, 1024]
+        // Text side for codec prefix: tts_pad for all but the last two, then tts_bos
+        let tts_pads = tts_pad_embed.expand(&[1, last - 1, self.hidden_size], false);
+        let text_for_codec = Tensor::cat(&[tts_pads, tts_bos_embed.shallow_clone()], 1);
 
-        // Sum text + codec (first 6 of 7 codec prefix positions)
-        let codec_prefix_6 = codec_prefix.narrow(1, 0, 6); // [1, 6, 1024]
-        let phase2 = &text_for_codec + &codec_prefix_6; // [1, 6, 1024]
+        // Sum text + codec (all but the last codec prefix position)
+        let phase2 = &text_for_codec + &codec_prefix.narrow(1, 0, last);
 
         // Phase 3: Text content (N positions + tts_eos)
         let text_start = 3;
@@ -751,7 +743,7 @@ impl TalkerModel {
         let phase3 = &text_with_eos + &codec_pad_repeated;
 
         // Phase 4: Final codec_bos
-        let codec_bos_embed = codec_prefix.narrow(1, 6, 1);
+        let codec_bos_embed = codec_prefix.narrow(1, last, 1);
         let phase4 = &tts_pad_embed + &codec_bos_embed;
 
         // Concatenate all phases
@@ -772,11 +764,16 @@ impl TalkerModel {
     /// reference codec token embeddings as the codec stream. The speaker embedding
     /// (x-vector) is still used in the codec prefix.
     ///
-    /// Structure:
+    /// Structure, as in the reference implementation (`generate_icl_prompt`
+    /// with `non_streaming_mode`):
     /// - Codec prefix (6 positions): same as x-vector mode with speaker embedding
     /// - ICL text: all ref_text + synth_text tokens + tts_eos, paired with codec_pad
     /// - ICL codec: codec_bos + ref codec frame embeddings (sum of 16 groups), paired with tts_pad
-    /// - Final codec_bos to start generation
+    ///
+    /// The prompt ends at the last reference frame, so the model continues
+    /// the reference recording with the new text. Do not add a second
+    /// `codec_bos` after the reference: that starts a new utterance, and the
+    /// result follows the reference's voice and accent less closely.
     #[allow(clippy::too_many_arguments)]
     pub fn build_input_embeddings_with_icl(
         &self,
@@ -784,13 +781,10 @@ impl TalkerModel {
         synth_text_token_ids: &[i64],
         ref_codes: &[Vec<i64>],
         speaker_embedding: &Tensor,
-        language_id: i64,
+        think: &[i64],
         tts_pad_id: i64,
         tts_bos_id: i64,
         tts_eos_id: i64,
-        codec_think_id: i64,
-        codec_think_bos_id: i64,
-        codec_think_eos_id: i64,
         codec_pad_id: i64,
         codec_bos_id: i64,
     ) -> Tensor {
@@ -806,12 +800,8 @@ impl TalkerModel {
         let tts_eos_embed = self.embed_text(&[tts_eos_id]); // [1, 1, 1024]
 
         // Codec prefix tokens (without speaker_id — inject x-vector at position 4)
-        let codec_tokens_before_speaker = self.embed_codec(&[
-            codec_think_id,
-            codec_think_bos_id,
-            language_id,
-            codec_think_eos_id,
-        ]); // [1, 4, 1024]
+        let codec_tokens_before_speaker = self.embed_codec(think);
+        let last = think.len() as i64 + 2;
 
         // Speaker embedding
         let spk_embed = speaker_embedding
@@ -836,13 +826,12 @@ impl TalkerModel {
             1,
         ); // [1, 7, 1024]
 
-        // Text side for codec prefix: tts_pad * 5 + tts_bos
-        let tts_pad_5 = tts_pad_embed.expand(&[1, 5, self.hidden_size], false);
-        let text_for_codec = Tensor::cat(&[tts_pad_5, tts_bos_embed.shallow_clone()], 1); // [1, 6, 1024]
+        // Text side for codec prefix: tts_pad for all but the last two, then tts_bos
+        let tts_pads = tts_pad_embed.expand(&[1, last - 1, self.hidden_size], false);
+        let text_for_codec = Tensor::cat(&[tts_pads, tts_bos_embed.shallow_clone()], 1);
 
-        // Sum text + codec (first 6 of 7 codec prefix positions)
-        let codec_prefix_6 = codec_prefix.narrow(1, 0, 6);
-        let phase2 = &text_for_codec + &codec_prefix_6; // [1, 6, 1024]
+        // Sum text + codec (all but the last codec prefix position)
+        let phase2 = &text_for_codec + &codec_prefix.narrow(1, 0, last);
 
         // Phase 3: ICL text stream
         // Use pure text tokens only (strip role markers), matching Python:
@@ -884,15 +873,12 @@ impl TalkerModel {
         let tts_pad_repeated = tts_pad_embed.expand(&[1, codec_len, self.hidden_size], false);
         let phase4 = &codec_stream + &tts_pad_repeated; // [1, 1+R, 1024]
 
-        // Phase 5: Final codec_bos to start generation
-        let final_codec_bos = codec_prefix.narrow(1, 6, 1); // Last position of codec prefix [1, 1, 1024]
-        let phase5 = &tts_pad_embed + &final_codec_bos; // [1, 1, 1024]
-
-        // Concatenate all phases
-        let input_embeddings = Tensor::cat(&[role_embed, phase2, phase3, phase4, phase5], 1);
+        // Concatenate all phases. Generation continues from the last
+        // reference frame.
+        let input_embeddings = Tensor::cat(&[role_embed, phase2, phase3, phase4], 1);
 
         tracing::debug!(
-            "Built ICL input embeddings: {} positions (3 role + 6 codec_prefix + {} text + {} codec + 1 bos)",
+            "Built ICL input embeddings: {} positions (3 role + 6 codec_prefix + {} text + {} codec)",
             input_embeddings.size()[1],
             text_len,
             codec_len
@@ -975,6 +961,13 @@ impl TalkerModel {
 
         for step in 0..max_codes {
             trace.mark(Stage::Reset, &[]);
+            // A cloning prompt holds the reference recording, hundreds of
+            // positions. MLX would allocate the whole pass at once; the
+            // limit makes it wait for layers to finish instead.
+            #[cfg(feature = "mlx")]
+            let prompt_limit = (step == 0 && input.size()[1] > PROMPT_LIMIT_POSITIONS).then(|| {
+                crate::backend::mlx::stream::WorkingMemoryLimit::new(PROMPT_WORKING_BYTES)
+            });
             let normed_hidden = decoder.forward(input);
 
             // Predict code 0 from main model (with repetition penalty)
@@ -997,6 +990,8 @@ impl TalkerModel {
                 }
                 known = Some(code_0);
             }
+            #[cfg(feature = "mlx")]
+            drop(prompt_limit);
 
             let code_0_embed = match known {
                 // The EOS check already materialized this ID. Slice the row
@@ -1045,6 +1040,20 @@ impl TalkerModel {
     }
 }
 
+/// Prompts longer than this are passed under a memory limit on MLX. Preset
+/// voices stay below it; a cloning prompt holds the reference recording, 12.5
+/// positions a second.
+#[cfg(feature = "mlx")]
+const PROMPT_LIMIT_POSITIONS: i64 = 128;
+
+/// Memory the prompt pass may add to what is in use before MLX holds back
+/// new work: what the vocoder may add for a short clip. Without it the pass
+/// adds 0.4 GB for a 15 s recording and 0.7 GB for 47 s. The limit costs no
+/// time (within 0.7% either way over four interleaved rounds).
+#[cfg(feature = "mlx")]
+const PROMPT_WORKING_BYTES: usize =
+    VOCODER_WORKING_BYTES.0 + VOCODER_LIMIT_MIN_FRAMES as usize * VOCODER_WORKING_BYTES.1;
+
 /// Most codec frames the vocoder decodes in one pass on MLX (192 frames are
 /// 15.4 s of audio). See [`decode_in_segments`].
 #[cfg(feature = "mlx")]
@@ -1082,13 +1091,12 @@ const VOCODER_LIMIT_MIN_FRAMES: i64 = 96;
 /// next one computes is 18% slower, and so is building every segment into
 /// one graph (24%).
 #[cfg(feature = "mlx")]
-fn decode_in_segments(vocoder: &Vocoder, codes: &Tensor) -> Vec<f32> {
+fn decode_in_segments(mut decoder: VocoderStream<'_>, codes: &Tensor) -> Vec<f32> {
     use crate::backend::mlx::stream;
     let frames = codes.size()[2];
     let (base, per_frame) = VOCODER_WORKING_BYTES;
     let longest_pass = frames.clamp(VOCODER_LIMIT_MIN_FRAMES, VOCODER_SEGMENT_FRAMES) as usize;
     let _limit = stream::WorkingMemoryLimit::new(base + longest_pass * per_frame);
-    let mut decoder = crate::vocoder::VocoderStream::new(vocoder);
     let read = |pcm: Tensor| pcm.to_dtype(DType::Float32).contiguous().to_vec_f32();
     let mut waveform = Vec::new();
     let mut start = 0;
@@ -1131,7 +1139,12 @@ pub struct TTSInference {
     /// Device
     device: Device,
     precision: Precision,
+    /// Decoder states after recent reference recordings, most recent last.
+    reference_states: std::sync::Mutex<Vec<(Vec<Vec<i64>>, VocoderState)>>,
 }
+
+/// How many reference recordings keep their decoder state.
+const REFERENCE_STATES: usize = 8;
 
 /// The languages of the models by ISO 639-1 code.
 const LANGUAGE_CODES: [(&str, &str); 10] = [
@@ -1147,14 +1160,103 @@ const LANGUAGE_CODES: [(&str, &str); 10] = [
     ("es", "spanish"),
 ];
 
+/// The name of Cantonese. The models have no language tag for it: they
+/// speak it when a prompt without a tag continues a Cantonese recording.
+pub const CANTONESE: &str = "cantonese";
+
+/// Whether a language, given by name or code, is Cantonese: `cantonese`,
+/// `yue`, `yue-HK`, `zh-yue`, `zh-HK`, `zh-Hant-MO`.
+pub fn is_cantonese(language: &str) -> bool {
+    let mut parts = language.split(['-', '_']);
+    let first = parts.next().unwrap_or_default();
+    first.eq_ignore_ascii_case(CANTONESE)
+        || first.eq_ignore_ascii_case("yue")
+        || (first.eq_ignore_ascii_case("zh")
+            && parts.any(|p| {
+                ["yue", "hk", "mo"]
+                    .iter()
+                    .any(|c| p.eq_ignore_ascii_case(c))
+            }))
+}
+
 /// The name the models use for a language given by code: `zh`, `zh-TW` and
-/// `zh_CN` are all `chinese`. Anything else, such as a name, is returned as is.
+/// `zh_CN` are all `chinese`, and `yue` and `zh-HK` are [`CANTONESE`].
+/// Anything else, such as a name, is returned as is.
 pub fn language_name(language: &str) -> &str {
+    if is_cantonese(language) {
+        return CANTONESE;
+    }
     let code = language.split(['-', '_']).next().unwrap_or(language);
     LANGUAGE_CODES
         .iter()
         .find(|(known, _)| known.eq_ignore_ascii_case(code))
         .map_or(language, |(_, name)| name)
+}
+
+/// Whether `language` is one of the models' languages, by name (`chinese`)
+/// or by code (`zh`, `zh-TW`).
+pub fn is_language(language: &str) -> bool {
+    let name = language_name(language);
+    name == CANTONESE
+        || LANGUAGE_CODES
+            .iter()
+            .any(|(_, known)| known.eq_ignore_ascii_case(name))
+}
+
+/// The language of a text, for a request that names none: `japanese` when it
+/// has kana, `korean` when it has hangul, `chinese` when it has at least as
+/// many Chinese characters as words in Latin letters, and `english`
+/// otherwise. Other languages in Latin or Cyrillic letters cannot be told
+/// apart this way; a request names those.
+pub fn detect_language(text: &str) -> &'static str {
+    let (mut han, mut kana, mut hangul, mut words, mut in_word) =
+        (0usize, 0usize, 0usize, 0usize, false);
+    for c in text.chars() {
+        let latin = c.is_ascii_alphabetic();
+        if latin && !in_word {
+            words += 1;
+        }
+        in_word = latin || (in_word && (c == '\'' || c == '-'));
+        match c as u32 {
+            0x3040..=0x30FF | 0x31F0..=0x31FF => kana += 1,
+            0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7AF => hangul += 1,
+            0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FA1F => han += 1,
+            _ => {}
+        }
+    }
+    if kana > 0 {
+        "japanese"
+    } else if hangul > 0 && hangul >= han {
+        "korean"
+    } else if han > 0 && han >= words {
+        "chinese"
+    } else {
+        "english"
+    }
+}
+
+#[test]
+fn the_language_of_a_text_follows_its_script() {
+    for (text, language) in [
+        ("Hello, how are you?", "english"),
+        ("", "english"),
+        ("2026", "english"),
+        ("請問最近的捷運站要怎麼走？", "chinese"),
+        ("这个 project 的 deadline 是下周五。", "chinese"),
+        ("他在一家 AI 公司工作", "chinese"),
+        ("Please say 你好 to her when you see her.", "english"),
+        ("今日はいい天気ですね。", "japanese"),
+        ("東京", "chinese"),
+        ("안녕하세요, 반갑습니다.", "korean"),
+        ("Guten Morgen, wie geht's?", "english"),
+    ] {
+        assert_eq!(detect_language(text), language, "{text:?}");
+    }
+    assert!(is_language("zh-TW") && is_language("EN") && is_language("Chinese"));
+    assert!(is_language("yue") && is_language("zh-HK"));
+    assert!(
+        !is_language("auto") && !is_language("vi") && !is_language("smith") && !is_language("")
+    );
 }
 
 #[test]
@@ -1170,9 +1272,39 @@ fn language_name_accepts_codes_and_leaves_names_alone() {
         ("auto", "auto"),
         ("vi", "vi"),
         ("", ""),
+        ("yue", "cantonese"),
+        ("zh-HK", "cantonese"),
+        ("zh_Hant_MO", "cantonese"),
+        ("Cantonese", "cantonese"),
+        ("zh-Hant", "chinese"),
     ] {
         assert_eq!(language_name(given), name, "{given:?}");
     }
+}
+
+/// The codec tokens that open a prompt. With a language they carry its tag:
+/// `[think, think_bos, language, think_eos]`. Without one ("auto") the prompt
+/// has no tag, `[nothink, think_bos, think_eos]`, and the model takes the
+/// language from the text and, when cloning, from the recording. This is the
+/// reference implementation's prompt for `Auto`.
+fn think_tokens(config: &crate::config::TalkerConfig, language_id: Option<i64>) -> Vec<i64> {
+    let (bos, eos) = (
+        config.codec_think_bos_id as i64,
+        config.codec_think_eos_id as i64,
+    );
+    match language_id {
+        Some(id) => vec![config.codec_think_id as i64, bos, id, eos],
+        None => vec![config.codec_nothink_id as i64, bos, eos],
+    }
+}
+
+#[test]
+fn a_prompt_without_a_language_has_no_language_tag() {
+    let config: crate::config::Qwen3TTSConfig =
+        serde_json::from_value(serde_json::json!({"talker_config": {}})).unwrap();
+    let config = &config.talker_config;
+    assert_eq!(think_tokens(config, Some(2055)), [4202, 4204, 2055, 4205]);
+    assert_eq!(think_tokens(config, None), [4203, 4204, 4205]);
 }
 
 /// Look up a name in a config ID table, ignoring case. An absent or empty
@@ -1334,6 +1466,7 @@ impl TTSInference {
             config,
             device,
             precision,
+            reference_states: Default::default(),
         })
     }
 
@@ -1356,16 +1489,54 @@ impl TTSInference {
         Ok(encoding.get_ids().to_vec())
     }
 
-    /// Decode device-resident frames, optionally prepending an ICL reference.
+    /// The decoder's state after a reference recording. The decoder is
+    /// causal, so speech that continues the reference can be decoded from
+    /// this state without decoding the reference again. The states of the
+    /// last few references are kept: each is small (the attention window and
+    /// the left context of each convolution).
+    fn reference_state(&self, vocoder: &Vocoder, reference: &[Vec<i64>]) -> VocoderState {
+        let mut states = self
+            .reference_states
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(at) = states.iter().position(|(codes, _)| codes == reference) {
+            let entry = states.remove(at);
+            let state = entry.1.clone();
+            states.push(entry);
+            return state;
+        }
+        let groups = self.config.talker_config.num_code_groups;
+        let codes = reference_input(reference, groups, self.device);
+        let frames = codes.size()[2];
+        let mut decoder = VocoderStream::new(vocoder);
+        decoder.prime(&codes);
+        #[cfg(feature = "mlx")]
+        crate::backend::mlx::stream::synchronize();
+        tracing::debug!("Decoder state computed for a reference of {frames} frames");
+        let state = decoder.into_state();
+        if states.len() >= REFERENCE_STATES {
+            states.remove(0);
+        }
+        states.push((reference.to_vec(), state.clone()));
+        state
+    }
+
+    /// Decode device-resident frames. With a reference recording (voice
+    /// cloning) the frames are decoded as its continuation, and only their
+    /// own audio is returned.
     fn decode_codes_to_audio(&self, codes: &[Tensor], reference: &[Vec<i64>]) -> Option<Vec<f32>> {
         let vocoder = self.vocoder.as_ref()?;
-        let codes_tensor = vocoder_input(codes, reference)?;
+        let codes_tensor = vocoder_input(codes)?;
         tracing::debug!("Decoding audio with vocoder...");
         tracing::debug!("Codes tensor shape: {:?}", codes_tensor.size());
+        let state = (!reference.is_empty()).then(|| self.reference_state(vocoder, reference));
 
         #[cfg(feature = "tch-backend")]
         let waveform = {
-            let audio_tensor = vocoder.decode(&codes_tensor);
+            let audio_tensor = match state {
+                Some(state) => VocoderStream::resume(vocoder, state).decode(&codes_tensor),
+                None => vocoder.decode(&codes_tensor),
+            };
             tracing::debug!("Vocoder output shape: {:?}", audio_tensor.size());
             let audio_len = audio_tensor.numel();
             audio_tensor
@@ -1374,7 +1545,13 @@ impl TTSInference {
                 .to_vec_f32()
         };
         #[cfg(feature = "mlx")]
-        let waveform = decode_in_segments(vocoder, &codes_tensor);
+        let waveform = {
+            let decoder = match state {
+                Some(state) => VocoderStream::resume(vocoder, state),
+                None => VocoderStream::new(vocoder),
+            };
+            decode_in_segments(decoder, &codes_tensor)
+        };
 
         tracing::debug!("Decoded {} audio samples", waveform.len());
 
@@ -1453,13 +1630,10 @@ impl TTSInference {
         let speaker_id = self.speaker_id(speaker)?;
 
         // Get language ID
-        let language_id = self.language_id(language)?;
+        let think = self.think_tokens(language)?;
 
         // Get codec special token IDs from config
         let codec_eos_id = self.config.talker_config.codec_eos_token_id as i64;
-        let codec_think_id = self.config.talker_config.codec_think_id as i64;
-        let codec_think_bos_id = self.config.talker_config.codec_think_bos_id as i64;
-        let codec_think_eos_id = self.config.talker_config.codec_think_eos_id as i64;
         let codec_pad_id = self.config.talker_config.codec_pad_id as i64;
         let codec_bos_id = self.config.talker_config.codec_bos_id as i64;
         let tts_pad_id = self.config.tts_pad_token_id as i64;
@@ -1467,18 +1641,15 @@ impl TTSInference {
         let tts_eos_id = self.config.tts_eos_token_id as i64;
 
         tracing::debug!(
-            "Speaker: {} (id={}), Language: {} (id={})",
+            "Speaker: {} (id={}), Language: {} (prefix {:?})",
             speaker,
             speaker_id,
             language,
-            language_id
+            think
         );
         tracing::debug!(
-            "Codec tokens: eos={}, think={}, think_bos={}, think_eos={}, pad={}, bos={}",
+            "Codec tokens: eos={}, pad={}, bos={}",
             codec_eos_id,
-            codec_think_id,
-            codec_think_bos_id,
-            codec_think_eos_id,
             codec_pad_id,
             codec_bos_id
         );
@@ -1526,13 +1697,10 @@ impl TTSInference {
         let input_embeddings = self.talker.build_input_embeddings(
             &token_ids_i64,
             speaker_id,
-            language_id,
+            &think,
             tts_pad_id,
             tts_bos_id,
             tts_eos_id,
-            codec_think_id,
-            codec_think_bos_id,
-            codec_think_eos_id,
             codec_pad_id,
             codec_bos_id,
         );
@@ -1676,14 +1844,14 @@ impl TTSInference {
         let speaker_id = self.speaker_id(speaker)?;
 
         // Get language ID
-        let language_id = self.language_id(language)?;
+        let think = self.think_tokens(language)?;
 
         tracing::debug!(
-            "Speaker: {} (id={}), Language: {} (id={})",
+            "Speaker: {} (id={}), Language: {} (prefix {:?})",
             speaker,
             speaker_id,
             language,
-            language_id
+            think
         );
         if !instruct.is_empty() {
             tracing::debug!("Instruction: \"{}\"", instruct);
@@ -1691,9 +1859,6 @@ impl TTSInference {
 
         // Get special token IDs
         let codec_eos_id = self.config.talker_config.codec_eos_token_id as i64;
-        let codec_think_id = self.config.talker_config.codec_think_id as i64;
-        let codec_think_bos_id = self.config.talker_config.codec_think_bos_id as i64;
-        let codec_think_eos_id = self.config.talker_config.codec_think_eos_id as i64;
         let codec_pad_id = self.config.talker_config.codec_pad_id as i64;
         let codec_bos_id = self.config.talker_config.codec_bos_id as i64;
         let tts_pad_id = self.config.tts_pad_token_id as i64;
@@ -1751,13 +1916,10 @@ impl TTSInference {
         let main_embeddings = self.talker.build_input_embeddings(
             &main_token_ids,
             speaker_id,
-            language_id,
+            &think,
             tts_pad_id,
             tts_bos_id,
             tts_eos_id,
-            codec_think_id,
-            codec_think_bos_id,
-            codec_think_eos_id,
             codec_pad_id,
             codec_bos_id,
         );
@@ -1804,18 +1966,38 @@ impl TTSInference {
         lookup_id(self.config.talker_config.spk_id.as_ref(), speaker, "voice")
     }
 
-    /// Codec ID of a language, given by name or by code (see [`language_name`]).
-    /// A model that lists languages rejects any other name except "auto",
-    /// which keeps ID 0 as before.
-    fn language_id(&self, language: &str) -> Result<i64> {
-        if language.eq_ignore_ascii_case("auto") {
-            return Ok(0);
+    /// Codec ID of a language, given by name or by code (see [`language_name`]),
+    /// or `None` for "auto" and for Cantonese, which the models have no ID
+    /// for. A model that lists languages rejects any other name.
+    fn language_id(&self, language: &str) -> Result<Option<i64>> {
+        let ids = self.config.talker_config.codec_language_id.as_ref();
+        let name = language_name(language);
+        let listed = ids.is_some_and(|ids| ids.keys().any(|k| k.eq_ignore_ascii_case(name)));
+        if language.eq_ignore_ascii_case("auto") || (name == CANTONESE && !listed) {
+            return Ok(None);
         }
-        lookup_id(
-            self.config.talker_config.codec_language_id.as_ref(),
-            language_name(language),
-            "language",
-        )
+        lookup_id(ids, name, "language").map(Some)
+    }
+
+    /// The codec tokens that open a prompt for a language. See [`think_tokens`].
+    fn think_tokens(&self, language: &str) -> Result<Vec<i64>> {
+        Ok(think_tokens(
+            &self.config.talker_config,
+            self.language_id(language)?,
+        ))
+    }
+
+    /// The model's preset voices, sorted. Empty for a model without any.
+    pub fn preset_voices(&self) -> Vec<String> {
+        let mut names: Vec<_> = self
+            .config
+            .talker_config
+            .spk_id
+            .iter()
+            .flat_map(|ids| ids.keys().cloned())
+            .collect();
+        names.sort_unstable();
+        names
     }
 
     /// Check a preset voice name before generating. See [`Self::validate_language`].
@@ -1857,20 +2039,17 @@ impl TTSInference {
     ) -> Result<(Vec<f32>, u32)> {
         self.check_speaker_embedding(speaker_embedding)?;
         // Get language ID
-        let language_id = self.language_id(language)?;
+        let think = self.think_tokens(language)?;
 
         // Get codec special token IDs from config
         let codec_eos_id = self.config.talker_config.codec_eos_token_id as i64;
-        let codec_think_id = self.config.talker_config.codec_think_id as i64;
-        let codec_think_bos_id = self.config.talker_config.codec_think_bos_id as i64;
-        let codec_think_eos_id = self.config.talker_config.codec_think_eos_id as i64;
         let codec_pad_id = self.config.talker_config.codec_pad_id as i64;
         let codec_bos_id = self.config.talker_config.codec_bos_id as i64;
         let tts_pad_id = self.config.tts_pad_token_id as i64;
         let tts_bos_id = self.config.tts_bos_token_id as i64;
         let tts_eos_id = self.config.tts_eos_token_id as i64;
 
-        tracing::debug!("Voice clone: Language: {} (id={})", language, language_id);
+        tracing::debug!("Voice clone: Language: {} (prefix {:?})", language, think);
 
         // Build token sequence
         let im_start = self.config.im_start_token_id as i64;
@@ -1898,13 +2077,10 @@ impl TTSInference {
         let input_embeddings = self.talker.build_input_embeddings_with_xvector(
             &token_ids_i64,
             speaker_embedding,
-            language_id,
+            &think,
             tts_pad_id,
             tts_bos_id,
             tts_eos_id,
-            codec_think_id,
-            codec_think_bos_id,
-            codec_think_eos_id,
             codec_pad_id,
             codec_bos_id,
         );
@@ -1949,8 +2125,9 @@ impl TTSInference {
     /// This mode conditions on both the speaker embedding AND reference audio codec
     /// tokens + text transcription for higher fidelity voice cloning.
     ///
-    /// After generation, reference codes are prepended to generated codes, decoded
-    /// together by the vocoder, and the reference audio portion is trimmed.
+    /// The generated frames are decoded as the continuation of the reference
+    /// frames, from the decoder state kept for that reference, so only the new
+    /// audio is computed and returned.
     #[allow(clippy::too_many_arguments)]
     pub fn generate_with_icl(
         &self,
@@ -1965,13 +2142,10 @@ impl TTSInference {
     ) -> Result<(Vec<f32>, u32)> {
         self.check_speaker_embedding(speaker_embedding)?;
         // Get language ID
-        let language_id = self.language_id(language)?;
+        let think = self.think_tokens(language)?;
 
         // Get codec special token IDs
         let codec_eos_id = self.config.talker_config.codec_eos_token_id as i64;
-        let codec_think_id = self.config.talker_config.codec_think_id as i64;
-        let codec_think_bos_id = self.config.talker_config.codec_think_bos_id as i64;
-        let codec_think_eos_id = self.config.talker_config.codec_think_eos_id as i64;
         let codec_pad_id = self.config.talker_config.codec_pad_id as i64;
         let codec_bos_id = self.config.talker_config.codec_bos_id as i64;
         let tts_pad_id = self.config.tts_pad_token_id as i64;
@@ -1979,9 +2153,9 @@ impl TTSInference {
         let tts_eos_id = self.config.tts_eos_token_id as i64;
 
         tracing::debug!(
-            "ICL voice clone: Language: {} (id={})",
+            "ICL voice clone: Language: {} (prefix {:?})",
             language,
-            language_id
+            think
         );
         tracing::debug!("Reference text: \"{}\"", ref_text);
         tracing::debug!("Synthesis text: \"{}\"", text);
@@ -2028,13 +2202,10 @@ impl TTSInference {
             &synth_token_ids,
             ref_codes,
             speaker_embedding,
-            language_id,
+            &think,
             tts_pad_id,
             tts_bos_id,
             tts_eos_id,
-            codec_think_id,
-            codec_think_bos_id,
-            codec_think_eos_id,
             codec_pad_id,
             codec_bos_id,
         );
@@ -2059,38 +2230,14 @@ impl TTSInference {
         );
         tracing::debug!("Generated {} code frames", generated_codes.len());
 
-        // Prepend reference codes to generated codes for joint decoding
-        let ref_len = ref_codes.len();
-        let gen_len = generated_codes.len();
-        let total_len = ref_len + gen_len;
-        tracing::debug!(
-            "Concatenating: {} ref + {} generated = {} total frames",
-            ref_len,
-            gen_len,
-            total_len
-        );
-
-        // Decode with vocoder and trim reference portion
+        // Decode the generated frames as the continuation of the reference.
         let sample_rate = 24000u32;
-        let waveform = if gen_len == 0 {
+        let waveform = if generated_codes.is_empty() {
             tracing::warn!("No codes generated, returning silence");
             vec![0.0; sample_rate as usize * 2]
-        } else if let Some(full_waveform) = self.decode_codes_to_audio(&generated_codes, ref_codes)
-        {
-            // Trim reference portion from output
-            // cut = ref_len / total_len * waveform_len
-            let cut =
-                (ref_len as f64 / total_len.max(1) as f64 * full_waveform.len() as f64) as usize;
-            tracing::debug!(
-                "Trimming reference portion: cut {} of {} samples",
-                cut,
-                full_waveform.len()
-            );
-            let trimmed = full_waveform[cut..].to_vec();
-            tracing::debug!("Final output: {} samples", trimmed.len());
-            trimmed
         } else {
-            vec![0.0; sample_rate as usize * 2]
+            self.decode_codes_to_audio(&generated_codes, ref_codes)
+                .unwrap_or_else(|| vec![0.0; sample_rate as usize * 2])
         };
 
         tracing::debug!(
@@ -2226,19 +2373,16 @@ mod tests {
             Tensor::from_slice_i64(&[2500, 8, 9]),
         ];
         assert_eq!(host_frames(&frames), [vec![5, 6, 7], vec![2500, 8, 9]]);
-        let plain = vocoder_input(&frames, &[]).unwrap();
+        let plain = vocoder_input(&frames).unwrap();
         assert_eq!(plain.kind(), DType::Int64);
         assert_eq!(plain.size(), [1, 3, 2]);
         assert_eq!(plain.to_vec_i64(), [5, 2047, 6, 8, 7, 9]);
 
         let reference = [vec![1, 2, -1], vec![3], vec![4, 2047, 2048]];
-        let joint = vocoder_input(&frames, &reference).unwrap();
-        assert_eq!(joint.size(), [1, 3, 5]);
-        assert_eq!(
-            joint.to_vec_i64(),
-            [1, 3, 4, 5, 2047, 2, 0, 2047, 6, 8, 0, 0, 2047, 7, 9]
-        );
-        assert!(vocoder_input(&[], &reference).is_none());
+        let prefix = reference_input(&reference, 3, Device::Cpu);
+        assert_eq!(prefix.size(), [1, 3, 3]);
+        assert_eq!(prefix.to_vec_i64(), [1, 3, 4, 2, 0, 2047, 0, 0, 2047]);
+        assert!(vocoder_input(&[]).is_none());
         assert!(host_frames(&[]).is_empty());
     }
 

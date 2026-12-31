@@ -1,0 +1,131 @@
+# Taiwan readings (國語) of Chinese words, for text whose language is zh-TW.
+# See src/chinese.rs.
+#
+# The models read Chinese the Mainland way whatever the voice: 垃圾 as lājī,
+# 星期 as xīngqī, 研究 as yánjiū. They take text, not phonemes, so the only
+# way to change a reading is to write the word with characters that have the
+# wanted reading. Each line gives a word or a character and what to write
+# instead:
+#
+#   垃圾 勒色       lèsè
+#   期 旗           qí wherever the character occurs
+#   質/质 值        both spellings
+#   人質/人质 =     this word keeps its reading (zhì), against the rule for 質
+#
+# The longest entry that matches at a position wins. Both sides have the
+# same number of characters. A replacement is a common character with one
+# reading; the text after "#" is the reading and words the rule is for.
+#
+# What is here: readings that Taiwan's Ministry of Education dictionary
+# gives, that Taiwanese speakers use in everyday speech, that differ from the
+# Mainland standard, and that the models produce reliably from the
+# replacement. What is not: 和 as hàn (needs word segmentation), 廣播 as
+# guǎngbò and 法國 as Fàguó (no common character has only that reading), and
+# words that are neutral-toned only on the Mainland (東西, 先生, 衣服).
+#
+# How the entries were checked: every entry was synthesized as written and
+# rewritten with a cloned Taiwanese voice and both clips were transcribed to
+# phones. Where vowels or consonants change (垃圾, 液, 血, 攜, 蝸 ...) the
+# phones changed as intended. Where only the tone changes (期, 微, 究 ...) the
+# phones stayed the same, as they should; the tone itself rests on the
+# replacement character having that one reading.
+
+# --- Words ---------------------------------------------------------------
+垃圾 勒色           # lèsè
+說服/说服 稅服       # shuìfú
+遊說/游说 遊稅       # yóushuì
+蒙古 盟古           # Ménggǔ
+擂臺 雷臺           # léitái
+擂台 雷台
+寧可/宁可 凝可       # níngkě
+寧願/宁愿 凝願       # níngyuàn
+部署 部述           # bùshù
+簽署/签署 簽述       # qiānshù
+連署/连署 連述       # liánshù
+人質/人质 =         # rénzhì
+質押/质押 =         # zhìyā
+標識/标识 =         # biāozhì
+
+# --- Characters ----------------------------------------------------------
+期 旗               # qí: 星期 日期 學期 期待 長期
+微 維               # wéi: 微笑 稍微 微波爐
+危 維               # wéi: 危險 危機 安危
+薇 維               # wéi: 薔薇
+巍 維               # wéi: 巍峨
+質/质 值            # zhí: 品質 質量 本質 質疑
+識/识 式            # shì: 認識 知識 意識 常識
+息 習               # xí: 休息 消息 訊息 利息
+惜 習               # xí: 可惜 珍惜
+昔 習               # xí: 昔日
+熄 習               # xí: 熄燈 熄火
+錫/锡 席            # xí: 錫箔 無錫
+夕 細               # xì: 夕陽 除夕 前夕
+汐 細               # xì: 潮汐 汐止
+擊/击 吉            # jí: 攻擊 打擊 衝擊 射擊
+寂 吉               # jí: 寂寞 寂靜
+績/绩 積            # jī: 成績 業績
+跡/蹟/迹 積         # jī: 痕跡 奇蹟 足跡 遺跡
+究 救               # jiù: 研究 究竟 講究 追究
+突 徒               # tú: 突然 突破 衝突 突出
+凸 徒               # tú: 凸顯 凸出
+企 器               # qì: 企業 企圖 企劃 企鵝
+緝/缉 器            # qì: 通緝 緝毒 查緝
+擁/拥 永            # yǒng: 擁有 擁抱 擁擠 擁護
+亞/亚 雅            # yǎ: 亞洲 亞軍 東南亞
+俄 厄               # è: 俄羅斯 俄國 俄文
+誼/谊 宜            # yí: 友誼 情誼 聯誼
+液 意               # yì: 液體 血液 液晶
+血 寫               # xiě: 流血 血液 血壓 捐血
+髮 法               # fǎ: 頭髮 理髮 髮型
+暫/暂 站            # zhàn: 暫時 暫停 短暫
+攜/携 西            # xī: 攜帶 攜手
+菌 郡               # jùn: 細菌 病菌 殺菌
+築/筑 竹            # zhú: 建築 構築
+蹈 稻               # dào: 舞蹈
+辱 入               # rù: 侮辱 羞辱 恥辱
+跌 蝶               # dié: 下跌 跌倒 跌破
+檔/档 黨            # dǎng: 檔案 存檔 搭檔 檔期
+伐 發               # fā: 步伐 砍伐 討伐
+拙 卓               # zhuó: 笨拙 拙劣
+偽/伪 衛            # wèi: 虛偽 偽造 偽裝
+綜/综 縱            # zòng: 綜合 綜藝
+驟/骤 奏            # zòu: 步驟
+諷/讽 奉            # fèng: 諷刺 嘲諷
+酵 效               # xiào: 發酵 酵素 酵母
+帆 凡               # fán: 帆船 帆布
+蝸/蜗 瓜            # guā: 蝸牛
+悄 巧               # qiǎo: 悄悄
+濤/涛 陶            # táo: 波濤 浪濤
+堤 題               # tí: 堤防 河堤
+姊 姐               # jiě: 姊姊 姊妹
+縛/缚 符            # fú: 束縛
+肋 勒               # lè: 肋骨 雞肋
+萎 威               # wēi: 枯萎 萎縮
+挾/挟 俠            # xiá: 挾持
+柏 博               # bó: 柏油 松柏
+泊 博               # bó: 湖泊 停泊
+哮 消               # xiāo: 咆哮 哮喘
+噸/吨 頓            # dùn: 公噸 噸位
+褐 河               # hé: 褐色
+鞠 菊               # jú: 鞠躬
+懾/慑 哲            # zhé: 震懾
+餾/馏 六            # liù: 蒸餾
+曙 樹               # shù: 曙光
+眶 匡               # kuāng: 眼眶
+框 匡               # kuāng: 框架 相框 邊框
+坊 芳               # fāng: 磨坊 作坊 工作坊
+媛 元               # yuán: 名媛
+烊 洋               # yáng: 打烊
+淆 遙               # yáo: 混淆
+擷/撷 截            # jié: 擷取
+獺/獭 踏            # tà: 水獺
+椰 爺               # yé: 椰子 椰奶
+浣 碗               # wǎn: 浣熊
+惋 萬               # wàn: 惋惜
+挨 哀               # āi: 挨打 挨罵
+嵌 牽               # qiān: 嵌入 鑲嵌
+擲/掷 直            # zhí: 投擲
+儲/储 廚            # chú: 儲存 儲蓄 儲值
+馴/驯 循            # xún: 馴服
+勁/劲 靜            # jìng: 幹勁 不對勁 起勁
+檳/槟 賓            # bīn: 檳榔

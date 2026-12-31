@@ -40,6 +40,15 @@ case "$MODEL" in
     *) MODEL="$DIR/$MODEL" ;;
 esac
 
+case "$VOICES" in
+    /*) ;;
+    *) VOICES="$DIR/$VOICES" ;;
+esac
+VOICE_ARGS=()
+if compgen -G "$VOICES/*.wav" >/dev/null; then
+    VOICE_ARGS=(--voices "$VOICES")
+fi
+
 mkdir -p "$DIR/logs" "$DIR/run"
 
 if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
@@ -62,8 +71,10 @@ done
 
 # mlx.metallib must sit next to the binary; MLX loads it from there.
 # NO_COLOR keeps terminal colour codes out of the log file.
+# (The odd expansion passes nothing for an empty array; bash 3.2 with 'set -u'
+# rejects the plain form.)
 NO_COLOR=1 nohup "$BIN" "$MODEL" --host "$HOST" --port "$PORT" --precision "$PRECISION" \
-    >>"$LOG" 2>&1 </dev/null &
+    ${VOICE_ARGS[@]+"${VOICE_ARGS[@]}"} >>"$LOG" 2>&1 </dev/null &
 PID=$!
 echo "$PID" >"$PIDFILE"
 disown "$PID" 2>/dev/null || true
@@ -82,6 +93,11 @@ for _ in $(seq 1 120); do
         echo "  API key  : none required (send an empty key)"
         echo "  Model    : $(basename "$MODEL")"
         echo "  Precision: $PRECISION"
+        # The names as the server reports them: its reference voices first,
+        # then the model's own presets.
+        NAMES="$(curl -fsS "http://$HOST:$PORT/v1/voices" 2>/dev/null |
+            tr '{' '\n' | sed -n 's/^"id":"\([^"]*\)".*/\1/p' | tr '\n' ' ' || true)"
+        [ -z "$NAMES" ] || echo "  Voices   : $NAMES"
         echo "  Log      : $LOG"
         exit 0
     fi
